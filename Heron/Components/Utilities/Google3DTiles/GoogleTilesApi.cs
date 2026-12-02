@@ -1,11 +1,11 @@
-﻿using System;
-using System.Text;
+﻿using Newtonsoft.Json;
+using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Security.Cryptography;
-using System.Collections.Generic;
-using System.Linq;
-using Newtonsoft.Json;
+using System.Text;
 
 namespace Heron.Utilities.Google3DTiles
 {
@@ -25,9 +25,42 @@ namespace Heron.Utilities.Google3DTiles
         public Tileset GetRootTileset()
         {
             // Root tileset is always JSON; pass explicit key here, session is captured from follow-up requests
+            //var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
+            //var json = GetString(rootUrl);
+            //var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
+            //return ts;
+
+            // 1. Check if we already have a valid session in the static manager
+            string existingSession = GoogleSessionManager.GetValidSession();
+
+            // We still need the Root URL, but if we have a session, 
+            // we append it to stay in the "Renderer" (free) tier
             var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
+            if (!string.IsNullOrEmpty(existingSession))
+            {
+                // I commented this out because appending the session to the root url doesn't work any more, it results in a bad request error.
+                // The session is now only valid for child tileset requests, not the root url.
+                // We need to capture the session from the root url response and then use it for subsequent requests, but we can't send it in the root url request itself.
+                rootUrl += $"&session={existingSession}"; 
+            }
+
             var json = GetString(rootUrl);
             var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
+            /// not sure if this work correctly.  the session is not part of the root url (newer part of API, seems like Nico's code was ai generated using old methods)
+            /// need to check if i'm getting charged for each movement of the aoi or if the session persists on the billing side.
+            // 2. Capture and update the global session from the response
+            TryCaptureSessionFromUri(rootUrl);
+            if (!string.IsNullOrEmpty(_session))
+            {
+                GoogleSessionManager.UpdateSession(_session);
+            }
+            else if (!GoogleSessionManager.IsSessionValid)
+            {
+                // Try to capture session from the root tileset
+                TryCaptureSessionFromRootTileset(ts);
+                GoogleSessionManager.UpdateSession(_session);
+            }
+
             return ts;
         }
 
@@ -270,6 +303,44 @@ namespace Heron.Utilities.Google3DTiles
                 var sb = new StringBuilder();
                 foreach (var b in bytes) sb.Append(b.ToString("x2"));
                 return sb.ToString();
+            }
+        }
+        // PSEUDOCODE / PLAN:
+        // 1. Accept a deserialized Tileset object (may be null) and return nothing (store session on instance).
+        // 2. Safely serialize the Tileset back to JSON (using existing JsonConvert) to avoid depending on concrete TileNode types.
+        // 3. Search the serialized JSON for the first occurrence of "session=" (case-insensitive).
+        // 4. If found, extract the enclosing JSON string value (find the nearest surrounding quotes).
+        // 5. Pass the extracted string to the existing TryCaptureSessionFromUri method to parse and set _session.
+        // 6. Swallow any exceptions silently (non-critical best-effort parsing).
+        private void TryCaptureSessionFromRootTileset(Tileset ts)
+        {
+            if (ts == null) return;
+
+            try
+            {
+                // Serialize the tileset to JSON and look for any occurrence of "session=" inside string values.
+                var json = JsonConvert.SerializeObject(ts);
+                var idx = json.IndexOf("session=", StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) return;
+
+                // Find the nearest surrounding quote characters to extract the full string value containing the session.
+                int startQuote = json.LastIndexOf('"', idx);
+                if (startQuote < 0) startQuote = json.LastIndexOf('\'', idx);
+                int endQuote = json.IndexOf('"', idx);
+                if (endQuote < 0) endQuote = json.IndexOf('\'', idx);
+
+                // If we couldn't locate quotes, bail out.
+                if (startQuote < 0 || endQuote < 0 || endQuote <= startQuote) return;
+
+                // Extract the candidate URI or value that contains the session parameter.
+                var candidate = json.Substring(startQuote + 1, endQuote - startQuote - 1);
+
+                // Let the existing URI parsing routine capture the session if present.
+                TryCaptureSessionFromUri(candidate);
+            }
+            catch
+            {
+                // Non-critical best-effort; ignore any errors.
             }
         }
     }

@@ -385,7 +385,7 @@ namespace Heron
                 }
                 else if (!download)
                 {
-                    info.Add("All cached tiles are present and will be loaded from cache when Run = true.");
+                    info.Add("All cached tiles are present and will be loaded from cache when Run = true.  No API calls made.");
 
                     // Wrap loading in try-catch to handle CacheExpiredException
                     try
@@ -426,6 +426,13 @@ namespace Heron
                 Grasshopper.Instances.RedrawCanvas();
 
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
+
+                // Indicate billing status in Info output for transparency
+                if (GoogleSessionManager.IsSessionValid)
+                    info.Add("Active session found. Reusing existing session (Non-billable).");
+                else
+                    info.Add("No active session. Starting new billable Root Tileset request.");
+
                 var root = api.GetRootTileset();
                 info.Add("Fetched root tileset.");
 
