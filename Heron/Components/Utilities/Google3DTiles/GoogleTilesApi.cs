@@ -22,45 +22,112 @@ namespace Heron.Utilities.Google3DTiles
             _cacheFolder = cacheFolder ?? throw new ArgumentNullException(nameof(cacheFolder));
         }
 
+        // ------------------------------------------------------------------
+        // Process-wide root tileset cache.
+        // Every request to root.json is a billable event. The root response
+        // carries a session token (in its child URIs) that stays valid for
+        // ~3 hours, so we keep one root response per API key and reuse it
+        // across solves and components for up to RootCacheLifetime.
+        // ------------------------------------------------------------------
+        private sealed class RootCacheEntry
+        {
+            public string Json;
+            public string Session;
+            public DateTime FetchedUtc;
+        }
+
+        private static readonly TimeSpan RootCacheLifetime = TimeSpan.FromHours(2.5);
+        private static readonly Dictionary<string, RootCacheEntry> _rootCache = new Dictionary<string, RootCacheEntry>(StringComparer.Ordinal);
+        private static readonly object _rootCacheLock = new object();
+        private static int _rootNetworkFetchCount;
+
+        /// <summary>
+        /// Number of real network requests made to root.json in this process (Rhino session).
+        /// </summary>
+        public static int RootNetworkFetchCount => System.Threading.Volatile.Read(ref _rootNetworkFetchCount);
+
+        /// <summary>
+        /// Clears the cached root tileset for every API key. The next GetRootTileset() call fetches from the network.
+        /// </summary>
+        public static void InvalidateRootCache()
+        {
+            lock (_rootCacheLock) { _rootCache.Clear(); }
+        }
+
+        /// <summary>
+        /// Clears the cached root tileset for one API key.
+        /// </summary>
+        public static void InvalidateRootCache(string apiKey)
+        {
+            if (string.IsNullOrEmpty(apiKey)) return;
+            lock (_rootCacheLock) { _rootCache.Remove(apiKey); }
+        }
+
+        /// <summary>
+        /// Returns the root tileset JSON for an API key, from the process-wide cache when it is
+        /// younger than RootCacheLifetime, otherwise from the network (billable).
+        /// The lock is held across the fetch so concurrent callers never trigger duplicate root requests.
+        /// </summary>
+        public static string GetRootTilesetJson(string apiKey, out string session, out bool fromCache)
+        {
+            if (string.IsNullOrEmpty(apiKey)) throw new ArgumentNullException(nameof(apiKey));
+
+            lock (_rootCacheLock)
+            {
+                if (_rootCache.TryGetValue(apiKey, out var entry) &&
+                    DateTime.UtcNow - entry.FetchedUtc < RootCacheLifetime)
+                {
+                    session = entry.Session;
+                    fromCache = true;
+                    return entry.Json;
+                }
+
+                var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={apiKey}";
+                string json;
+                using (var resp = _http.GetAsync(rootUrl).GetAwaiter().GetResult())
+                {
+                    // Count every request that reached Google, successful or not.
+                    System.Threading.Interlocked.Increment(ref _rootNetworkFetchCount);
+                    if (!resp.IsSuccessStatusCode)
+                        throw new Exception($"HTTP {(int)resp.StatusCode} when fetching root tileset.");
+                    json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                }
+
+                session = ExtractSessionFromJson(json);
+                _rootCache[apiKey] = new RootCacheEntry { Json = json, Session = session, FetchedUtc = DateTime.UtcNow };
+                fromCache = false;
+                return json;
+            }
+        }
+
+        /// <summary>
+        /// True if the last GetRootTileset() call on this instance was served from the in-memory cache (no billable request).
+        /// </summary>
+        public bool LastRootFromCache { get; private set; }
+
         public Tileset GetRootTileset()
         {
-            // Root tileset is always JSON; pass explicit key here, session is captured from follow-up requests
-            //var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
-            //var json = GetString(rootUrl);
-            //var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
-            //return ts;
+            var json = GetRootTilesetJson(_apiKey, out var session, out var fromCache);
+            LastRootFromCache = fromCache;
 
-            // 1. Check if we already have a valid session in the static manager
-            string existingSession = GoogleSessionManager.GetValidSession();
-
-            // We still need the Root URL, but if we have a session, 
-            // we append it to stay in the "Renderer" (free) tier
-            var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
-            if (!string.IsNullOrEmpty(existingSession))
+            Tileset ts;
+            try
             {
-                // I commented this out because appending the session to the root url doesn't work any more, it results in a bad request error.
-                // The session is now only valid for child tileset requests, not the root url.
-                // We need to capture the session from the root url response and then use it for subsequent requests, but we can't send it in the root url request itself.
-                rootUrl += $"&session={existingSession}"; 
+                ts = JsonConvert.DeserializeObject<Tileset>(json);
+            }
+            catch
+            {
+                InvalidateRootCache(_apiKey);
+                throw;
+            }
+            if (ts == null)
+            {
+                InvalidateRootCache(_apiKey);
+                throw new Exception("Failed to parse root tileset.");
             }
 
-            var json = GetString(rootUrl);
-            var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
-            /// not sure if this work correctly.  the session is not part of the root url (newer part of API, seems like Nico's code was ai generated using old methods)
-            /// need to check if i'm getting charged for each movement of the aoi or if the session persists on the billing side.
-            // 2. Capture and update the global session from the response
-            TryCaptureSessionFromUri(rootUrl);
-            if (!string.IsNullOrEmpty(_session))
-            {
-                GoogleSessionManager.UpdateSession(_session);
-            }
-            else if (!GoogleSessionManager.IsSessionValid)
-            {
-                // Try to capture session from the root tileset
-                TryCaptureSessionFromRootTileset(ts);
-                GoogleSessionManager.UpdateSession(_session);
-            }
-
+            // Seed the session so BuildUrl appends it to child requests that lack one.
+            if (!string.IsNullOrEmpty(session)) _session = session;
             return ts;
         }
 
@@ -101,7 +168,10 @@ namespace Heron.Utilities.Google3DTiles
             using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
             {
                 if (!resp.IsSuccessStatusCode)
+                {
+                    InvalidateRootIfSessionRejected(resp.StatusCode);
                     throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tile content.");
+                }
 
                 var data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
 
@@ -227,6 +297,41 @@ namespace Heron.Utilities.Google3DTiles
             }
         }
 
+        private int _rootInvalidated; // 0/1: invalidate at most once per instance (one solve)
+
+        /// <summary>
+        /// A 400/401/403 on a child tileset or GLB usually means the cached session expired or was rejected.
+        /// Drop the cached root once so the next solve fetches a fresh one. No retry here.
+        /// </summary>
+        private void InvalidateRootIfSessionRejected(System.Net.HttpStatusCode status)
+        {
+            int code = (int)status;
+            if (code != 400 && code != 401 && code != 403) return;
+            if (System.Threading.Interlocked.Exchange(ref _rootInvalidated, 1) != 0) return;
+            InvalidateRootCache(_apiKey);
+        }
+
+        /// <summary>
+        /// Finds the first "session=" value in the raw root JSON (it appears in child content URIs).
+        /// </summary>
+        private static string ExtractSessionFromJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            var idx = json.IndexOf("session=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            int start = idx + "session=".Length;
+            int end = start;
+            while (end < json.Length)
+            {
+                char c = json[end];
+                if (c == '&' || c == '"' || c == '\'' || c == '\\' || c == '#' || char.IsWhiteSpace(c)) break;
+                end++;
+            }
+            if (end <= start) return null;
+            try { return Uri.UnescapeDataString(json.Substring(start, end - start)); }
+            catch { return json.Substring(start, end - start); }
+        }
+
         private string BuildUrl(string relative)
         {
             // relative like: /v1/3dtiles/....glb?session=abc... or .../tileset.json?session=...
@@ -245,7 +350,16 @@ namespace Heron.Utilities.Google3DTiles
 
         private string GetString(string url)
         {
-            var s = _http.GetStringAsync(url).GetAwaiter().GetResult();
+            string s;
+            using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
+            {
+                if (!resp.IsSuccessStatusCode)
+                {
+                    InvalidateRootIfSessionRejected(resp.StatusCode);
+                    throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tileset.");
+                }
+                s = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+            }
             // Session can be present in returned URLs we later follow; also parse here for safety
             TryCaptureSessionFromUri(url);
             return s;
@@ -303,44 +417,6 @@ namespace Heron.Utilities.Google3DTiles
                 var sb = new StringBuilder();
                 foreach (var b in bytes) sb.Append(b.ToString("x2"));
                 return sb.ToString();
-            }
-        }
-        // PSEUDOCODE / PLAN:
-        // 1. Accept a deserialized Tileset object (may be null) and return nothing (store session on instance).
-        // 2. Safely serialize the Tileset back to JSON (using existing JsonConvert) to avoid depending on concrete TileNode types.
-        // 3. Search the serialized JSON for the first occurrence of "session=" (case-insensitive).
-        // 4. If found, extract the enclosing JSON string value (find the nearest surrounding quotes).
-        // 5. Pass the extracted string to the existing TryCaptureSessionFromUri method to parse and set _session.
-        // 6. Swallow any exceptions silently (non-critical best-effort parsing).
-        private void TryCaptureSessionFromRootTileset(Tileset ts)
-        {
-            if (ts == null) return;
-
-            try
-            {
-                // Serialize the tileset to JSON and look for any occurrence of "session=" inside string values.
-                var json = JsonConvert.SerializeObject(ts);
-                var idx = json.IndexOf("session=", StringComparison.OrdinalIgnoreCase);
-                if (idx < 0) return;
-
-                // Find the nearest surrounding quote characters to extract the full string value containing the session.
-                int startQuote = json.LastIndexOf('"', idx);
-                if (startQuote < 0) startQuote = json.LastIndexOf('\'', idx);
-                int endQuote = json.IndexOf('"', idx);
-                if (endQuote < 0) endQuote = json.IndexOf('\'', idx);
-
-                // If we couldn't locate quotes, bail out.
-                if (startQuote < 0 || endQuote < 0 || endQuote <= startQuote) return;
-
-                // Extract the candidate URI or value that contains the session parameter.
-                var candidate = json.Substring(startQuote + 1, endQuote - startQuote - 1);
-
-                // Let the existing URI parsing routine capture the session if present.
-                TryCaptureSessionFromUri(candidate);
-            }
-            catch
-            {
-                // Non-critical best-effort; ignore any errors.
             }
         }
     }

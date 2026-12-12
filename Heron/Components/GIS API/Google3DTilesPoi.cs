@@ -328,6 +328,11 @@ namespace Heron
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed to clear cache: " + ex.Message);
                 }
+                finally
+                {
+                    // One-shot: clear once, then turn the option off so later solves (and reopened files) don't wipe the cache again.
+                    clearCacheOption = false;
+                }
             }
             else if (!download && clearCacheOption)
             {
@@ -427,14 +432,13 @@ namespace Heron
 
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
 
-                // Indicate billing status in Info output for transparency
-                if (GoogleSessionManager.IsSessionValid)
-                    info.Add("Active session found. Reusing existing session (Non-billable).");
-                else
-                    info.Add("No active session. Starting new billable Root Tileset request.");
 
                 var root = api.GetRootTileset();
-                info.Add("Fetched root tileset.");
+                // Indicate billing status in Info output for transparency
+                info.Add(api.LastRootFromCache
+                    ? "Root tileset reused from memory (no billable root request)."
+                    : "Root tileset fetched from Google (billable root request).");
+                info.Add("Root tileset network fetches this Rhino session: " + GoogleTilesApi.RootNetworkFetchCount);
 
                 try
                 {
