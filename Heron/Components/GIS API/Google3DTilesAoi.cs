@@ -245,6 +245,10 @@ namespace Heron
                     Grasshopper.Instances.RedrawCanvas();
                     
                     // Delete tile files
+                    foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb")) 
                     { 
                         try { File.Delete(f); } catch { } 
@@ -415,6 +419,8 @@ namespace Heron
                     double totalMB = totalBytes / (1024.0 * 1024.0);
                     Message = $"Downloaded {downloadedTiles}/{totalTiles} ({totalMB:F1} MB)"; Grasshopper.Instances.RedrawCanvas();
                     info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, tileResults.Count, totalBytes));
+                    int tilesFromDisk = tileResults.Count(r => r.FromCache);
+                    info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", tilesFromDisk, tileResults.Count - tilesFromDisk));
                     if (skippedForCap > 0) info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skippedForCap, maxSizeGbOption));
                 }
                 else info.Add("No tiles planned (even after any relaxed attempt).");

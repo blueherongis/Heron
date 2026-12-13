@@ -313,7 +313,7 @@ namespace Heron.Utilities.Google3DTiles
                         {
                             if (seenGlb.Add(uri))
                             {
-                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
                             }
                         }
                     }
@@ -356,7 +356,7 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     if (seenGlb.Add(uri))
                     {
-                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
                     }
                 }
             }

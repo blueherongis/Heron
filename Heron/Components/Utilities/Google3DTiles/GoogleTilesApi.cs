@@ -143,26 +143,44 @@ namespace Heron.Utilities.Google3DTiles
 
         public string EnsureGlb(string relativeGlbUri, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
         {
+            return EnsureGlb(relativeGlbUri, null, download, out bytes, out fromCache, out cacheMetadata);
+        }
+
+        /// <summary>
+        /// Returns a local GLB for the tile, downloading it if needed.
+        /// stableKey (from TileIdentity) names the cache file so the same tile is found again across sessions;
+        /// Google's GLB URLs are session-specific and cannot be used for that. Without a stableKey the
+        /// URL (minus key/session) is used. A cached file is reused only while its saved Cache-Control /
+        /// Expires metadata says it is fresh; otherwise it is downloaded again (Download=true).
+        /// </summary>
+        public string EnsureGlb(string relativeGlbUri, string stableKey, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
+        {
             // IMPORTANT: Only GLB content should reach here; TilesetWalker avoids queuing .json
             var url = BuildUrl(relativeGlbUri);
-            var hashName = Sha1(url) + ".glb"; // cache key based on full request (includes key/session)
-            var local = Path.Combine(_cacheFolder, hashName);
-            fromCache = File.Exists(local);
+            // Files written under older naming schemes are left alone; manifests still point at them.
+            var local = GetGlbCachePath(relativeGlbUri, stableKey);
+            bool exists = File.Exists(local);
             bytes = 0;
             cacheMetadata = null;
 
-            if (!download && fromCache)
+            if (!download)
             {
+                if (!exists) throw new Exception("Tile not in cache and Download=false.");
+                // Download disabled: use whatever is on disk (expiry is reported by the manifest validation).
+                fromCache = true;
+                cacheMetadata = ReadGlbMeta(local);
                 bytes = new FileInfo(local).Length;
                 return local;
             }
-            if (!download && !fromCache) throw new Exception("Tile not in cache and Download=false.");
 
-            if (fromCache)
+            if (exists && IsCachedGlbFresh(local, stableKey, out var savedMeta))
             {
+                fromCache = true;
+                cacheMetadata = savedMeta;
                 bytes = new FileInfo(local).Length;
                 return local;
             }
+            fromCache = false;
 
             // Fetch tile content and validate it is a GLB
             using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
@@ -196,11 +214,147 @@ namespace Heron.Utilities.Google3DTiles
 
                 // Extract and return cache metadata for manifest storage
                 cacheMetadata = ExtractCacheMetadata(resp);
+                WriteGlbMeta(local, cacheMetadata);
             }
 
             // Capture session token from the original relative URI if present
             TryCaptureSessionFromUri(relativeGlbUri);
             return local;
+        }
+
+        /// <summary>
+        /// Local cache path for a GLB tile URI. Based only on the tile's path and its query
+        /// parameters other than key and session, so it is stable across sessions and API keys.
+        /// </summary>
+        public string GetGlbCachePath(string glbUri)
+        {
+            return GetGlbCachePath(glbUri, null);
+        }
+
+        /// <summary>
+        /// Local cache path for a GLB tile. Uses the stable tile identity when given (see TileIdentity),
+        /// otherwise the URI without key/session.
+        /// </summary>
+        public string GetGlbCachePath(string glbUri, string stableKey)
+        {
+            string basis = !string.IsNullOrEmpty(stableKey)
+                ? "tile|" + stableKey
+                : NormalizeTileUriForCache(glbUri);
+            return Path.Combine(_cacheFolder, Sha1(basis) + ".glb");
+        }
+
+        /// <summary>Sidecar file holding the Cache-Control/Expires metadata for a cached GLB.</summary>
+        public static string GetGlbMetaPath(string glbPath) => glbPath + ".meta";
+
+        private static TileCacheMetadata ReadGlbMeta(string glbPath)
+        {
+            try
+            {
+                var metaPath = GetGlbMetaPath(glbPath);
+                if (!File.Exists(metaPath)) return null;
+                return JsonConvert.DeserializeObject<TileCacheMetadata>(File.ReadAllText(metaPath));
+            }
+            catch { return null; }
+        }
+
+        private static void WriteGlbMeta(string glbPath, TileCacheMetadata meta)
+        {
+            try
+            {
+                var metaPath = GetGlbMetaPath(glbPath);
+                if (meta == null) { if (File.Exists(metaPath)) File.Delete(metaPath); return; }
+                File.WriteAllText(metaPath, JsonConvert.SerializeObject(meta));
+            }
+            catch { /* non-critical */ }
+        }
+
+        /// <summary>
+        /// A stable-key file is fresh only with a sidecar that says so (no sidecar = unknown age = refetch).
+        /// URL-keyed files keep the old behaviour: no sidecar means reuse.
+        /// </summary>
+        private static bool IsCachedGlbFresh(string glbPath, string stableKey, out TileCacheMetadata meta)
+        {
+            meta = ReadGlbMeta(glbPath);
+            if (meta == null) return string.IsNullOrEmpty(stableKey);
+            return !IsTileExpired(meta);
+        }
+
+        /// <summary>True if a fresh copy of the GLB for this URI is on disk (URI-based name).</summary>
+        public bool IsGlbCached(string glbUri)
+        {
+            return IsGlbCached(glbUri, null);
+        }
+
+        /// <summary>True if a fresh (not expired) copy of this tile is on disk.</summary>
+        public bool IsGlbCached(string glbUri, string stableKey)
+        {
+            try
+            {
+                var path = GetGlbCachePath(glbUri, stableKey);
+                return File.Exists(path) && IsCachedGlbFresh(path, stableKey, out _);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Lowercased host + path, plus query parameters except key/session, sorted.
+        /// Relative URIs ('/v1/3dtiles/...') resolve against https://tile.googleapis.com.
+        /// </summary>
+        internal static string NormalizeTileUriForCache(string uri)
+        {
+            if (uri == null) uri = string.Empty;
+            string abs = uri.StartsWith("/") ? "https://tile.googleapis.com" + uri : uri;
+
+            string hostAndPath;
+            string query;
+            try
+            {
+                var u = new Uri(abs);
+                hostAndPath = u.Host.ToLowerInvariant() + u.AbsolutePath;
+                query = u.Query;
+            }
+            catch
+            {
+                int q = abs.IndexOf('?');
+                hostAndPath = q >= 0 ? abs.Substring(0, q) : abs;
+                query = q >= 0 ? abs.Substring(q) : string.Empty;
+            }
+
+            var kept = new List<KeyValuePair<string, string>>();
+            if (!string.IsNullOrEmpty(query))
+            {
+                var qs = query[0] == '?' ? query.Substring(1) : query;
+                foreach (var part in qs.Split('&'))
+                {
+                    if (string.IsNullOrEmpty(part)) continue;
+                    var kv = part.Split(new[] { '=' }, 2);
+                    string k, v;
+                    try
+                    {
+                        k = Uri.UnescapeDataString(kv[0]);
+                        v = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]) : string.Empty;
+                    }
+                    catch
+                    {
+                        k = kv[0];
+                        v = kv.Length > 1 ? kv[1] : string.Empty;
+                    }
+                    if (k.Equals("key", StringComparison.OrdinalIgnoreCase) ||
+                        k.Equals("session", StringComparison.OrdinalIgnoreCase)) continue;
+                    kept.Add(new KeyValuePair<string, string>(k, v));
+                }
+            }
+
+            var sorted = kept.OrderBy(p => p.Key, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal);
+            var sb = new StringBuilder(hostAndPath);
+            bool first = true;
+            foreach (var p in sorted)
+            {
+                sb.Append(first ? '?' : '&');
+                first = false;
+                sb.Append(Uri.EscapeDataString(p.Key)).Append('=').Append(Uri.EscapeDataString(p.Value));
+            }
+            return sb.ToString();
         }
 
         public long HeadContentLength(string relativeGlbUri)
