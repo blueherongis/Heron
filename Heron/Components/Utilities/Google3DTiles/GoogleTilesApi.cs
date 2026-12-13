@@ -131,14 +131,101 @@ namespace Heron.Utilities.Google3DTiles
             return ts;
         }
 
+        // Child tileset cache counters for this instance (one solve).
+        private int _childFromDisk;
+        private int _childFromNetwork;
+        /// <summary>Child tilesets served from the disk cache by this instance.</summary>
+        public int ChildTilesetsFromDisk => System.Threading.Volatile.Read(ref _childFromDisk);
+        /// <summary>Child tilesets fetched from Google by this instance.</summary>
+        public int ChildTilesetsFromNetwork => System.Threading.Volatile.Read(ref _childFromNetwork);
+
+        /// <summary>Sub-folder of the cache folder holding child tileset JSON.</summary>
+        public const string ChildTilesetFolderName = "tilesets";
+
+        private sealed class ChildTilesetMeta
+        {
+            public string Session { get; set; }
+            public TileCacheMetadata Cache { get; set; }
+        }
+
         public Tileset GetChildTileset(string relativeJsonUri)
         {
-            // child.content.uri can be relative ('/v1/3dtiles/...json') — BuildUrl handles host + key + session
+            return GetChildTileset(relativeJsonUri, null);
+        }
+
+        /// <summary>
+        /// Returns a child tileset, from the disk cache when possible.
+        /// The URIs inside a child tileset carry session-specific file IDs (they change every session and,
+        /// as far as we can tell, only work with the session they were issued under), so a cached copy is
+        /// reused only when it was fetched under the current session and its Cache-Control / Expires
+        /// metadata says it is still fresh. stableKey (TileIdentity of the referencing node) names the file;
+        /// without it the URI minus key/session is used.
+        /// </summary>
+        public Tileset GetChildTileset(string relativeJsonUri, string stableKey)
+        {
+            string cachePath = null;
+            try { cachePath = GetChildTilesetCachePath(relativeJsonUri, stableKey); } catch { cachePath = null; }
+
+            // 1. Disk cache (same session + fresh only)
+            if (cachePath != null && !string.IsNullOrEmpty(_session) && File.Exists(cachePath))
+            {
+                var meta = ReadChildMeta(cachePath);
+                if (meta != null &&
+                    string.Equals(meta.Session, _session, StringComparison.Ordinal) &&
+                    !IsTileExpired(meta.Cache))
+                {
+                    try
+                    {
+                        var cachedTs = JsonConvert.DeserializeObject<Tileset>(File.ReadAllText(cachePath));
+                        if (cachedTs != null)
+                        {
+                            System.Threading.Interlocked.Increment(ref _childFromDisk);
+                            return cachedTs;
+                        }
+                    }
+                    catch { /* corrupt cache file: fall through to network */ }
+                }
+            }
+
+            // 2. Network. child.content.uri can be relative ('/v1/3dtiles/...json') — BuildUrl handles host + key + session
             var url = BuildUrl(relativeJsonUri);
-            var json = GetString(url);
+            var json = GetString(url, out var cacheMetadata);
             var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse child tileset.");
+            System.Threading.Interlocked.Increment(ref _childFromNetwork);
             TryCaptureSessionFromUri(relativeJsonUri);
+
+            if (cachePath != null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(cachePath));
+                    File.WriteAllText(cachePath, json);
+                    var usedSession = GetQueryParam(new Uri(url).Query, "session");
+                    File.WriteAllText(cachePath + ".meta", JsonConvert.SerializeObject(new ChildTilesetMeta { Session = usedSession, Cache = cacheMetadata }));
+                }
+                catch { /* non-critical */ }
+            }
             return ts;
+        }
+
+        /// <summary>Cache path for a child tileset: {cache}/tilesets/{sha1}.json.</summary>
+        public string GetChildTilesetCachePath(string jsonUri, string stableKey)
+        {
+            string basis = !string.IsNullOrEmpty(stableKey)
+                ? "tileset|" + stableKey
+                : NormalizeTileUriForCache(jsonUri);
+            return Path.Combine(_cacheFolder, ChildTilesetFolderName, Sha1(basis) + ".json");
+        }
+
+        private static ChildTilesetMeta ReadChildMeta(string jsonPath)
+        {
+            try
+            {
+                var metaPath = jsonPath + ".meta";
+                if (!File.Exists(metaPath)) return null;
+                return JsonConvert.DeserializeObject<ChildTilesetMeta>(File.ReadAllText(metaPath));
+            }
+            catch { return null; }
         }
 
         public string EnsureGlb(string relativeGlbUri, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
@@ -502,7 +589,7 @@ namespace Heron.Utilities.Google3DTiles
             return url;
         }
 
-        private string GetString(string url)
+        private string GetString(string url, out TileCacheMetadata cacheMetadata)
         {
             string s;
             using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
@@ -513,6 +600,7 @@ namespace Heron.Utilities.Google3DTiles
                     throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tileset.");
                 }
                 s = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                cacheMetadata = ExtractCacheMetadata(resp);
             }
             // Session can be present in returned URLs we later follow; also parse here for safety
             TryCaptureSessionFromUri(url);

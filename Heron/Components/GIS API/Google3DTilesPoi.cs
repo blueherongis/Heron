@@ -306,6 +306,15 @@ namespace Heron
                     Grasshopper.Instances.RedrawCanvas();
 
                     // Delete tile files
+                    // Delete cached child tilesets (and their .meta sidecars)
+                    var tilesetDir = Path.Combine(cacheFolder, GoogleTilesApi.ChildTilesetFolderName);
+                    if (Directory.Exists(tilesetDir))
+                    {
+                        foreach (var f in Directory.EnumerateFiles(tilesetDir))
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
                     {
                         try { File.Delete(f); } catch { }
@@ -466,6 +475,7 @@ namespace Heron
 
                 var plan = walker.PlanDownloads(root, true); // Poi functionality
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
+                info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
 
                 long capBytes = (long)(maxSizeGbOption * 1024 * 1024 * 1024);
                 List<TileDownloadResult> tileResults = new List<TileDownloadResult>();
