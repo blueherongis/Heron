@@ -108,6 +108,23 @@ namespace Heron
         }
         private Pipeline _pipe;
 
+        // ---- In-memory tile cache: imported + oriented meshes, kept across jobs (UI thread only) ----
+        // Keyed by the GLB cache file path, which is already named from the stable tile identity.
+        // Panning the AOI re-uses every tile still in the plan; only new edge tiles are imported.
+        private sealed class MemTile
+        {
+            public List<Mesh> Meshes = new List<Mesh>();
+            public List<Grasshopper.Kernel.Types.GH_Material> Materials = new List<Grasshopper.Kernel.Types.GH_Material>();
+            public string Copyright;
+            public long LastUsed;
+        }
+        private readonly Dictionary<string, MemTile> _memTiles = new Dictionary<string, MemTile>(StringComparer.OrdinalIgnoreCase);
+        private string _memTilesSignature;   // EarthAnchorPoint + units + Heron SRS the meshes were oriented for
+        private long _memUseClock;
+        private const int MemTilesMin = 300;  // LRU bound: max(MemTilesMin, 2 x last plan size) tiles
+        private int _memTilesLimit = MemTilesMin;
+        private int _reusedThisJob, _importedThisJob;
+
         // Accumulated results for the current job (UI thread only)
         private readonly List<Mesh> _accMeshes = new List<Mesh>();
         private readonly List<Grasshopper.Kernel.Types.GH_Material> _accMats = new List<Grasshopper.Kernel.Types.GH_Material>();
@@ -239,6 +256,14 @@ namespace Heron
 
             // Make sure global HeronSRS is being used.
             GeoUtils.SetSpatialReferences();
+
+            // Meshes in memory are in model coordinates: drop them if the geolocation setup changed.
+            var orientSig = ComputeOrientationSignature();
+            if (orientSig != _memTilesSignature)
+            {
+                _memTiles.Clear();
+                _memTilesSignature = orientSig;
+            }
 
             Curve boundary = null;
             int maxLod = 4;
@@ -574,9 +599,9 @@ namespace Heron
             {
                 // Still walking the tilesets; downloads of tiles found so far are already running.
                 if (total == 0) return $"Planning: {w.LiveJsonFetches} tilesets, 0 tiles found";
-                return $"Loading {done}/{total} tiles (planning: {w.LiveJsonFetches} tilesets)";
+                return $"Loading {_accFiles.Count}/{total} tiles (planning: {w.LiveJsonFetches} tilesets)";
             }
-            if (total > 0) return $"Loading {done}/{total} tiles";
+            if (total > 0) return $"Loading {_accFiles.Count}/{total} tiles";
             return string.IsNullOrEmpty(_jobPhase) ? "Loading..." : _jobPhase + "...";
         }
 
@@ -695,6 +720,15 @@ namespace Heron
                 while (importSw.ElapsedMilliseconds < UiImportBudgetMs && pipe.Downloaded.TryDequeue(out var tr))
                 {
                     if (tr?.FilePath == null) continue;
+                    if (_memTiles.TryGetValue(tr.FilePath, out var mem))
+                    {
+                        // Already imported for an earlier AOI: show it instantly, no import.
+                        mem.LastUsed = ++_memUseClock;
+                        AddToAccumulated(tr.FilePath, mem.Meshes, mem.Materials, mem.Copyright, null);
+                        _reusedThisJob++;
+                        pipe.NewSinceRefresh = true;
+                        continue;
+                    }
                     var raw = pipe.Session.ImportRaw(tr.FilePath);
                     Interlocked.Increment(ref pipe.InFlight);
                     pipe.ToOrient.Add(raw);
@@ -706,11 +740,10 @@ namespace Heron
                 while (pipe.Oriented.TryDequeue(out var ot))
                 {
                     Interlocked.Decrement(ref pipe.InFlight);
-                    foreach (var m in ot.Meshes) { _accMeshes.Add(m); _accBox.Union(m.GetBoundingBox(false)); }
-                    _accMats.AddRange(ot.Materials);
-                    _accNotes.AddRange(ot.Notes);
-                    if (!string.IsNullOrWhiteSpace(ot.Copyright)) _accCopyrights.Add(ot.Copyright);
-                    _accFiles.Add(ot.File);
+                    if (ot.Meshes.Count > 0)
+                        _memTiles[ot.File] = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock };
+                    AddToAccumulated(ot.File, ot.Meshes, ot.Materials, ot.Copyright, ot.Notes);
+                    _importedThisJob++;
                     pipe.NewSinceRefresh = true;
                 }
 
@@ -754,6 +787,41 @@ namespace Heron
             }
         }
 
+        private void AddToAccumulated(string file, List<Mesh> meshes, List<Grasshopper.Kernel.Types.GH_Material> mats, string copyright, List<string> notes)
+        {
+            foreach (var m in meshes) { if (m == null) continue; _accMeshes.Add(m); _accBox.Union(m.GetBoundingBox(false)); }
+            if (mats != null) _accMats.AddRange(mats);
+            if (notes != null) _accNotes.AddRange(notes);
+            if (!string.IsNullOrWhiteSpace(copyright)) _accCopyrights.Add(copyright);
+            _accFiles.Add(file);
+        }
+
+        /// <summary>LRU trim of the in-memory tile cache; tiles in keep are never dropped.</summary>
+        private void TrimMemTiles(ICollection<string> keep)
+        {
+            _memTilesLimit = Math.Max(MemTilesMin, 2 * (keep?.Count ?? 0));
+            if (_memTiles.Count <= _memTilesLimit) return;
+            var keepSet = new HashSet<string>(keep ?? new string[0], StringComparer.OrdinalIgnoreCase);
+            foreach (var k in _memTiles.Where(kv => !keepSet.Contains(kv.Key)).OrderBy(kv => kv.Value.LastUsed)
+                                       .Take(_memTiles.Count - _memTilesLimit).Select(kv => kv.Key).ToList())
+                _memTiles.Remove(k);
+        }
+
+        /// <summary>Identity of the model-space orientation: EarthAnchorPoint, units and Heron SRS.</summary>
+        private static string ComputeOrientationSignature()
+        {
+            var doc = RhinoDoc.ActiveDoc;
+            if (doc == null) return "nodoc";
+            var e = doc.EarthAnchorPoint;
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            string srs = "";
+            try { if (GeoUtils._heronSrs != null) { GeoUtils._heronSrs.ExportToWkt(out srs, null); } } catch { srs = "?"; }
+            return string.Join("|",
+                e.EarthBasepointLatitude.ToString("R", ci), e.EarthBasepointLongitude.ToString("R", ci), e.EarthBasepointElevation.ToString("R", ci),
+                e.ModelBasePoint.ToString(), e.ModelNorth.ToString(), doc.ModelUnitSystem.ToString(),
+                GeoUtils._heronSrsToModelTransform.ToString(), srs);
+        }
+
         // Preview-only mode: draw tiles loaded so far (outputs are still empty while loading).
         private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _accMeshes.Count > 0;
 
@@ -788,6 +856,7 @@ namespace Heron
             _jobKey = ctx.Key;
             _jobContext = ctx;
             _jobPhase = "Connecting";
+            _reusedThisJob = 0; _importedThisJob = 0;
             var token = cts.Token;
             StartPipeline(token);
             var pipe = _pipe;
@@ -961,6 +1030,8 @@ namespace Heron
                 info.Add(string.Format("Progressive solves: {0}, preview redraws: {1}, message repaints: {2}",
                     pipe.ProgressSolves, pipe.PreviewRedraws, pipe.MessageRepaints));
             }
+            info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", _reusedThisJob, _importedThisJob, _memTiles.Count));
+            TrimMemTiles(accFiles);
             string attribution = string.Empty;
 
             if (result.Error != null)
@@ -1063,11 +1134,41 @@ namespace Heron
             Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
             info.Add((fromManifest ? "Using manifest" : "Using cache") + " boundary hash: " + boundaryHash);
             info.Add("Tile files: " + tilePaths.Count);
-            List<Grasshopper.Kernel.Types.GH_Material> mats;
-            HashSet<string> glbCopyrights;
-            var meshes = TileImporter.ImportMeshesOriented(tilePaths, out mats, out var importNotes, out glbCopyrights) ?? new List<Mesh>();
-            info.AddRange(importNotes);
-            
+            // Re-use tiles already in memory; import only the missing ones (UI thread, synchronous).
+            var meshes = new List<Mesh>();
+            var mats = new List<Grasshopper.Kernel.Types.GH_Material>();
+            var glbCopyrights = new HashSet<string>();
+            int reused = 0, imported = 0;
+            var missing = tilePaths.Where(fp => !_memTiles.ContainsKey(fp)).ToList();
+            if (missing.Count > 0)
+            {
+                using (var session = new TileImportSession())
+                using (var orienter = new TileOrienter())
+                {
+                    foreach (var fp in missing)
+                    {
+                        var raw = session.ImportRaw(fp);
+                        info.AddRange(raw.Notes);
+                        var oriented = new List<Mesh>();
+                        foreach (var m in raw.EcefMeshes) { try { oriented.Add(orienter.Orient(m)); } catch (Exception ex) { info.Add("Orient failed: " + ex.Message); } }
+                        if (oriented.Count > 0)
+                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright };
+                        imported++;
+                    }
+                }
+            }
+            foreach (var fp in tilePaths)
+            {
+                if (!_memTiles.TryGetValue(fp, out var mem)) continue;
+                if (!missing.Contains(fp)) reused++;
+                mem.LastUsed = ++_memUseClock;
+                meshes.AddRange(mem.Meshes);
+                mats.AddRange(mem.Materials);
+                if (!string.IsNullOrWhiteSpace(mem.Copyright)) glbCopyrights.Add(mem.Copyright);
+            }
+            info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", reused, imported, _memTiles.Count));
+            TrimMemTiles(tilePaths);
+
             // If attribution from manifest is empty and we have GLB copyrights, use those
             if (string.IsNullOrEmpty(attribution) && glbCopyrights.Count > 0)
             {
