@@ -102,12 +102,14 @@ namespace Heron
             public int Loaded;                      // UI thread: detailed tiles imported or re-used
             public bool Swapped;                    // UI thread: detailed tiles complete
             public bool SwappedShown;               // UI thread: swap applied to the display
+            public bool CoarseDrawn;                // UI thread: the coarse tile is currently drawn
         }
 
         /// <summary>Everything belonging to one job's progressive pipeline (replaced per job).</summary>
         private sealed class Pipeline
         {
             public CancellationToken Token;
+            public int Lod = -1;
             public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> Downloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
             public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> CoarseDownloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
             public System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup> Groups = new System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup>(StringComparer.OrdinalIgnoreCase);
@@ -128,6 +130,7 @@ namespace Heron
             public bool NewSinceRefresh;
             public bool MemOnlySinceRefresh = true;     // everything new since the last refresh came from memory (cheap)
             public string LastMessage;
+            public DateTime LastMessageAt = DateTime.MinValue;
             // Instrumentation
             public long UiImportMs, OrientMs, MaxTickMs;
             public int Ticks, Imported, ProgressSolves, PreviewRedraws, MessageRepaints;
@@ -144,6 +147,8 @@ namespace Heron
             public string Copyright;
             public long LastUsed;
             public BoundingBox Box = BoundingBox.Empty;
+            public int Lod = -1;          // requested LOD of the job that imported it (-1 unknown)
+            public bool IsCoarse;         // imported as a coarse preview tile
             public static BoundingBox BoxOf(List<Mesh> meshes)
             {
                 var b = BoundingBox.Empty;
@@ -156,7 +161,9 @@ namespace Heron
         private long _memUseClock;
         private const int MemTilesMin = 300;  // LRU bound: max(MemTilesMin, 2 x last plan size) tiles
         private int _memTilesLimit = MemTilesMin;
-        private int _reusedThisJob, _importedThisJob;
+        private int _reusedThisJob, _importedThisJob, _missedThisJob;
+        private int _memInvalidations;     // times the memory cache was cleared because the geolocation changed
+        private int _lastJobLod = -1;      // LOD of the previous job (for Info)
 
         // ---- What is shown (outputs / preview) ----
         // While a new job loads, tiles from the previous display (and any in-memory tile over the new AOI)
@@ -312,6 +319,7 @@ namespace Heron
             var orientSig = ComputeOrientationSignature();
             if (orientSig != _memTilesSignature)
             {
+                if (_memTiles.Count > 0) _memInvalidations++;
                 _memTiles.Clear();
                 _memTilesSignature = orientSig;
                 _shownFiles.Clear(); _carryFiles.Clear();
@@ -563,7 +571,7 @@ namespace Heron
                     // Wrap loading in try-catch to handle CacheExpiredException
                     try
                     {
-                        LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution);
+                        LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
                         return;
                     }
                     catch (CacheExpiredException cex)
@@ -577,7 +585,7 @@ namespace Heron
                 else
                 {
                     info.Add("Manifest matches boundary; skipping download.");
-                    LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution);
+                    LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
                     return;
                 }
             }
@@ -617,7 +625,7 @@ namespace Heron
                 carrySeed.AddRange(_accFiles); carrySeed.AddRange(_carryFiles);
                 StartJob(ctx, api, walker);
                 _shownFiles = carrySeed;
-                SeedCarry(aoiBounds);
+                SeedCarry(aoiBounds, maxLod);
                 RebuildDisplay();
                 info.Add("Started background download (experimental async component).");
                 if (_carryFiles.Count > 0) info.Add(string.Format("Showing {0} tiles from memory while loading.", _carryFiles.Count));
@@ -771,8 +779,9 @@ namespace Heron
 
                 // 1. Progress message (repaint the canvas only when the text changes)
                 var msg = ProgressMessage();
-                if (msg != pipe.LastMessage)
+                if (msg != pipe.LastMessage && (DateTime.UtcNow - pipe.LastMessageAt).TotalMilliseconds >= 1000)
                 {
+                    pipe.LastMessageAt = DateTime.UtcNow;
                     pipe.LastMessage = msg;
                     Message = msg;
                     OnDisplayExpired(false);
@@ -813,6 +822,7 @@ namespace Heron
                         pipe.NewSinceRefresh = true;
                         continue;
                     }
+                    _missedThisJob++;
                     var raw = pipe.Session.ImportRaw(tr.FilePath);
                     raw.Group = tr.CoarseKey;
                     Interlocked.Increment(ref pipe.InFlight);
@@ -827,7 +837,7 @@ namespace Heron
                     Interlocked.Decrement(ref pipe.InFlight);
                     MemTile newMem = null;
                     if (ot.Meshes.Count > 0)
-                        _memTiles[ot.File] = newMem = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes) };
+                        _memTiles[ot.File] = newMem = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes), Lod = pipe.Lod, IsCoarse = ot.IsCoarse };
                     if (ot.IsCoarse)
                     {
                         if (newMem != null && ot.Group != null && pipe.Groups.TryGetValue(ot.Group, out var cg)) cg.Coarse = newMem;
@@ -929,7 +939,7 @@ namespace Heron
             foreach (var r in _accRanges)
             {
                 // Detailed tiles wait (hidden) until their whole coarse group is loaded, then replace the coarse tile.
-                if (r.Group != null && groups != null && groups.TryGetValue(r.Group, out var g) && !g.Swapped) continue;
+                if (r.Group != null && groups != null && groups.TryGetValue(r.Group, out var g) && !g.Swapped && g.CoarseDrawn) continue;
                 have.Add(r.File);
                 _dispFiles.Add(r.File);
                 _dispMeshes.AddRange(_accMeshes.GetRange(r.MeshStart, r.MeshCount));
@@ -958,12 +968,23 @@ namespace Heron
             _coarseMeshes.Clear(); _coarseMats.Clear(); _coarseBox = BoundingBox.Empty;
             var groups = _pipe?.Groups;
             if (groups == null) return;
+            int lod = _pipe.Lod;
             foreach (var g in groups.Values)
             {
-                if (g.SwappedShown || g.Coarse == null || !g.Coarse.Box.IsValid) continue;
+                if (g.SwappedShown || g.Coarse == null || !g.Coarse.Box.IsValid) { g.CoarseDrawn = false; continue; }
+                if (g.CoarseDrawn)
+                {
+                    // Once drawn, it stays until its detailed tiles swap in (its detail is hidden meanwhile).
+                    _coarseMeshes.AddRange(g.Coarse.Meshes); _coarseMats.AddRange(g.Coarse.Materials); _coarseBox.Union(g.Coarse.Box);
+                    continue;
+                }
                 var b = g.Coarse.Box;
-                bool covered = _dispCenters.Any(c => c.X >= b.Min.X && c.X <= b.Max.X && c.Y >= b.Min.Y && c.Y <= b.Max.Y);
+                bool Inside(Point3d c) => c.X >= b.Min.X && c.X <= b.Max.X && c.Y >= b.Min.Y && c.Y <= b.Max.Y;
+                // Not over detail already shown, nor where detail of this LOD is in memory (it will show at once).
+                bool covered = _dispCenters.Any(Inside) ||
+                               _memTiles.Values.Any(m => !m.IsCoarse && m.Lod == lod && m.Box.IsValid && Inside(m.Box.Center));
                 if (covered) continue;
+                g.CoarseDrawn = true;
                 _coarseMeshes.AddRange(g.Coarse.Meshes);
                 _coarseMats.AddRange(g.Coarse.Materials);
                 _coarseBox.Union(b);
@@ -971,7 +992,7 @@ namespace Heron
         }
 
         /// <summary>At job start: keep the previous display, plus any in-memory tile over the new AOI.</summary>
-        private void SeedCarry(BoundingBox aoiBounds)
+        private void SeedCarry(BoundingBox aoiBounds, int lod)
         {
             var carry = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -980,7 +1001,7 @@ namespace Heron
             foreach (var kv in _memTiles)
             {
                 var b = kv.Value.Box;
-                if (!b.IsValid || seen.Contains(kv.Key)) continue;
+                if (!b.IsValid || seen.Contains(kv.Key) || kv.Value.IsCoarse || kv.Value.Lod != lod) continue;
                 bool overlapXY = b.Min.X <= aoiBounds.Max.X && b.Max.X >= aoiBounds.Min.X && b.Min.Y <= aoiBounds.Max.Y && b.Max.Y >= aoiBounds.Min.Y;
                 if (overlapXY) { carry.Add(kv.Key); seen.Add(kv.Key); }
             }
@@ -1058,10 +1079,11 @@ namespace Heron
             _jobKey = ctx.Key;
             _jobContext = ctx;
             _jobPhase = "Connecting";
-            _reusedThisJob = 0; _importedThisJob = 0;
+            _reusedThisJob = 0; _importedThisJob = 0; _missedThisJob = 0;
             var token = cts.Token;
             StartPipeline(token);
             var pipe = _pipe;
+            pipe.Lod = ctx.MaxLod;
 
             Task.Run(() => RunJob(ctx, api, walker, pipe, token), token)
                 .ContinueWith(t =>
@@ -1270,7 +1292,15 @@ namespace Heron
                 info.Add(string.Format("Progressive solves: {0}, preview redraws: {1}, message repaints: {2}",
                     pipe.ProgressSolves, pipe.PreviewRedraws, pipe.MessageRepaints));
             }
-            info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", _reusedThisJob, _importedThisJob, _memTiles.Count));
+            info.Add(string.Format("Tiles reused from memory: {0}, not in memory (imported): {1}; in memory now: {2}", _reusedThisJob, _missedThisJob, _memTiles.Count));
+            if (pipe != null)
+            {
+                int sameLod = _memTiles.Values.Count(m => !m.IsCoarse && m.Lod == pipe.Lod);
+                info.Add(string.Format("LOD this job: {0} (previous job: {1}); detailed tiles in memory at this LOD: {2}",
+                    pipe.Lod, _lastJobLod < 0 ? "none" : _lastJobLod.ToString(), sameLod));
+                _lastJobLod = pipe.Lod;
+            }
+            if (_memInvalidations > 0) info.Add(string.Format("Memory cache cleared {0} time(s) because the geolocation (EarthAnchorPoint/units/SRS) changed.", _memInvalidations));
             if (pipe != null && (pipe.CoarseImported + pipe.CoarseReused) > 0)
                 info.Add(string.Format("Coarse preview tiles: imported {0}, from memory {1}", pipe.CoarseImported, pipe.CoarseReused));
             var keep = new List<string>(accFiles);
@@ -1375,7 +1405,7 @@ namespace Heron
             base.DocumentContextChanged(document, context);
         }
 
-        private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "")
+        private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "", int lod = -1)
         {
             Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
             info.Add((fromManifest ? "Using manifest" : "Using cache") + " boundary hash: " + boundaryHash);
@@ -1398,7 +1428,7 @@ namespace Heron
                         var oriented = new List<Mesh>();
                         foreach (var m in raw.EcefMeshes) { try { oriented.Add(orienter.Orient(m)); } catch (Exception ex) { info.Add("Orient failed: " + ex.Message); } }
                         if (oriented.Count > 0)
-                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented) };
+                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented), Lod = lod };
                         imported++;
                     }
                 }
