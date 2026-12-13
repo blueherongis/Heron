@@ -101,6 +101,7 @@ namespace Heron
             public volatile JobResult DownloadResult; // set when downloads are finished
             public DateTime LastRefresh = DateTime.UtcNow;
             public bool NewSinceRefresh;
+            public bool MemOnlySinceRefresh = true;     // everything new since the last refresh came from memory (cheap)
             public string LastMessage;
             // Instrumentation
             public long UiImportMs, OrientMs, MaxTickMs;
@@ -117,6 +118,13 @@ namespace Heron
             public List<Grasshopper.Kernel.Types.GH_Material> Materials = new List<Grasshopper.Kernel.Types.GH_Material>();
             public string Copyright;
             public long LastUsed;
+            public BoundingBox Box = BoundingBox.Empty;
+            public static BoundingBox BoxOf(List<Mesh> meshes)
+            {
+                var b = BoundingBox.Empty;
+                foreach (var m in meshes) if (m != null) b.Union(m.GetBoundingBox(false));
+                return b;
+            }
         }
         private readonly Dictionary<string, MemTile> _memTiles = new Dictionary<string, MemTile>(StringComparer.OrdinalIgnoreCase);
         private string _memTilesSignature;   // EarthAnchorPoint + units + Heron SRS the meshes were oriented for
@@ -124,6 +132,16 @@ namespace Heron
         private const int MemTilesMin = 300;  // LRU bound: max(MemTilesMin, 2 x last plan size) tiles
         private int _memTilesLimit = MemTilesMin;
         private int _reusedThisJob, _importedThisJob;
+
+        // ---- What is shown (outputs / preview) ----
+        // While a new job loads, tiles from the previous display (and any in-memory tile over the new AOI)
+        // stay visible as "carry" tiles, so panning never blanks the view. Dropped when the new plan completes.
+        private List<string> _shownFiles = new List<string>();   // tiles in the last outputs
+        private List<string> _carryFiles = new List<string>();   // shown from memory while the job loads
+        private readonly List<string> _dispFiles = new List<string>();
+        private readonly List<Mesh> _dispMeshes = new List<Mesh>();
+        private readonly List<Grasshopper.Kernel.Types.GH_Material> _dispMats = new List<Grasshopper.Kernel.Types.GH_Material>();
+        private BoundingBox _dispBox = BoundingBox.Empty;
 
         // Accumulated results for the current job (UI thread only)
         private readonly List<Mesh> _accMeshes = new List<Mesh>();
@@ -263,6 +281,7 @@ namespace Heron
             {
                 _memTiles.Clear();
                 _memTilesSignature = orientSig;
+                _shownFiles.Clear(); _carryFiles.Clear();
             }
 
             Curve boundary = null;
@@ -457,7 +476,7 @@ namespace Heron
                 info.Add(string.Format("Tiles loaded so far: {0} files, {1} meshes", _accFiles.Count, _accMeshes.Count));
                 Message = ProgressMessage();
                 if (showTilesInOutputsWhileLoading)
-                    SetOutputs(da, info, new List<string>(_accFiles), new List<Mesh>(_accMeshes), _accMats.Cast<object>().ToList(), string.Empty);
+                    SetOutputs(da, info, new List<string>(_dispFiles), new List<Mesh>(_dispMeshes), _dispMats.Cast<object>().ToList(), string.Empty);
                 else
                     SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty); // drawn by preview only
                 return;
@@ -561,10 +580,19 @@ namespace Heron
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
                 var walker = new TilesetWalker(api, aoi, maxLod);
 
+                var carrySeed = new List<string>(_shownFiles); // CancelJob inside StartJob clears the accumulators
+                carrySeed.AddRange(_accFiles); carrySeed.AddRange(_carryFiles);
                 StartJob(ctx, api, walker);
+                _shownFiles = carrySeed;
+                SeedCarry(aoiBounds);
+                RebuildDisplay();
                 info.Add("Started background download (experimental async component).");
+                if (_carryFiles.Count > 0) info.Add(string.Format("Showing {0} tiles from memory while loading.", _carryFiles.Count));
                 Message = ProgressMessage();
-                SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
+                if (showTilesInOutputsWhileLoading)
+                    SetOutputs(da, info, new List<string>(_dispFiles), new List<Mesh>(_dispMeshes), _dispMats.Cast<object>().ToList(), string.Empty);
+                else
+                    SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
             }
             catch (Exception ex)
             {
@@ -647,6 +675,7 @@ namespace Heron
         {
             _accMeshes.Clear(); _accMats.Clear(); _accFiles.Clear(); _accCopyrights.Clear(); _accNotes.Clear();
             _accBox = BoundingBox.Empty;
+            _dispFiles.Clear(); _dispMeshes.Clear(); _dispMats.Clear(); _dispBox = BoundingBox.Empty;
         }
 
         /// <summary>UI thread: stop the tick, end the orient thread and release the headless import doc.</summary>
@@ -741,10 +770,11 @@ namespace Heron
                 {
                     Interlocked.Decrement(ref pipe.InFlight);
                     if (ot.Meshes.Count > 0)
-                        _memTiles[ot.File] = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock };
+                        _memTiles[ot.File] = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes) };
                     AddToAccumulated(ot.File, ot.Meshes, ot.Materials, ot.Copyright, ot.Notes);
                     _importedThisJob++;
                     pipe.NewSinceRefresh = true;
+                    pipe.MemOnlySinceRefresh = false;
                 }
 
                 // 4. Finished? (downloads done, nothing waiting to import or orient)
@@ -761,15 +791,19 @@ namespace Heron
                 if (pipe.NewSinceRefresh)
                 {
                     var since = (DateTime.UtcNow - pipe.LastRefresh).TotalMilliseconds;
-                    if (showTilesInOutputsWhileLoading && since >= OutputRefreshMs)
+                    // Tiles re-used from memory are cheap to show: refresh quickly. Imports: throttle harder.
+                    double outputInterval = pipe.MemOnlySinceRefresh ? 500 : OutputRefreshMs;
+                    if (showTilesInOutputsWhileLoading && since >= outputInterval)
                     {
-                        pipe.NewSinceRefresh = false; pipe.LastRefresh = DateTime.UtcNow; pipe.ProgressSolves++;
+                        RebuildDisplay();
+                        pipe.NewSinceRefresh = false; pipe.MemOnlySinceRefresh = true; pipe.LastRefresh = DateTime.UtcNow; pipe.ProgressSolves++;
                         var doc = OnPingDocument();
                         if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
                     }
-                    else if (!showTilesInOutputsWhileLoading && since >= PreviewRefreshMs)
+                    else if (!showTilesInOutputsWhileLoading && since >= (pipe.MemOnlySinceRefresh ? 250 : PreviewRefreshMs))
                     {
-                        pipe.NewSinceRefresh = false; pipe.LastRefresh = DateTime.UtcNow; pipe.PreviewRedraws++;
+                        RebuildDisplay();
+                        pipe.NewSinceRefresh = false; pipe.MemOnlySinceRefresh = true; pipe.LastRefresh = DateTime.UtcNow; pipe.PreviewRedraws++;
                         ExpirePreview(true);
                         Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
                     }
@@ -794,6 +828,45 @@ namespace Heron
             if (notes != null) _accNotes.AddRange(notes);
             if (!string.IsNullOrWhiteSpace(copyright)) _accCopyrights.Add(copyright);
             _accFiles.Add(file);
+        }
+
+        /// <summary>Display = tiles of the current job loaded so far + carry tiles (from memory) not yet replaced.</summary>
+        private void RebuildDisplay()
+        {
+            _dispFiles.Clear(); _dispMeshes.Clear(); _dispMats.Clear(); _dispBox = BoundingBox.Empty;
+            _dispFiles.AddRange(_accFiles);
+            _dispMeshes.AddRange(_accMeshes);
+            _dispMats.AddRange(_accMats);
+            _dispBox.Union(_accBox);
+            if (_carryFiles.Count > 0)
+            {
+                var have = new HashSet<string>(_accFiles, StringComparer.OrdinalIgnoreCase);
+                foreach (var f in _carryFiles)
+                {
+                    if (have.Contains(f) || !_memTiles.TryGetValue(f, out var mem)) continue;
+                    _dispFiles.Add(f);
+                    _dispMeshes.AddRange(mem.Meshes);
+                    _dispMats.AddRange(mem.Materials);
+                    _dispBox.Union(mem.Box);
+                }
+            }
+        }
+
+        /// <summary>At job start: keep the previous display, plus any in-memory tile over the new AOI.</summary>
+        private void SeedCarry(BoundingBox aoiBounds)
+        {
+            var carry = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in _shownFiles.Concat(_accFiles).Concat(_carryFiles))
+                if (_memTiles.ContainsKey(f) && seen.Add(f)) carry.Add(f);
+            foreach (var kv in _memTiles)
+            {
+                var b = kv.Value.Box;
+                if (!b.IsValid || seen.Contains(kv.Key)) continue;
+                bool overlapXY = b.Min.X <= aoiBounds.Max.X && b.Max.X >= aoiBounds.Min.X && b.Min.Y <= aoiBounds.Max.Y && b.Max.Y >= aoiBounds.Min.Y;
+                if (overlapXY) { carry.Add(kv.Key); seen.Add(kv.Key); }
+            }
+            _carryFiles = carry;
         }
 
         /// <summary>LRU trim of the in-memory tile cache; tiles in keep are never dropped.</summary>
@@ -823,14 +896,14 @@ namespace Heron
         }
 
         // Preview-only mode: draw tiles loaded so far (outputs are still empty while loading).
-        private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _accMeshes.Count > 0;
+        private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _dispMeshes.Count > 0;
 
         public override BoundingBox ClippingBox
         {
             get
             {
                 var box = base.ClippingBox;
-                if (DrawAccumulatedPreview) box.Union(_accBox); // cached, updated as meshes arrive
+                if (DrawAccumulatedPreview) box.Union(_dispBox); // cached, updated as meshes arrive
                 return box;
             }
         }
@@ -839,11 +912,11 @@ namespace Heron
         {
             base.DrawViewportMeshes(args);
             if (!DrawAccumulatedPreview) return;
-            for (int i = 0; i < _accMeshes.Count; i++)
+            for (int i = 0; i < _dispMeshes.Count; i++)
             {
-                var m = _accMeshes[i];
+                var m = _dispMeshes[i];
                 if (m == null) continue;
-                var mat = (i < _accMats.Count && _accMats[i]?.Value != null) ? _accMats[i].Value : args.ShadeMaterial;
+                var mat = (i < _dispMats.Count && _dispMats[i]?.Value != null) ? _dispMats[i].Value : args.ShadeMaterial;
                 args.Display.DrawMeshShaded(m, mat);
             }
         }
@@ -1032,6 +1105,8 @@ namespace Heron
             }
             info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", _reusedThisJob, _importedThisJob, _memTiles.Count));
             TrimMemTiles(accFiles);
+            _carryFiles = new List<string>();
+            _shownFiles = new List<string>(accFiles);
             string attribution = string.Empty;
 
             if (result.Error != null)
@@ -1152,7 +1227,7 @@ namespace Heron
                         var oriented = new List<Mesh>();
                         foreach (var m in raw.EcefMeshes) { try { oriented.Add(orienter.Orient(m)); } catch (Exception ex) { info.Add("Orient failed: " + ex.Message); } }
                         if (oriented.Count > 0)
-                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright };
+                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented) };
                         imported++;
                     }
                 }
@@ -1168,6 +1243,8 @@ namespace Heron
             }
             info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", reused, imported, _memTiles.Count));
             TrimMemTiles(tilePaths);
+            _carryFiles = new List<string>();
+            _shownFiles = new List<string>(tilePaths);
 
             // If attribution from manifest is empty and we have GLB copyrights, use those
             if (string.IsNullOrEmpty(attribution) && glbCopyrights.Count > 0)
