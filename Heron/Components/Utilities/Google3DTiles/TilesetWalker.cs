@@ -31,6 +31,8 @@ namespace Heron.Utilities.Google3DTiles
         public bool EmptyPlan;
         public string EmptyPlanReason;
         public double RelaxAoiMeters;
+        public int ChildFetchFailures;      // child tilesets that could not be fetched (their subtree is missing from the plan)
+        public string FirstChildFetchError;
         public bool RelaxedMode => RelaxAoiMeters > 0;
 
         public IEnumerable<string> ToInfoLines()
@@ -40,6 +42,10 @@ namespace Heron.Utilities.Google3DTiles
             if (HitTilePlanBudget || HitJsonFetchBudget || HitNodeVisitBudget)
             {
                 yield return string.Format("Budgets hit: plan={0}, json={1}, visits={2}", HitTilePlanBudget, HitJsonFetchBudget, HitNodeVisitBudget);
+            }
+            if (ChildFetchFailures > 0)
+            {
+                yield return string.Format("Child tileset fetches FAILED: {0} (those areas are missing). First error: {1}", ChildFetchFailures, FirstChildFetchError);
             }
             if (RelaxedMode)
             {
@@ -241,6 +247,12 @@ namespace Heron.Utilities.Google3DTiles
         /// <summary>GLB tiles planned so far in the current traversal (readable from other threads).</summary>
         public int LivePlanned => System.Threading.Volatile.Read(ref _livePlanned);
 
+        private static void NoteFetchFailure(TilesetTraversalStats stats, Exception ex)
+        {
+            if (System.Threading.Interlocked.Increment(ref stats.ChildFetchFailures) == 1)
+                stats.FirstChildFetchError = ex.GetBaseException().Message;
+        }
+
         private void NotifyPlanned(PlannedTile tile)
         {
             var cb = TilePlanned;
@@ -316,7 +328,8 @@ namespace Heron.Utilities.Google3DTiles
                 if (maxConcurrent <= 1)
                 {
                     Tileset ts = null;
-                    try { ts = _api.GetChildTileset(jsonUri, key); } catch { }
+                    try { ts = _api.GetChildTileset(jsonUri, key); }
+                    catch (Exception ex) { NoteFetchFailure(stats, ex); }
                     if (ts?.Root != null) { stack.Push(System.Tuple.Create(ts.Root, d, ts.Refine ?? refine, group)); inc(group); }
                     return;
                 }
@@ -326,8 +339,18 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     Tileset ts = null;
                     fetchGate.Wait();
-                    try { if (!Cancellation.IsCancellationRequested) ts = _api.GetChildTileset(jsonUri, key); }
-                    catch { }
+                    try
+                    {
+                        for (int attempt = 0; attempt < 2 && ts == null && !Cancellation.IsCancellationRequested; attempt++)
+                        {
+                            try { ts = _api.GetChildTileset(jsonUri, key); }
+                            catch (Exception ex)
+                            {
+                                if (attempt == 1) NoteFetchFailure(stats, ex);
+                                else System.Threading.Thread.Sleep(300); // one retry (e.g. a transient HTTP error)
+                            }
+                        }
+                    }
                     finally { fetchGate.Release(); }
                     // Always return an item (node may be null) so the group count is released when it is popped.
                     fetched.Add(System.Tuple.Create(ts?.Root, d, ts?.Refine ?? refine, group));
