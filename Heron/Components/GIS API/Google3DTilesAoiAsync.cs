@@ -693,7 +693,7 @@ namespace Heron
         private void StartPipeline(CancellationToken token)
         {
             var pipe = new Pipeline { Token = token };
-            // GDAL transforms for the orient thread are created here, on the UI thread, from the current SRS setup.
+            // Copies the current SRS setup here (UI thread); its GDAL transforms are created on the orient thread.
             pipe.Orienter = new TileOrienter();
             pipe.OrientWorker = Task.Run(() =>
             {

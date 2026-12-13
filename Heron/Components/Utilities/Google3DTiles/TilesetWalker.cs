@@ -108,6 +108,14 @@ namespace Heron.Utilities.Google3DTiles
         {
             _api = api;
             _maxLod = Math.Max(0, maxLod);
+            // Private copies of the SRS definitions: the traversal may run on a background thread, while
+            // GeoUtils' static GDAL objects are replaced by every solve on the UI thread (and are not thread-safe).
+            try
+            {
+                _llhSrs = GeoUtils._wgsLatLonHeightSrs?.Clone();
+                _ecefSrs = GeoUtils._wgsEcefSrs?.Clone();
+            }
+            catch { _llhSrs = null; _ecefSrs = null; }
             _relaxAoiMeters = relaxAoiMeters < 0 ? 0 : relaxAoiMeters;
             _pois = pois;
 
@@ -205,6 +213,18 @@ namespace Heron.Utilities.Google3DTiles
         /// </summary>
         public int ConcurrentChildFetches { get; set; } = 1;
 
+        // Thread-local lat/lon/height -> ECEF transform for region bounding volumes during PlanDownloads.
+        private readonly OSR.SpatialReference _llhSrs, _ecefSrs;
+        private OSR.CoordinateTransformation _llhToEcef;      // created/used/disposed on the traversal thread
+
+        private Point3d Wgs84ToEcef(double lonDeg, double latDeg, double h)
+        {
+            if (_llhToEcef == null) return GeoUtils.Wgs84ToEcefGdal(lonDeg, latDeg, h); // outside PlanDownloads (UI thread)
+            var p = new double[] { lonDeg, latDeg, h };
+            _llhToEcef.TransformPoint(p);
+            return new Point3d(p[0], p[1], p[2]);
+        }
+
         private int _liveJsonFetches;
         private int _livePlanned;
         /// <summary>Child tileset lookups so far in the current traversal (readable from other threads).</summary>
@@ -220,6 +240,20 @@ namespace Heron.Utilities.Google3DTiles
         }
 
         public List<PlannedTile> PlanDownloads(Tileset root, bool usePoi = false)
+        {
+            if (_llhSrs != null && _ecefSrs != null)
+            {
+                try { _llhToEcef = new OSR.CoordinateTransformation(_llhSrs, _ecefSrs); } catch { _llhToEcef = null; }
+            }
+            try { return PlanDownloadsCore(root, usePoi); }
+            finally
+            {
+                var t = _llhToEcef; _llhToEcef = null;
+                try { t?.Dispose(); } catch { }
+            }
+        }
+
+        private List<PlannedTile> PlanDownloadsCore(Tileset root, bool usePoi)
         {
             System.Threading.Volatile.Write(ref _liveJsonFetches, 0);
             System.Threading.Volatile.Write(ref _livePlanned, 0);
@@ -644,15 +678,15 @@ namespace Heron.Utilities.Google3DTiles
             double maxHeight = region[5];
 
             // Create an ECEF Box from west, south, east, north, minHeight and maxHeight
-            var minPoint = GeoUtils.Wgs84ToEcefGdal(west, south, minHeight);
-            var maxPoint = GeoUtils.Wgs84ToEcefGdal(east, north, maxHeight);
+            var minPoint = Wgs84ToEcef(west, south, minHeight);
+            var maxPoint = Wgs84ToEcef(east, north, maxHeight);
             var regionEcefCenter = new Point3d(
                 (minPoint.X + maxPoint.X) / 2,
                 (minPoint.Y + maxPoint.Y) / 2,
                 (minPoint.Z + maxPoint.Z) / 2);
             var regionEcefPlane = new Plane(regionEcefCenter,
-                GeoUtils.Wgs84ToEcefGdal(west, south + 1, minHeight),
-                GeoUtils.Wgs84ToEcefGdal(west + 1, south, minHeight));
+                Wgs84ToEcef(west, south + 1, minHeight),
+                Wgs84ToEcef(west + 1, south, minHeight));
             var regionEcefBox = new Box(regionEcefPlane,
                 new Interval(-Math.Abs(maxPoint.X - minPoint.X) / 2, Math.Abs(maxPoint.X - minPoint.X) / 2),
                 new Interval(-Math.Abs(maxPoint.Y - minPoint.Y) / 2, Math.Abs(maxPoint.Y - minPoint.Y) / 2),

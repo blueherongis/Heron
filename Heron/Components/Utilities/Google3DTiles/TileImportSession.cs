@@ -1,4 +1,4 @@
-using Grasshopper.Kernel.Types;
+﻿using Grasshopper.Kernel.Types;
 using Rhino;
 using Rhino.DocObjects;
 using Rhino.FileIO;
@@ -140,15 +140,18 @@ namespace Heron.Utilities.Google3DTiles
     /// </summary>
     public sealed class TileOrienter : IDisposable
     {
-        private readonly OSGeo.OSR.CoordinateTransformation _ecefToGeoid;
-        private readonly OSGeo.OSR.CoordinateTransformation _geoidToHeron;
+        // SRS copies taken on the UI thread; the transforms are created lazily on the thread that orients,
+        // so no GDAL object is ever shared with GeoUtils' statics (replaced on every solve) or another thread.
+        private readonly OSGeo.OSR.SpatialReference _ecefSrs, _geoidSrs, _heronSrs;
+        private OSGeo.OSR.CoordinateTransformation _ecefToGeoid;
+        private OSGeo.OSR.CoordinateTransformation _geoidToHeron;
         private readonly Transform _heronToModel;
 
         public TileOrienter()
         {
-            // Same chain as GeoUtils.EcefToModelPoint, but private instances (GDAL transforms are not thread-safe).
-            _ecefToGeoid = new OSGeo.OSR.CoordinateTransformation(GeoUtils._wgsEcefSrs, GeoUtils._wgsGeoidSrs);
-            _geoidToHeron = new OSGeo.OSR.CoordinateTransformation(GeoUtils._wgsGeoidSrs, GeoUtils._heronSrs);
+            _ecefSrs = GeoUtils._wgsEcefSrs.Clone();
+            _geoidSrs = GeoUtils._wgsGeoidSrs.Clone();
+            _heronSrs = GeoUtils._heronSrs.Clone();
             _heronToModel = GeoUtils._heronSrsToModelTransform;
         }
 
@@ -159,6 +162,11 @@ namespace Heron.Utilities.Google3DTiles
             var x = new double[n]; var y = new double[n]; var z = new double[n];
             for (int i = 0; i < n; i++) { var p = verts.Point3dAt(i); x[i] = p.X; y[i] = p.Y; z[i] = p.Z; }
 
+            if (_ecefToGeoid == null)
+            {
+                _ecefToGeoid = new OSGeo.OSR.CoordinateTransformation(_ecefSrs, _geoidSrs);
+                _geoidToHeron = new OSGeo.OSR.CoordinateTransformation(_geoidSrs, _heronSrs);
+            }
             // One native call per mesh instead of one per vertex.
             _ecefToGeoid.TransformPoints(n, x, y, z);
             _geoidToHeron.TransformPoints(n, x, y, z);
@@ -180,6 +188,7 @@ namespace Heron.Utilities.Google3DTiles
         {
             try { _ecefToGeoid?.Dispose(); } catch { }
             try { _geoidToHeron?.Dispose(); } catch { }
+            try { _ecefSrs?.Dispose(); _geoidSrs?.Dispose(); _heronSrs?.Dispose(); } catch { }
         }
     }
 }
