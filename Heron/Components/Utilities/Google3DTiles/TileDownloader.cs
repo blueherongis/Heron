@@ -14,6 +14,10 @@ namespace Heron.Utilities.Google3DTiles
         public string ContentUri { get; set; }
         /// <summary>Session-independent tile identity used for the cache file name (for diagnostics).</summary>
         public string StableKey { get; set; }
+        /// <summary>Coarse-to-fine: coarse group of the tile (see PlannedTile.CoarseKey).</summary>
+        public string CoarseKey { get; set; }
+        /// <summary>Coarse-to-fine: a coarse preview tile.</summary>
+        public bool IsCoarse { get; set; }
     }
 
     public class TileDownloader

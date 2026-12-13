@@ -33,6 +33,8 @@ namespace Heron.Utilities.Google3DTiles
             public List<GH_Material> Materials = new List<GH_Material>();
             public string Copyright;
             public List<string> Notes = new List<string>();
+            public string Group;     // caller's tag (coarse group)
+            public bool IsCoarse;    // caller's tag
         }
 
         /// <summary>UI thread only.</summary>

@@ -213,6 +213,15 @@ namespace Heron.Utilities.Google3DTiles
         /// </summary>
         public int ConcurrentChildFetches { get; set; } = 1;
 
+        /// <summary>
+        /// Coarse-to-fine support (off when below 0). A REPLACE node with GLB content at this depth that the
+        /// traversal descends through is reported via CoarsePlanned (it is NOT added to the plan); planned tiles
+        /// below it carry its ContentUri as CoarseKey, and CoarseGroupPlanned(key) fires once its subtree is walked.
+        /// </summary>
+        public int CoarseDepth { get; set; } = -1;
+        public Action<PlannedTile> CoarsePlanned { get; set; }
+        public Action<string> CoarseGroupPlanned { get; set; }
+
         // Thread-local lat/lon/height -> ECEF transform for region bounding volumes during PlanDownloads.
         private readonly OSR.SpatialReference _llhSrs, _ecefSrs;
         private OSR.CoordinateTransformation _llhToEcef;      // created/used/disposed on the traversal thread
@@ -273,8 +282,21 @@ namespace Heron.Utilities.Google3DTiles
             var seenGlb = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase); // prevent duplicate GLB entries
             int jsonFetches = 0;
             int nodeVisits = 0;
-            var stack = new Stack<System.Tuple<TileNode, int, string>>();
-            stack.Push(System.Tuple.Create(root.Root, 0, root.Refine));
+            // Stack items: node, depth, parent refine, coarse group key (null when not under a coarse tile)
+            var stack = new Stack<System.Tuple<TileNode, int, string, string>>();
+            stack.Push(System.Tuple.Create(root.Root, 0, root.Refine, (string)null));
+
+            // Coarse groups: outstanding = stack items + in-flight fetches (+1 while the coarse node itself is processed)
+            var outstanding = new Dictionary<string, int>(System.StringComparer.OrdinalIgnoreCase);
+            var seenCoarse = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+            string popGroup = null;
+            System.Action<string> inc = g => { if (g != null) outstanding[g] = outstanding.TryGetValue(g, out var c) ? c + 1 : 1; };
+            System.Action<string> release = g =>
+            {
+                if (g == null || !outstanding.TryGetValue(g, out var c)) return;
+                outstanding[g] = --c;
+                if (c == 0) { try { CoarseGroupPlanned?.Invoke(g); } catch { } }
+            };
 
             // Inside PlanDownloads, before the while loop, add instrumentation locals:
             var fetchStopwatch = new Stopwatch();
@@ -286,19 +308,20 @@ namespace Heron.Utilities.Google3DTiles
 
             // Concurrent child-tileset fetches (ConcurrentChildFetches > 1): results come back through this queue.
             int maxConcurrent = Math.Max(1, ConcurrentChildFetches);
-            var fetched = new System.Collections.Concurrent.BlockingCollection<System.Tuple<TileNode, int, string>>();
+            var fetched = new System.Collections.Concurrent.BlockingCollection<System.Tuple<TileNode, int, string, string>>();
             var fetchGate = new System.Threading.SemaphoreSlim(maxConcurrent);
             int fetchesInFlight = 0;
-            System.Action<string, string, int, string> fetchChild = (jsonUri, key, d, refine) =>
+            System.Action<string, string, int, string, string> fetchChild = (jsonUri, key, d, refine, group) =>
             {
                 if (maxConcurrent <= 1)
                 {
                     Tileset ts = null;
                     try { ts = _api.GetChildTileset(jsonUri, key); } catch { }
-                    if (ts?.Root != null) stack.Push(System.Tuple.Create(ts.Root, d, ts.Refine ?? refine));
+                    if (ts?.Root != null) { stack.Push(System.Tuple.Create(ts.Root, d, ts.Refine ?? refine, group)); inc(group); }
                     return;
                 }
                 fetchesInFlight++;
+                inc(group); // counted while in flight; the result's stack item takes the count over
                 System.Threading.Tasks.Task.Run(() =>
                 {
                     Tileset ts = null;
@@ -306,17 +329,19 @@ namespace Heron.Utilities.Google3DTiles
                     try { if (!Cancellation.IsCancellationRequested) ts = _api.GetChildTileset(jsonUri, key); }
                     catch { }
                     finally { fetchGate.Release(); }
-                    fetched.Add(ts?.Root != null ? System.Tuple.Create(ts.Root, d, ts.Refine ?? refine) : null);
+                    // Always return an item (node may be null) so the group count is released when it is popped.
+                    fetched.Add(System.Tuple.Create(ts?.Root, d, ts?.Refine ?? refine, group));
                 });
             };
 
             while (stack.Count > 0 || fetchesInFlight > 0)
             {
+                release(popGroup); popGroup = null; // the previous node is finished
                 if (Cancellation.IsCancellationRequested) break;
                 // Take finished fetches; wait for one only when there is nothing else to do.
                 if (fetchesInFlight > 0)
                 {
-                    System.Tuple<TileNode, int, string> done;
+                    System.Tuple<TileNode, int, string, string> done;
                     if (stack.Count == 0)
                     {
                         if (!fetched.TryTake(out done, 100)) continue; // re-checks cancellation
@@ -336,6 +361,8 @@ namespace Heron.Utilities.Google3DTiles
                 var node = current.Item1;
                 int depth = current.Item2;
                 string parentRefine = current.Item3;
+                string group = current.Item4;
+                popGroup = group;
                 if (node == null) continue;
                 nodeVisits++;
                 if (depth > stats.MaxDepthSeen) stats.MaxDepthSeen = depth;
@@ -392,6 +419,18 @@ namespace Heron.Utilities.Google3DTiles
                     }
                 }              
 
+                // Coarse tile: shown first by the caller, replaced by the planned tiles found below it.
+                string childGroup = group;
+                if (!treatAsLeaf && CoarseDepth >= 0 && depth == CoarseDepth && group == null && isGlbContent &&
+                    !nodeRefine.Equals("ADD", System.StringComparison.OrdinalIgnoreCase) && seenCoarse.Add(uri))
+                {
+                    childGroup = uri;
+                    outstanding[uri] = 1;   // held by this node until it is finished
+                    popGroup = uri;
+                    var coarse = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = uri, IsCoarse = true };
+                    try { CoarsePlanned?.Invoke(coarse); } catch { }
+                }
+
                 if (treatAsLeaf)
                 {
                     if (hasContent)
@@ -404,14 +443,14 @@ namespace Heron.Utilities.Google3DTiles
                                 visitedJson.Add(uri);
                                 jsonFetches++;
                                 stats.ExpandedJsonAtMaxDepth++;
-                                fetchChild(uri, TileIdentity.ComputeStableKey(node, nodeRefine), depth, nodeRefine);
+                                fetchChild(uri, TileIdentity.ComputeStableKey(node, nodeRefine), depth, nodeRefine, group);
                             }
                         }
                         else if (isGlbContent)
                         {
                             if (seenGlb.Add(uri))
                             {
-                                var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) };
+                                var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = group };
                                 planned.Add(plannedTile);
                                 NotifyPlanned(plannedTile);
                             }
@@ -439,7 +478,7 @@ namespace Heron.Utilities.Google3DTiles
                                 fetchStopwatch.Restart();
                                 visitedJson.Add(childUri);
                                 jsonFetches++;
-                                fetchChild(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), depth, nodeRefine);
+                                fetchChild(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), depth, nodeRefine, childGroup);
                                 fetchStopwatch.Stop();
                                 totalFetchMs += fetchStopwatch.ElapsedMilliseconds;
                                 if (fetchStopwatch.ElapsedMilliseconds > 0) fetchCount++;
@@ -447,7 +486,8 @@ namespace Heron.Utilities.Google3DTiles
                             continue;
                         }
                         // Non-JSON child: normal depth increment
-                        stack.Push(System.Tuple.Create(child, depth + 1, nodeRefine));
+                        stack.Push(System.Tuple.Create(child, depth + 1, nodeRefine, childGroup));
+                        inc(childGroup);
                     }
                 }
 
@@ -456,12 +496,13 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     if (seenGlb.Add(uri))
                     {
-                        var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) };
+                        var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = group };
                         planned.Add(plannedTile);
                         NotifyPlanned(plannedTile);
                     }
                 }
             }
+            if (!Cancellation.IsCancellationRequested) release(popGroup);
 
             // After traversal finishes, before return:
             if (fetchCount > 0)

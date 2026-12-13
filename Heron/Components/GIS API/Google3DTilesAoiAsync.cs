@@ -84,6 +84,24 @@ namespace Heron
             public List<Grasshopper.Kernel.Types.GH_Material> Materials = new List<Grasshopper.Kernel.Types.GH_Material>();
             public string Copyright;
             public List<string> Notes = new List<string>();
+            public string Group;
+            public bool IsCoarse;
+        }
+
+        // ---- Coarse-to-fine ----
+        // While loading, a few low-detail ancestor tiles (CoarseLevelsUp levels above the requested LOD) are drawn
+        // in the preview. Each is swapped for its detailed tiles once all of them (within the AOI) are loaded.
+        // Coarse tiles never go to the outputs; they are cached on disk and in memory like any tile.
+        private const int CoarseLevelsUp = 2;
+
+        private sealed class CoarseGroup
+        {
+            public int Planned, Settled, Dropped;   // detailed tiles: planned / download finished / failed or skipped (download threads)
+            public volatile bool PlanComplete;      // the walker has finished this coarse tile's subtree
+            public MemTile Coarse;                  // UI thread
+            public int Loaded;                      // UI thread: detailed tiles imported or re-used
+            public bool Swapped;                    // UI thread: detailed tiles complete
+            public bool SwappedShown;               // UI thread: swap applied to the display
         }
 
         /// <summary>Everything belonging to one job's progressive pipeline (replaced per job).</summary>
@@ -91,6 +109,12 @@ namespace Heron
         {
             public CancellationToken Token;
             public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> Downloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
+            public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> CoarseDownloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
+            public System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup> Groups = new System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup>(StringComparer.OrdinalIgnoreCase);
+            public bool CoarseChanged;
+            public DateTime LastCoarseRedraw = DateTime.MinValue;
+            public int CoarseImported, CoarseReused;
+            public HashSet<string> CoarseFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile> ToOrient = new System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile>();
             public System.Collections.Concurrent.ConcurrentQueue<OrientedTile> Oriented = new System.Collections.Concurrent.ConcurrentQueue<OrientedTile>();
             public TileImportSession Session = new TileImportSession(); // UI thread only
@@ -143,6 +167,14 @@ namespace Heron
         private readonly List<Mesh> _dispMeshes = new List<Mesh>();
         private readonly List<Grasshopper.Kernel.Types.GH_Material> _dispMats = new List<Grasshopper.Kernel.Types.GH_Material>();
         private BoundingBox _dispBox = BoundingBox.Empty;
+
+        // Per-tile ranges in _accMeshes/_accMats, so tiles waiting for their coarse swap can be hidden
+        private sealed class AccRange { public string File; public int MeshStart, MeshCount, MatStart, MatCount; public string Group; public BoundingBox Box; }
+        private readonly List<AccRange> _accRanges = new List<AccRange>();
+        private readonly List<Mesh> _coarseMeshes = new List<Mesh>();
+        private readonly List<Grasshopper.Kernel.Types.GH_Material> _coarseMats = new List<Grasshopper.Kernel.Types.GH_Material>();
+        private BoundingBox _coarseBox = BoundingBox.Empty;
+        private readonly List<Point3d> _dispCenters = new List<Point3d>();
 
         // Accumulated results for the current job (UI thread only)
         private readonly List<Mesh> _accMeshes = new List<Mesh>();
@@ -677,6 +709,8 @@ namespace Heron
             _accMeshes.Clear(); _accMats.Clear(); _accFiles.Clear(); _accCopyrights.Clear(); _accNotes.Clear();
             _accBox = BoundingBox.Empty;
             _dispFiles.Clear(); _dispMeshes.Clear(); _dispMats.Clear(); _dispBox = BoundingBox.Empty;
+            _accRanges.Clear(); _dispCenters.Clear();
+            _coarseMeshes.Clear(); _coarseMats.Clear(); _coarseBox = BoundingBox.Empty;
         }
 
         /// <summary>UI thread: stop the tick, end the orient thread and release the headless import doc.</summary>
@@ -701,7 +735,7 @@ namespace Heron
                 {
                     foreach (var raw in pipe.ToOrient.GetConsumingEnumerable())
                     {
-                        var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes };
+                        var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes, Group = raw.Group, IsCoarse = raw.IsCoarse };
                         if (!token.IsCancellationRequested)
                         {
                             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -747,6 +781,25 @@ namespace Heron
 
                 // 2. Import downloaded GLBs one at a time within the time budget
                 var importSw = System.Diagnostics.Stopwatch.StartNew();
+                // Coarse tiles first: few, and they cover the whole AOI quickly.
+                while (importSw.ElapsedMilliseconds < UiImportBudgetMs && pipe.CoarseDownloaded.TryDequeue(out var ctr))
+                {
+                    if (ctr?.FilePath == null || ctr.CoarseKey == null) continue;
+                    pipe.CoarseFiles.Add(ctr.FilePath);
+                    if (_memTiles.TryGetValue(ctr.FilePath, out var cmem))
+                    {
+                        cmem.LastUsed = ++_memUseClock;
+                        if (pipe.Groups.TryGetValue(ctr.CoarseKey, out var cg)) cg.Coarse = cmem;
+                        pipe.CoarseReused++;
+                        pipe.CoarseChanged = true;
+                        continue;
+                    }
+                    var craw = pipe.Session.ImportRaw(ctr.FilePath);
+                    craw.Group = ctr.CoarseKey; craw.IsCoarse = true;
+                    Interlocked.Increment(ref pipe.InFlight);
+                    pipe.ToOrient.Add(craw);
+                    pipe.CoarseImported++;
+                }
                 while (importSw.ElapsedMilliseconds < UiImportBudgetMs && pipe.Downloaded.TryDequeue(out var tr))
                 {
                     if (tr?.FilePath == null) continue;
@@ -754,12 +807,14 @@ namespace Heron
                     {
                         // Already imported for an earlier AOI: show it instantly, no import.
                         mem.LastUsed = ++_memUseClock;
-                        AddToAccumulated(tr.FilePath, mem.Meshes, mem.Materials, mem.Copyright, null);
+                        AddToAccumulated(tr.FilePath, mem.Meshes, mem.Materials, mem.Copyright, null, tr.CoarseKey);
+                        if (tr.CoarseKey != null && pipe.Groups.TryGetValue(tr.CoarseKey, out var mg)) mg.Loaded++;
                         _reusedThisJob++;
                         pipe.NewSinceRefresh = true;
                         continue;
                     }
                     var raw = pipe.Session.ImportRaw(tr.FilePath);
+                    raw.Group = tr.CoarseKey;
                     Interlocked.Increment(ref pipe.InFlight);
                     pipe.ToOrient.Add(raw);
                     pipe.Imported++;
@@ -770,12 +825,43 @@ namespace Heron
                 while (pipe.Oriented.TryDequeue(out var ot))
                 {
                     Interlocked.Decrement(ref pipe.InFlight);
+                    MemTile newMem = null;
                     if (ot.Meshes.Count > 0)
-                        _memTiles[ot.File] = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes) };
-                    AddToAccumulated(ot.File, ot.Meshes, ot.Materials, ot.Copyright, ot.Notes);
+                        _memTiles[ot.File] = newMem = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes) };
+                    if (ot.IsCoarse)
+                    {
+                        if (newMem != null && ot.Group != null && pipe.Groups.TryGetValue(ot.Group, out var cg)) cg.Coarse = newMem;
+                        pipe.CoarseChanged = true;
+                        continue;
+                    }
+                    AddToAccumulated(ot.File, ot.Meshes, ot.Materials, ot.Copyright, ot.Notes, ot.Group);
+                    if (ot.Group != null && pipe.Groups.TryGetValue(ot.Group, out var og)) og.Loaded++;
                     _importedThisJob++;
                     pipe.NewSinceRefresh = true;
                     pipe.MemOnlySinceRefresh = false;
+                }
+
+                // 3b. Coarse groups whose detailed tiles are all loaded: swap (coarse out, detailed in)
+                bool planningDone = _planningDone;
+                foreach (var g in pipe.Groups.Values)
+                {
+                    if (g.Swapped) continue;
+                    if (!(g.PlanComplete || planningDone)) continue;
+                    int planned = Volatile.Read(ref g.Planned);
+                    if (Volatile.Read(ref g.Settled) < planned) continue;
+                    if (g.Loaded < planned - Volatile.Read(ref g.Dropped)) continue;
+                    g.Swapped = true;
+                    pipe.NewSinceRefresh = true;
+                }
+
+                // 3c. Coarse tiles arrived: redraw the preview (cheap; at most 4 per second)
+                if (pipe.CoarseChanged && (DateTime.UtcNow - pipe.LastCoarseRedraw).TotalMilliseconds >= 250)
+                {
+                    pipe.CoarseChanged = false; pipe.LastCoarseRedraw = DateTime.UtcNow;
+                    RebuildCoarse();
+                    ExpirePreview(true);
+                    Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
+                    pipe.PreviewRedraws++;
                 }
 
                 // 4. Finished? (downloads done, nothing waiting to import or orient)
@@ -822,10 +908,13 @@ namespace Heron
             }
         }
 
-        private void AddToAccumulated(string file, List<Mesh> meshes, List<Grasshopper.Kernel.Types.GH_Material> mats, string copyright, List<string> notes)
+        private void AddToAccumulated(string file, List<Mesh> meshes, List<Grasshopper.Kernel.Types.GH_Material> mats, string copyright, List<string> notes, string group = null)
         {
-            foreach (var m in meshes) { if (m == null) continue; _accMeshes.Add(m); _accBox.Union(m.GetBoundingBox(false)); }
+            var r = new AccRange { File = file, MeshStart = _accMeshes.Count, MatStart = _accMats.Count, Group = group, Box = BoundingBox.Empty };
+            foreach (var m in meshes) { if (m == null) continue; var b = m.GetBoundingBox(false); _accMeshes.Add(m); _accBox.Union(b); r.Box.Union(b); }
             if (mats != null) _accMats.AddRange(mats);
+            r.MeshCount = _accMeshes.Count - r.MeshStart; r.MatCount = _accMats.Count - r.MatStart;
+            _accRanges.Add(r);
             if (notes != null) _accNotes.AddRange(notes);
             if (!string.IsNullOrWhiteSpace(copyright)) _accCopyrights.Add(copyright);
             _accFiles.Add(file);
@@ -834,14 +923,21 @@ namespace Heron
         /// <summary>Display = tiles of the current job loaded so far + carry tiles (from memory) not yet replaced.</summary>
         private void RebuildDisplay()
         {
-            _dispFiles.Clear(); _dispMeshes.Clear(); _dispMats.Clear(); _dispBox = BoundingBox.Empty;
-            _dispFiles.AddRange(_accFiles);
-            _dispMeshes.AddRange(_accMeshes);
-            _dispMats.AddRange(_accMats);
-            _dispBox.Union(_accBox);
+            _dispFiles.Clear(); _dispMeshes.Clear(); _dispMats.Clear(); _dispBox = BoundingBox.Empty; _dispCenters.Clear();
+            var groups = _pipe?.Groups;
+            var have = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in _accRanges)
+            {
+                // Detailed tiles wait (hidden) until their whole coarse group is loaded, then replace the coarse tile.
+                if (r.Group != null && groups != null && groups.TryGetValue(r.Group, out var g) && !g.Swapped) continue;
+                have.Add(r.File);
+                _dispFiles.Add(r.File);
+                _dispMeshes.AddRange(_accMeshes.GetRange(r.MeshStart, r.MeshCount));
+                _dispMats.AddRange(_accMats.GetRange(r.MatStart, r.MatCount));
+                if (r.Box.IsValid) { _dispBox.Union(r.Box); _dispCenters.Add(r.Box.Center); }
+            }
             if (_carryFiles.Count > 0)
             {
-                var have = new HashSet<string>(_accFiles, StringComparer.OrdinalIgnoreCase);
                 foreach (var f in _carryFiles)
                 {
                     if (have.Contains(f) || !_memTiles.TryGetValue(f, out var mem)) continue;
@@ -849,7 +945,28 @@ namespace Heron
                     _dispMeshes.AddRange(mem.Meshes);
                     _dispMats.AddRange(mem.Materials);
                     _dispBox.Union(mem.Box);
+                    if (mem.Box.IsValid) _dispCenters.Add(mem.Box.Center);
                 }
+            }
+            if (groups != null) foreach (var g in groups.Values) g.SwappedShown = g.Swapped;
+            RebuildCoarse();
+        }
+
+        /// <summary>Coarse tiles to draw: not yet swapped, and not over an area already showing detailed tiles.</summary>
+        private void RebuildCoarse()
+        {
+            _coarseMeshes.Clear(); _coarseMats.Clear(); _coarseBox = BoundingBox.Empty;
+            var groups = _pipe?.Groups;
+            if (groups == null) return;
+            foreach (var g in groups.Values)
+            {
+                if (g.SwappedShown || g.Coarse == null || !g.Coarse.Box.IsValid) continue;
+                var b = g.Coarse.Box;
+                bool covered = _dispCenters.Any(c => c.X >= b.Min.X && c.X <= b.Max.X && c.Y >= b.Min.Y && c.Y <= b.Max.Y);
+                if (covered) continue;
+                _coarseMeshes.AddRange(g.Coarse.Meshes);
+                _coarseMats.AddRange(g.Coarse.Materials);
+                _coarseBox.Union(b);
             }
         }
 
@@ -905,6 +1022,7 @@ namespace Heron
             {
                 var box = base.ClippingBox;
                 if (DrawAccumulatedPreview) box.Union(_dispBox); // cached, updated as meshes arrive
+                if (_jobKey != null && _coarseMeshes.Count > 0) box.Union(_coarseBox);
                 return box;
             }
         }
@@ -912,6 +1030,16 @@ namespace Heron
         public override void DrawViewportMeshes(IGH_PreviewArgs args)
         {
             base.DrawViewportMeshes(args);
+            if (_jobKey != null)
+            {
+                for (int i = 0; i < _coarseMeshes.Count; i++)
+                {
+                    var m = _coarseMeshes[i];
+                    if (m == null) continue;
+                    var mat = (i < _coarseMats.Count && _coarseMats[i]?.Value != null) ? _coarseMats[i].Value : args.ShadeMaterial;
+                    args.Display.DrawMeshShaded(m, mat);
+                }
+            }
             if (!DrawAccumulatedPreview) return;
             for (int i = 0; i < _dispMeshes.Count; i++)
             {
@@ -935,7 +1063,7 @@ namespace Heron
             StartPipeline(token);
             var pipe = _pipe;
 
-            Task.Run(() => RunJob(ctx, api, walker, token), token)
+            Task.Run(() => RunJob(ctx, api, walker, pipe, token), token)
                 .ContinueWith(t =>
                 {
                     if (token.IsCancellationRequested || (t.Status == TaskStatus.RanToCompletion && t.Result == null)) return; // superseded or Run=false
@@ -946,7 +1074,7 @@ namespace Heron
         }
 
         /// <summary>Background thread: root + traversal + concurrent GLB downloads. No Rhino UI / doc access here.</summary>
-        private JobResult RunJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker, CancellationToken token)
+        private JobResult RunJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker, Pipeline pipe, CancellationToken token)
         {
             var result = new JobResult();
             try
@@ -963,7 +1091,7 @@ namespace Heron
                 if (token.IsCancellationRequested) return null;
 
                 // ---- Streaming: downloads start as soon as the walker finds each tile ----
-                var pending = _pipe.Downloaded; // this job's progressive-import queue
+                var pending = pipe.Downloaded; // this job's progressive-import queue
                 var found = new System.Collections.Concurrent.ConcurrentDictionary<int, TileDownloadResult>();
                 var tasks = new List<Task>();
                 int planIndex = 0;
@@ -976,9 +1104,12 @@ namespace Heron
 
                 Task StartTile(PlannedTile t, int idx) => Task.Run(async () =>
                 {
+                    CoarseGroup grp = null;
+                    if (t.CoarseKey != null) pipe.Groups.TryGetValue(t.CoarseKey, out grp);
+                    bool ok = false;
                     // Cancellation is handled without throwing so a debugger doesn't break on it.
                     try { await gate.WaitAsync(token).ConfigureAwait(false); }
-                    catch (OperationCanceledException) { return; }
+                    catch (OperationCanceledException) { if (grp != null) { Interlocked.Increment(ref grp.Dropped); Interlocked.Increment(ref grp.Settled); } return; }
                     try
                     {
                         if (token.IsCancellationRequested) return;
@@ -994,9 +1125,10 @@ namespace Heron
                             if (!fromCache) { try { File.Delete(f); } catch { } }
                             return;
                         }
-                        var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
+                        var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey, CoarseKey = t.CoarseKey };
                         found[idx] = tr;
                         pending.Enqueue(tr);                 // picked up by the UI tick
+                        ok = true;
                     }
                     catch (Exception ex)
                     {
@@ -1006,15 +1138,44 @@ namespace Heron
                     finally
                     {
                         gate.Release();
+                        if (grp != null) { if (!ok) Interlocked.Increment(ref grp.Dropped); Interlocked.Increment(ref grp.Settled); }
                         if (!token.IsCancellationRequested) Interlocked.Increment(ref _jobDone); // don't touch a newer job's counter
                         ReportProgress(token);
                     }
                 });
 
+                // Coarse preview tile: downloaded like any tile (disk cache), but not part of the plan or the outputs.
+                Task StartCoarse(PlannedTile t) => Task.Run(async () =>
+                {
+                    try { await gate.WaitAsync(token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                    try
+                    {
+                        if (token.IsCancellationRequested) return;
+                        var f = api.EnsureGlb(t.ContentUri, t.StableKey, true, out long bytes, out bool fromCache, out TileCacheMetadata meta);
+                        pipe.CoarseDownloaded.Enqueue(new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey, CoarseKey = t.CoarseKey, IsCoarse = true });
+                    }
+                    catch { /* a missing coarse tile only means no early preview there */ }
+                    finally { gate.Release(); }
+                });
+
                 walker.Cancellation = token;
+                walker.CoarseDepth = ctx.MaxLod - CoarseLevelsUp >= 2 ? ctx.MaxLod - CoarseLevelsUp : -1;
+                walker.CoarsePlanned = t =>
+                {
+                    if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
+                    pipe.Groups.GetOrAdd(t.CoarseKey, _ => new CoarseGroup());
+                    var task = StartCoarse(t);
+                    lock (tasks) tasks.Add(task);
+                };
+                walker.CoarseGroupPlanned = key =>
+                {
+                    if (key != null && pipe.Groups.TryGetValue(key, out var g)) g.PlanComplete = true;
+                };
                 walker.TilePlanned = t =>
                 {
                     if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
+                    if (t.CoarseKey != null) Interlocked.Increment(ref pipe.Groups.GetOrAdd(t.CoarseKey, _ => new CoarseGroup()).Planned);
                     int idx = Interlocked.Increment(ref planIndex) - 1;
                     Interlocked.Increment(ref _jobTotal);
                     var task = StartTile(t, idx);
@@ -1029,7 +1190,9 @@ namespace Heron
                 walker.ConcurrentChildFetches = ConcurrentChildFetches;
                 var planSw = System.Diagnostics.Stopwatch.StartNew();
                 try { plan = walker.PlanDownloads(root); }
-                finally { walker.TilePlanned = null; }
+                finally { walker.TilePlanned = null; walker.CoarsePlanned = null; walker.CoarseGroupPlanned = null; }
+                if (walker.CoarseDepth >= 0)
+                    result.Info.Add(string.Format("Coarse preview: {0} tiles at depth {1} (shown while loading, not output)", pipe.Groups.Count, walker.CoarseDepth));
                 result.Info.Add(string.Format("Planning (tileset walk) took {0:F1} s", planSw.Elapsed.TotalSeconds));
                 _planningDone = true;
                 if (token.IsCancellationRequested) return null;
@@ -1108,7 +1271,11 @@ namespace Heron
                     pipe.ProgressSolves, pipe.PreviewRedraws, pipe.MessageRepaints));
             }
             info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", _reusedThisJob, _importedThisJob, _memTiles.Count));
-            TrimMemTiles(accFiles);
+            if (pipe != null && (pipe.CoarseImported + pipe.CoarseReused) > 0)
+                info.Add(string.Format("Coarse preview tiles: imported {0}, from memory {1}", pipe.CoarseImported, pipe.CoarseReused));
+            var keep = new List<string>(accFiles);
+            if (pipe != null) keep.AddRange(pipe.CoarseFiles);
+            TrimMemTiles(keep);
             _carryFiles = new List<string>();
             _shownFiles = new List<string>(accFiles);
             string attribution = string.Empty;
