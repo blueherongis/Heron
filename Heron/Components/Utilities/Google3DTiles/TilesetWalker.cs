@@ -190,8 +190,32 @@ namespace Heron.Utilities.Google3DTiles
 
         }
 
+        // ---- Optional streaming hooks (used by the async component; null/default = previous behaviour) ----
+
+        /// <summary>Called on the walking thread each time a GLB tile is added to the plan.</summary>
+        public Action<PlannedTile> TilePlanned { get; set; }
+
+        /// <summary>When cancelled, the traversal stops early and returns what it has planned so far.</summary>
+        public System.Threading.CancellationToken Cancellation { get; set; }
+
+        private int _liveJsonFetches;
+        private int _livePlanned;
+        /// <summary>Child tileset lookups so far in the current traversal (readable from other threads).</summary>
+        public int LiveJsonFetches => System.Threading.Volatile.Read(ref _liveJsonFetches);
+        /// <summary>GLB tiles planned so far in the current traversal (readable from other threads).</summary>
+        public int LivePlanned => System.Threading.Volatile.Read(ref _livePlanned);
+
+        private void NotifyPlanned(PlannedTile tile)
+        {
+            var cb = TilePlanned;
+            if (cb == null) return;
+            try { cb(tile); } catch { /* a listener must not break the traversal */ }
+        }
+
         public List<PlannedTile> PlanDownloads(Tileset root, bool usePoi = false)
         {
+            System.Threading.Volatile.Write(ref _liveJsonFetches, 0);
+            System.Threading.Volatile.Write(ref _livePlanned, 0);
             var stats = new TilesetTraversalStats();
             stats.RelaxAoiMeters = _relaxAoiMeters;
             Stats = stats; // reset
@@ -221,6 +245,9 @@ namespace Heron.Utilities.Google3DTiles
 
             while (stack.Count > 0)
             {
+                if (Cancellation.IsCancellationRequested) break;
+                System.Threading.Volatile.Write(ref _liveJsonFetches, jsonFetches);
+                System.Threading.Volatile.Write(ref _livePlanned, planned.Count);
                 if (planned.Count >= TilePlanBudget) { stats.HitTilePlanBudget = true; break; }
                 if (jsonFetches >= JsonFetchBudget) { stats.HitJsonFetchBudget = true; break; }
                 if (nodeVisits >= NodeVisitBudget) { stats.HitNodeVisitBudget = true; break; }
@@ -313,7 +340,9 @@ namespace Heron.Utilities.Google3DTiles
                         {
                             if (seenGlb.Add(uri))
                             {
-                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
+                                var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) };
+                                planned.Add(plannedTile);
+                                NotifyPlanned(plannedTile);
                             }
                         }
                     }
@@ -356,7 +385,9 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     if (seenGlb.Add(uri))
                     {
-                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
+                        var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) };
+                        planned.Add(plannedTile);
+                        NotifyPlanned(plannedTile);
                     }
                 }
             }
@@ -369,6 +400,8 @@ namespace Heron.Utilities.Google3DTiles
 
             stats.PlannedGlbs = planned.Count;
             stats.JsonFetches = jsonFetches;
+            System.Threading.Volatile.Write(ref _liveJsonFetches, jsonFetches);
+            System.Threading.Volatile.Write(ref _livePlanned, planned.Count);
             stats.NodeVisits = nodeVisits;
             if (planned.Count == 0)
             {

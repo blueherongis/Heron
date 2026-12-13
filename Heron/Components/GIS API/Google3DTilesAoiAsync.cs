@@ -529,10 +529,20 @@ namespace Heron
                 maxGb.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
         }
 
+        private volatile TilesetWalker _activeWalker;  // for planning progress
+        private volatile bool _planningDone;
+
         private string ProgressMessage()
         {
             int total = System.Threading.Volatile.Read(ref _jobTotal);
             int done = System.Threading.Volatile.Read(ref _jobDone);
+            var w = _activeWalker;
+            if (!_planningDone && w != null)
+            {
+                // Still walking the tilesets; downloads of tiles found so far are already running.
+                if (total == 0) return $"Planning: {w.LiveJsonFetches} tilesets, 0 tiles found";
+                return $"Loading {done}/{total} tiles (planning: {w.LiveJsonFetches} tilesets)";
+            }
             if (total > 0) return $"Loading {done}/{total} tiles";
             return string.IsNullOrEmpty(_jobPhase) ? "Loading..." : _jobPhase + "...";
         }
@@ -570,6 +580,7 @@ namespace Heron
             _jobContext = null;
             _jobResult = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
+            _activeWalker = null; _planningDone = false;
             ClearAccumulated();
         }
 
@@ -707,84 +718,100 @@ namespace Heron
                 result.Info.Add(string.Format("AOI Model: [{0:F2},{1:F2}]–[{2:F2},{3:F2}]", ctx.AoiBounds.Min.X, ctx.AoiBounds.Min.Y, ctx.AoiBounds.Max.X, ctx.AoiBounds.Max.Y));
 
                 if (token.IsCancellationRequested) return null;
+
+                // ---- Streaming: downloads start as soon as the walker finds each tile ----
+                var pending = _pending; // this job's progressive-import queue
+                var found = new System.Collections.Concurrent.ConcurrentDictionary<int, TileDownloadResult>();
+                var tasks = new List<Task>();
+                int planIndex = 0;
+                long totalBytes = 0;
+                int skipped = 0;
+                int failed = 0;
+                Exception firstError = null;
+                long cap = ctx.CapBytes <= 0 ? long.MaxValue : ctx.CapBytes;
+                var gate = new SemaphoreSlim(MaxConcurrentDownloads);
+
+                Task StartTile(PlannedTile t, int idx) => Task.Run(async () =>
+                {
+                    // Cancellation is handled without throwing so a debugger doesn't break on it.
+                    try { await gate.WaitAsync(token).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { return; }
+                    try
+                    {
+                        if (token.IsCancellationRequested) return;
+                        if (Interlocked.Read(ref totalBytes) >= cap) { Interlocked.Increment(ref skipped); return; }
+
+                        var f = api.EnsureGlb(t.ContentUri, t.StableKey, true, out long bytes, out bool fromCache, out TileCacheMetadata meta);
+                        long after = Interlocked.Add(ref totalBytes, bytes);
+                        if (after > cap)
+                        {
+                            // Over the soft cap: drop this tile (delete if freshly downloaded so a larger cap can fetch it later).
+                            Interlocked.Add(ref totalBytes, -bytes);
+                            Interlocked.Increment(ref skipped);
+                            if (!fromCache) { try { File.Delete(f); } catch { } }
+                            return;
+                        }
+                        var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
+                        found[idx] = tr;
+                        pending.Enqueue(tr);                 // progressive loading
+                        RequestProgressiveUpdate(token);
+                    }
+                    catch (Exception ex)
+                    {
+                        Interlocked.Increment(ref failed);
+                        Interlocked.CompareExchange(ref firstError, ex, null);
+                    }
+                    finally
+                    {
+                        gate.Release();
+                        if (!token.IsCancellationRequested) Interlocked.Increment(ref _jobDone); // don't touch a newer job's counter
+                        ReportProgress(token);
+                    }
+                });
+
+                walker.Cancellation = token;
+                walker.TilePlanned = t =>
+                {
+                    if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
+                    int idx = Interlocked.Increment(ref planIndex) - 1;
+                    Interlocked.Increment(ref _jobTotal);
+                    var task = StartTile(t, idx);
+                    lock (tasks) tasks.Add(task);
+                    ReportProgress(token);
+                };
+
+                _activeWalker = walker;
                 _jobPhase = "Planning";
                 ReportProgress(token);
-                var plan = walker.PlanDownloads(root);
+                List<PlannedTile> plan;
+                // Refresh "Planning: X tilesets" even before the first tile is found.
+                using (var planTicker = new Timer(_ => ReportProgress(token), null, 500, 500))
+                {
+                    try { plan = walker.PlanDownloads(root); }
+                    finally { walker.TilePlanned = null; }
+                }
+                _planningDone = true;
+                if (token.IsCancellationRequested) return null;
+
                 foreach (var line in walker.Stats.ToInfoLines()) result.Info.Add(line);
                 result.Info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
                 result.Planned = plan.Count;
-
-                if (token.IsCancellationRequested) return null;
                 if (plan.Count == 0)
                 {
                     result.Info.Add("No tiles planned (even after any relaxed attempt).");
                     return result;
                 }
 
-                var pending = _pending; // this job's queue
                 _jobPhase = "Downloading";
-                Interlocked.Exchange(ref _jobTotal, plan.Count);
-                Interlocked.Exchange(ref _jobDone, 0);
                 ReportProgress(token);
+                Task[] all;
+                lock (tasks) all = tasks.ToArray();
+                Task.WaitAll(all); // tasks return (not throw) on cancel
+                gate.Dispose();
 
-                var slots = new TileDownloadResult[plan.Count];
-                long totalBytes = 0;
-                int skipped = 0;
-                int failed = 0;
-                Exception firstError = null;
-                long cap = ctx.CapBytes <= 0 ? long.MaxValue : ctx.CapBytes;
-
-                using (var gate = new SemaphoreSlim(MaxConcurrentDownloads))
-                {
-                    var tasks = new List<Task>();
-                    for (int i = 0; i < plan.Count; i++)
-                    {
-                        int idx = i;
-                        var t = plan[i];
-                        if (string.IsNullOrWhiteSpace(t.ContentUri)) continue;
-                        tasks.Add(Task.Run(async () =>
-                        {
-                            // Cancellation is handled without throwing so a debugger doesn't break on it.
-                            try { await gate.WaitAsync(token).ConfigureAwait(false); }
-                            catch (OperationCanceledException) { return; }
-                            try
-                            {
-                                if (token.IsCancellationRequested) return;
-                                if (Interlocked.Read(ref totalBytes) >= cap) { Interlocked.Increment(ref skipped); return; }
-
-                                var f = api.EnsureGlb(t.ContentUri, t.StableKey, true, out long bytes, out bool fromCache, out TileCacheMetadata meta);
-                                long after = Interlocked.Add(ref totalBytes, bytes);
-                                if (after > cap)
-                                {
-                                    // Over the soft cap: drop this tile (delete if freshly downloaded so a larger cap can fetch it later).
-                                    Interlocked.Add(ref totalBytes, -bytes);
-                                    Interlocked.Increment(ref skipped);
-                                    if (!fromCache) { try { File.Delete(f); } catch { } }
-                                    return;
-                                }
-                                var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
-                                slots[idx] = tr;
-                                pending.Enqueue(tr);                 // progressive loading
-                                RequestProgressiveUpdate(token);
-                            }
-                            catch (Exception ex)
-                            {
-                                Interlocked.Increment(ref failed);
-                                Interlocked.CompareExchange(ref firstError, ex, null);
-                            }
-                            finally
-                            {
-                                gate.Release();
-                                Interlocked.Increment(ref _jobDone);
-                                ReportProgress(token);
-                            }
-                        }));
-                    }
-                    Task.WaitAll(tasks.ToArray()); // tasks return (not throw) on cancel
-                }
-
+                var slots = found.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToArray(); // plan order
                 if (token.IsCancellationRequested) return null;
-                result.Tiles = slots.Where(r => r != null).ToList(); // plan order
+                result.Tiles = slots.ToList();
                 result.TotalBytes = Interlocked.Read(ref totalBytes);
                 result.SkippedForCap = skipped;
 
@@ -830,6 +857,7 @@ namespace Heron
             _jobContext = null;
             _jobCts = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
+            _activeWalker = null; _planningDone = false;
 
             // Import anything not yet imported progressively, then take the accumulated results.
             ImportPending(int.MaxValue);
