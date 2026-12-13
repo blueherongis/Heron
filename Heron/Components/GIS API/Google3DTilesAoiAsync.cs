@@ -70,6 +70,7 @@ namespace Heron
         // Download threads queue finished tiles. A UI tick (~4 per second, never more than one queued)
         // imports queued GLBs one at a time within a small time budget, hands the ECEF meshes to ONE
         // background thread that converts them to model coordinates, and collects the finished meshes.
+        private const int ConcurrentChildFetches = 4;      // child tileset JSON fetched in parallel while planning
         private const int UiTickMs = 250;                  // progress + import tick
         private const int UiImportBudgetMs = 40;           // max UI-thread import time per tick
         private const int OutputRefreshMs = 3000;          // outputs mode: at most one progressive solve per 3 s
@@ -1025,13 +1026,16 @@ namespace Heron
                 _jobPhase = "Planning";
                 ReportProgress(token);
                 List<PlannedTile> plan;
+                walker.ConcurrentChildFetches = ConcurrentChildFetches;
+                var planSw = System.Diagnostics.Stopwatch.StartNew();
                 try { plan = walker.PlanDownloads(root); }
                 finally { walker.TilePlanned = null; }
+                result.Info.Add(string.Format("Planning (tileset walk) took {0:F1} s", planSw.Elapsed.TotalSeconds));
                 _planningDone = true;
                 if (token.IsCancellationRequested) return null;
 
                 foreach (var line in walker.Stats.ToInfoLines()) result.Info.Add(line);
-                result.Info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
+                result.Info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1} (up to {2} at a time)", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork, ConcurrentChildFetches));
                 result.Planned = plan.Count;
                 if (plan.Count == 0)
                 {

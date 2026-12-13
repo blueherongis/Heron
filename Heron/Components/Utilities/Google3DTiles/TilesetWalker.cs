@@ -198,6 +198,13 @@ namespace Heron.Utilities.Google3DTiles
         /// <summary>When cancelled, the traversal stops early and returns what it has planned so far.</summary>
         public System.Threading.CancellationToken Cancellation { get; set; }
 
+        /// <summary>
+        /// Child tilesets fetched at the same time. 1 (default) = the original one-at-a-time traversal.
+        /// Above 1, fetches run on background tasks while the traversal itself stays on this thread
+        /// (stats, budgets and plan lists are only touched here); the planned set is the same, only the order differs.
+        /// </summary>
+        public int ConcurrentChildFetches { get; set; } = 1;
+
         private int _liveJsonFetches;
         private int _livePlanned;
         /// <summary>Child tileset lookups so far in the current traversal (readable from other threads).</summary>
@@ -243,9 +250,48 @@ namespace Heron.Utilities.Google3DTiles
             long totalIntersectMs = 0;
             int intersectCount = 0;
 
-            while (stack.Count > 0)
+            // Concurrent child-tileset fetches (ConcurrentChildFetches > 1): results come back through this queue.
+            int maxConcurrent = Math.Max(1, ConcurrentChildFetches);
+            var fetched = new System.Collections.Concurrent.BlockingCollection<System.Tuple<TileNode, int, string>>();
+            var fetchGate = new System.Threading.SemaphoreSlim(maxConcurrent);
+            int fetchesInFlight = 0;
+            System.Action<string, string, int, string> fetchChild = (jsonUri, key, d, refine) =>
+            {
+                if (maxConcurrent <= 1)
+                {
+                    Tileset ts = null;
+                    try { ts = _api.GetChildTileset(jsonUri, key); } catch { }
+                    if (ts?.Root != null) stack.Push(System.Tuple.Create(ts.Root, d, ts.Refine ?? refine));
+                    return;
+                }
+                fetchesInFlight++;
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    Tileset ts = null;
+                    fetchGate.Wait();
+                    try { if (!Cancellation.IsCancellationRequested) ts = _api.GetChildTileset(jsonUri, key); }
+                    catch { }
+                    finally { fetchGate.Release(); }
+                    fetched.Add(ts?.Root != null ? System.Tuple.Create(ts.Root, d, ts.Refine ?? refine) : null);
+                });
+            };
+
+            while (stack.Count > 0 || fetchesInFlight > 0)
             {
                 if (Cancellation.IsCancellationRequested) break;
+                // Take finished fetches; wait for one only when there is nothing else to do.
+                if (fetchesInFlight > 0)
+                {
+                    System.Tuple<TileNode, int, string> done;
+                    if (stack.Count == 0)
+                    {
+                        if (!fetched.TryTake(out done, 100)) continue; // re-checks cancellation
+                        fetchesInFlight--;
+                        if (done != null) stack.Push(done);
+                    }
+                    while (fetched.TryTake(out done)) { fetchesInFlight--; if (done != null) stack.Push(done); }
+                    if (stack.Count == 0) continue;
+                }
                 System.Threading.Volatile.Write(ref _liveJsonFetches, jsonFetches);
                 System.Threading.Volatile.Write(ref _livePlanned, planned.Count);
                 if (planned.Count >= TilePlanBudget) { stats.HitTilePlanBudget = true; break; }
@@ -324,16 +370,7 @@ namespace Heron.Utilities.Google3DTiles
                                 visitedJson.Add(uri);
                                 jsonFetches++;
                                 stats.ExpandedJsonAtMaxDepth++;
-                                Tileset subTs = null;
-                                try 
-                                { 
-                                    subTs = _api.GetChildTileset(uri, TileIdentity.ComputeStableKey(node, nodeRefine));
-                                }
-                                catch { }
-                                if (subTs?.Root != null)
-                                {
-                                    stack.Push(System.Tuple.Create(subTs.Root, depth, subTs.Refine ?? nodeRefine));
-                                }
+                                fetchChild(uri, TileIdentity.ComputeStableKey(node, nodeRefine), depth, nodeRefine);
                             }
                         }
                         else if (isGlbContent)
@@ -366,12 +403,12 @@ namespace Heron.Utilities.Google3DTiles
                                 // Example: wrap SafeFetchChildTileset
                                 // (replace calls)
                                 fetchStopwatch.Restart();
-                                var subTs = SafeFetchChildTileset(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), visitedJson, ref jsonFetches);
+                                visitedJson.Add(childUri);
+                                jsonFetches++;
+                                fetchChild(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), depth, nodeRefine);
                                 fetchStopwatch.Stop();
                                 totalFetchMs += fetchStopwatch.ElapsedMilliseconds;
                                 if (fetchStopwatch.ElapsedMilliseconds > 0) fetchCount++;
-                                if (subTs?.Root != null)
-                                    stack.Push(System.Tuple.Create(subTs.Root, depth, subTs.Refine ?? nodeRefine));
                             }
                             continue;
                         }
