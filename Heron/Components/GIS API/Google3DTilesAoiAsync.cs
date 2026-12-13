@@ -66,6 +66,21 @@ namespace Heron
         private volatile string _jobPhase = "";    // e.g. "Planning", "Downloading"
         private DateTime _lastProgressPaint = DateTime.MinValue;
 
+        // ---- Progressive loading (step 2) ----
+        private const int ProgressiveIntervalMs = 1200;   // at most one progressive update per ~1.2 s
+        private const int MaxImportsPerUpdate = 16;       // GLBs imported per progressive update
+        private bool showTilesInOutputsWhileLoading = true; // right-click option, persisted
+        private System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> _pending =
+            new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>(); // written by download threads
+        private int _updateScheduled;                      // 0/1, Interlocked
+        // Accumulated results for the current job (UI thread only)
+        private readonly List<Mesh> _accMeshes = new List<Mesh>();
+        private readonly List<Grasshopper.Kernel.Types.GH_Material> _accMats = new List<Grasshopper.Kernel.Types.GH_Material>();
+        private readonly List<string> _accFiles = new List<string>();
+        private readonly HashSet<string> _accCopyrights = new HashSet<string>();
+        private readonly List<string> _accNotes = new List<string>();
+        private BoundingBox _accBox = BoundingBox.Empty;
+
         // Component options (previously dynamic inputs)
         private bool clearCacheOption = false;
         private double maxSizeGbOption = 1.0; // soft cap in GB
@@ -130,6 +145,12 @@ namespace Heron
             Menu_AppendSeparator(menu);
 
             Menu_AppendItem(menu,
+                "Show tiles in outputs while loading",
+                (s, e) => { showTilesInOutputsWhileLoading = !showTilesInOutputsWhileLoading; ExpirePreview(true); },
+                true,
+                showTilesInOutputsWhileLoading);
+
+            Menu_AppendItem(menu,
                 $"Clear Cache Before Download: {(clearCacheOption ? "On" : "Off")}",
                 (s, e) => { clearCacheOption = !clearCacheOption; ExpireSolution(true); },
                 true,
@@ -161,6 +182,7 @@ namespace Heron
         {
             writer.SetBoolean("ClearCacheOption", clearCacheOption);
             writer.SetDouble("MaxSizeGbOption", maxSizeGbOption);
+            writer.SetBoolean("ShowTilesInOutputsWhileLoading", showTilesInOutputsWhileLoading);
             return base.Write(writer);
         }
 
@@ -168,6 +190,7 @@ namespace Heron
         {
             if (reader.ItemExists("ClearCacheOption")) clearCacheOption = reader.GetBoolean("ClearCacheOption");
             if (reader.ItemExists("MaxSizeGbOption")) maxSizeGbOption = reader.GetDouble("MaxSizeGbOption");
+            if (reader.ItemExists("ShowTilesInOutputsWhileLoading")) showTilesInOutputsWhileLoading = reader.GetBoolean("ShowTilesInOutputsWhileLoading");
             return base.Read(reader);
         }
 
@@ -368,10 +391,17 @@ namespace Heron
             }
             if (download && _jobKey == jobKey && _jobCts != null && !_jobCts.IsCancellationRequested)
             {
-                // Same inputs, job still running: just report progress.
+                // Same inputs, job still running (progressive update or unrelated re-solve):
+                // import whatever has arrived and output it. Never starts or cancels the job.
+                ImportPending(MaxImportsPerUpdate);
                 info.Add("Background download in progress...");
+                info.Add(string.Format("Tiles loaded so far: {0} files, {1} meshes", _accFiles.Count, _accMeshes.Count));
                 Message = ProgressMessage();
-                SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
+                if (showTilesInOutputsWhileLoading)
+                    SetOutputs(da, info, new List<string>(_accFiles), new List<Mesh>(_accMeshes), _accMats.Cast<object>().ToList(), string.Empty);
+                else
+                    SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty); // drawn by preview only
+                if (!_pending.IsEmpty) RequestProgressiveUpdate(_jobCts.Token); // more arrived than one update imports
                 return;
             }
             // Inputs changed (or Run=false): stop any running job, and say why.
@@ -540,6 +570,97 @@ namespace Heron
             _jobContext = null;
             _jobResult = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
+            ClearAccumulated();
+        }
+
+        private void ClearAccumulated()
+        {
+            _pending = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
+            Interlocked.Exchange(ref _updateScheduled, 0);
+            _accMeshes.Clear(); _accMats.Clear(); _accFiles.Clear(); _accCopyrights.Clear(); _accNotes.Clear();
+            _accBox = BoundingBox.Empty;
+        }
+
+        /// <summary>
+        /// Called from download threads when a tile arrives. Schedules at most one progressive update per
+        /// ProgressiveIntervalMs on the UI thread. Outputs mode: a solve (which imports + sets outputs).
+        /// Preview-only mode: import directly on the UI thread and redraw, so downstream does not recompute.
+        /// </summary>
+        private void RequestProgressiveUpdate(CancellationToken token)
+        {
+            if (Interlocked.CompareExchange(ref _updateScheduled, 1, 0) != 0) return;
+            Task.Delay(ProgressiveIntervalMs).ContinueWith(_ =>
+            {
+                Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
+                {
+                    Interlocked.Exchange(ref _updateScheduled, 0);
+                    if (token.IsCancellationRequested || _jobResult != null) return; // cancelled, or final solve will handle it
+                    if (showTilesInOutputsWhileLoading)
+                    {
+                        var doc = OnPingDocument();
+                        if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
+                    }
+                    else
+                    {
+                        ImportPending(MaxImportsPerUpdate);
+                        if (!_pending.IsEmpty) RequestProgressiveUpdate(token);
+                        ExpirePreview(true);
+                        Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
+                    }
+                }));
+            }, TaskScheduler.Default);
+        }
+
+        /// <summary>UI thread: import up to max queued GLBs (batch-mode import) and append to the accumulated results.</summary>
+        private void ImportPending(int max)
+        {
+            var batch = new List<string>();
+            while (batch.Count < max && _pending.TryDequeue(out var r))
+            {
+                if (r?.FilePath != null && !_accFiles.Contains(r.FilePath)) batch.Add(r.FilePath);
+            }
+            if (batch.Count == 0) return;
+
+            for (int i = 0; i < batch.Count; i += ImportBatchSize)
+            {
+                var sub = batch.Skip(i).Take(ImportBatchSize).ToList();
+                var meshes = TileImporter.ImportMeshesOriented(sub, out var mats, out var notes, out var copyrights);
+                if (meshes != null)
+                {
+                    _accMeshes.AddRange(meshes);
+                    foreach (var m in meshes) if (m != null) _accBox.Union(m.GetBoundingBox(false));
+                }
+                if (mats != null) _accMats.AddRange(mats);
+                if (notes != null) _accNotes.AddRange(notes);
+                if (copyrights != null) _accCopyrights.UnionWith(copyrights);
+                _accFiles.AddRange(sub);
+            }
+        }
+
+        // Preview-only mode: draw tiles loaded so far (outputs are still empty while loading).
+        private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _accMeshes.Count > 0;
+
+        public override BoundingBox ClippingBox
+        {
+            get
+            {
+                var box = base.ClippingBox;
+                if (DrawAccumulatedPreview) box.Union(_accBox);
+                return box;
+            }
+        }
+
+        public override void DrawViewportMeshes(IGH_PreviewArgs args)
+        {
+            base.DrawViewportMeshes(args);
+            if (!DrawAccumulatedPreview) return;
+            for (int i = 0; i < _accMeshes.Count; i++)
+            {
+                var m = _accMeshes[i];
+                if (m == null) continue;
+                var mat = (i < _accMats.Count && _accMats[i]?.Value != null) ? _accMats[i].Value : args.ShadeMaterial;
+                args.Display.DrawMeshShaded(m, mat);
+            }
         }
 
         private void StartJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker)
@@ -600,6 +721,7 @@ namespace Heron
                     return result;
                 }
 
+                var pending = _pending; // this job's queue
                 _jobPhase = "Downloading";
                 Interlocked.Exchange(ref _jobTotal, plan.Count);
                 Interlocked.Exchange(ref _jobDone, 0);
@@ -640,7 +762,10 @@ namespace Heron
                                     if (!fromCache) { try { File.Delete(f); } catch { } }
                                     return;
                                 }
-                                slots[idx] = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
+                                var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
+                                slots[idx] = tr;
+                                pending.Enqueue(tr);                 // progressive loading
+                                RequestProgressiveUpdate(token);
                             }
                             catch (Exception ex)
                             {
@@ -706,6 +831,15 @@ namespace Heron
             _jobCts = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
 
+            // Import anything not yet imported progressively, then take the accumulated results.
+            ImportPending(int.MaxValue);
+            var accMeshes = new List<Mesh>(_accMeshes);
+            var accMats = new List<Grasshopper.Kernel.Types.GH_Material>(_accMats);
+            var accFiles = new List<string>(_accFiles);
+            var accCopyrights = new HashSet<string>(_accCopyrights);
+            var accNotes = new List<string>(_accNotes);
+            ClearAccumulated();
+
             info.AddRange(result.Info);
             string attribution = string.Empty;
 
@@ -717,25 +851,26 @@ namespace Heron
                 return;
             }
 
-            var files = result.Tiles.Select(r => r.FilePath).ToList();
-            var meshes = new List<Mesh>();
-            var mats = new List<Grasshopper.Kernel.Types.GH_Material>();
-            var copyrights = new HashSet<string>();
+            // Tiles that arrived but were never imported (e.g. queued after the last update) are imported here.
+            var leftovers = result.Tiles.Select(r => r.FilePath).Where(fp => fp != null && !accFiles.Contains(fp)).ToList();
+            if (leftovers.Count > 0)
+            {
+                var lm = TileImporter.ImportMeshesOriented(leftovers, out var lmats, out var lnotes, out var lcopy);
+                if (lm != null) accMeshes.AddRange(lm);
+                if (lmats != null) accMats.AddRange(lmats);
+                if (lnotes != null) accNotes.AddRange(lnotes);
+                if (lcopy != null) accCopyrights.UnionWith(lcopy);
+                accFiles.AddRange(leftovers);
+            }
+
+            var files = accFiles;
+            var meshes = accMeshes;
+            var mats = accMats;
+            var copyrights = accCopyrights;
+            info.AddRange(accNotes);
 
             if (files.Count > 0)
             {
-                Message = "Importing meshes...";
-                // Batched so step 2 (progressive output) can import and emit batches as they arrive.
-                for (int i = 0; i < files.Count; i += ImportBatchSize)
-                {
-                    var batch = files.Skip(i).Take(ImportBatchSize).ToList();
-                    var batchMeshes = TileImporter.ImportMeshesOriented(batch, out var batchMats, out var batchNotes, out var batchCopyrights);
-                    if (batchMeshes != null) meshes.AddRange(batchMeshes);
-                    if (batchMats != null) mats.AddRange(batchMats);
-                    if (batchNotes != null) info.AddRange(batchNotes);
-                    if (batchCopyrights != null) copyrights.UnionWith(batchCopyrights);
-                }
-
                 if (copyrights.Count > 0)
                 {
                     attribution = string.Join("; ", copyrights);
