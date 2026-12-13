@@ -66,13 +66,48 @@ namespace Heron
         private volatile string _jobPhase = "";    // e.g. "Planning", "Downloading"
         private DateTime _lastProgressPaint = DateTime.MinValue;
 
-        // ---- Progressive loading (step 2) ----
-        private const int ProgressiveIntervalMs = 1200;   // at most one progressive update per ~1.2 s
-        private const int MaxImportsPerUpdate = 16;       // GLBs imported per progressive update
+        // ---- Progressive loading ----
+        // Download threads queue finished tiles. A UI tick (~4 per second, never more than one queued)
+        // imports queued GLBs one at a time within a small time budget, hands the ECEF meshes to ONE
+        // background thread that converts them to model coordinates, and collects the finished meshes.
+        private const int UiTickMs = 250;                  // progress + import tick
+        private const int UiImportBudgetMs = 40;           // max UI-thread import time per tick
+        private const int OutputRefreshMs = 3000;          // outputs mode: at most one progressive solve per 3 s
+        private const int PreviewRefreshMs = 1000;         // preview mode: at most one redraw per second
         private bool showTilesInOutputsWhileLoading = true; // right-click option, persisted
-        private System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> _pending =
-            new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>(); // written by download threads
-        private int _updateScheduled;                      // 0/1, Interlocked
+
+        private sealed class OrientedTile
+        {
+            public string File;
+            public List<Mesh> Meshes = new List<Mesh>();
+            public List<Grasshopper.Kernel.Types.GH_Material> Materials = new List<Grasshopper.Kernel.Types.GH_Material>();
+            public string Copyright;
+            public List<string> Notes = new List<string>();
+        }
+
+        /// <summary>Everything belonging to one job's progressive pipeline (replaced per job).</summary>
+        private sealed class Pipeline
+        {
+            public CancellationToken Token;
+            public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> Downloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
+            public System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile> ToOrient = new System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile>();
+            public System.Collections.Concurrent.ConcurrentQueue<OrientedTile> Oriented = new System.Collections.Concurrent.ConcurrentQueue<OrientedTile>();
+            public TileImportSession Session = new TileImportSession(); // UI thread only
+            public TileOrienter Orienter;                                // orient thread only
+            public Task OrientWorker;
+            public Timer UiTimer;
+            public int TickQueued;           // 0/1
+            public int InFlight;             // imported on UI, not yet collected back from the orient thread
+            public volatile JobResult DownloadResult; // set when downloads are finished
+            public DateTime LastRefresh = DateTime.UtcNow;
+            public bool NewSinceRefresh;
+            public string LastMessage;
+            // Instrumentation
+            public long UiImportMs, OrientMs, MaxTickMs;
+            public int Ticks, Imported, ProgressSolves, PreviewRedraws, MessageRepaints;
+        }
+        private Pipeline _pipe;
+
         // Accumulated results for the current job (UI thread only)
         private readonly List<Mesh> _accMeshes = new List<Mesh>();
         private readonly List<Grasshopper.Kernel.Types.GH_Material> _accMats = new List<Grasshopper.Kernel.Types.GH_Material>();
@@ -392,8 +427,7 @@ namespace Heron
             if (download && _jobKey == jobKey && _jobCts != null && !_jobCts.IsCancellationRequested)
             {
                 // Same inputs, job still running (progressive update or unrelated re-solve):
-                // import whatever has arrived and output it. Never starts or cancels the job.
-                ImportPending(MaxImportsPerUpdate);
+                // output what has been loaded so far. No importing here; never starts or cancels the job.
                 info.Add("Background download in progress...");
                 info.Add(string.Format("Tiles loaded so far: {0} files, {1} meshes", _accFiles.Count, _accMeshes.Count));
                 Message = ProgressMessage();
@@ -401,7 +435,6 @@ namespace Heron
                     SetOutputs(da, info, new List<string>(_accFiles), new List<Mesh>(_accMeshes), _accMats.Cast<object>().ToList(), string.Empty);
                 else
                     SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty); // drawn by preview only
-                if (!_pending.IsEmpty) RequestProgressiveUpdate(_jobCts.Token); // more arrived than one update imports
                 return;
             }
             // Inputs changed (or Run=false): stop any running job, and say why.
@@ -581,70 +614,143 @@ namespace Heron
             _jobResult = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
             _activeWalker = null; _planningDone = false;
+            ShutdownPipeline();
             ClearAccumulated();
         }
 
         private void ClearAccumulated()
         {
-            _pending = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
-            Interlocked.Exchange(ref _updateScheduled, 0);
             _accMeshes.Clear(); _accMats.Clear(); _accFiles.Clear(); _accCopyrights.Clear(); _accNotes.Clear();
             _accBox = BoundingBox.Empty;
         }
 
-        /// <summary>
-        /// Called from download threads when a tile arrives. Schedules at most one progressive update per
-        /// ProgressiveIntervalMs on the UI thread. Outputs mode: a solve (which imports + sets outputs).
-        /// Preview-only mode: import directly on the UI thread and redraw, so downstream does not recompute.
-        /// </summary>
-        private void RequestProgressiveUpdate(CancellationToken token)
+        /// <summary>UI thread: stop the tick, end the orient thread and release the headless import doc.</summary>
+        private void ShutdownPipeline()
         {
-            if (Interlocked.CompareExchange(ref _updateScheduled, 1, 0) != 0) return;
-            Task.Delay(ProgressiveIntervalMs).ContinueWith(_ =>
+            var pipe = _pipe;
+            _pipe = null;
+            if (pipe == null) return;
+            try { pipe.UiTimer?.Dispose(); } catch { }
+            try { pipe.ToOrient.CompleteAdding(); } catch { }   // orient thread finishes its loop and disposes the orienter
+            try { pipe.Session.Dispose(); } catch { }
+        }
+
+        private void StartPipeline(CancellationToken token)
+        {
+            var pipe = new Pipeline { Token = token };
+            // GDAL transforms for the orient thread are created here, on the UI thread, from the current SRS setup.
+            pipe.Orienter = new TileOrienter();
+            pipe.OrientWorker = Task.Run(() =>
             {
-                Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
+                try
                 {
-                    Interlocked.Exchange(ref _updateScheduled, 0);
-                    if (token.IsCancellationRequested || _jobResult != null) return; // cancelled, or final solve will handle it
-                    if (showTilesInOutputsWhileLoading)
+                    foreach (var raw in pipe.ToOrient.GetConsumingEnumerable())
                     {
+                        var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes };
+                        if (!token.IsCancellationRequested)
+                        {
+                            var sw = System.Diagnostics.Stopwatch.StartNew();
+                            foreach (var m in raw.EcefMeshes)
+                            {
+                                try { ot.Meshes.Add(pipe.Orienter.Orient(m)); }
+                                catch (Exception ex) { ot.Notes.Add("Orient failed for " + Path.GetFileName(raw.File) + ": " + ex.Message); }
+                            }
+                            Interlocked.Add(ref pipe.OrientMs, sw.ElapsedMilliseconds);
+                        }
+                        pipe.Oriented.Enqueue(ot);
+                    }
+                }
+                finally { pipe.Orienter.Dispose(); }
+            });
+            pipe.UiTimer = new Timer(_ =>
+            {
+                // Never more than one tick queued on the UI thread.
+                if (Interlocked.CompareExchange(ref pipe.TickQueued, 1, 0) != 0) return;
+                Rhino.RhinoApp.InvokeOnUiThread((Action)(() => UiTick(pipe)));
+            }, null, UiTickMs, UiTickMs);
+            _pipe = pipe;
+        }
+
+        /// <summary>UI thread, ~4 Hz: progress message, time-boxed imports, collect oriented meshes, refresh, finish.</summary>
+        private void UiTick(Pipeline pipe)
+        {
+            var tickSw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                if (pipe != _pipe || pipe.Token.IsCancellationRequested) return;
+                pipe.Ticks++;
+
+                // 1. Progress message (repaint the canvas only when the text changes)
+                var msg = ProgressMessage();
+                if (msg != pipe.LastMessage)
+                {
+                    pipe.LastMessage = msg;
+                    Message = msg;
+                    OnDisplayExpired(false);
+                    pipe.MessageRepaints++;
+                }
+
+                // 2. Import downloaded GLBs one at a time within the time budget
+                var importSw = System.Diagnostics.Stopwatch.StartNew();
+                while (importSw.ElapsedMilliseconds < UiImportBudgetMs && pipe.Downloaded.TryDequeue(out var tr))
+                {
+                    if (tr?.FilePath == null) continue;
+                    var raw = pipe.Session.ImportRaw(tr.FilePath);
+                    Interlocked.Increment(ref pipe.InFlight);
+                    pipe.ToOrient.Add(raw);
+                    pipe.Imported++;
+                }
+                pipe.UiImportMs += importSw.ElapsedMilliseconds;
+
+                // 3. Collect meshes the orient thread has finished
+                while (pipe.Oriented.TryDequeue(out var ot))
+                {
+                    Interlocked.Decrement(ref pipe.InFlight);
+                    foreach (var m in ot.Meshes) { _accMeshes.Add(m); _accBox.Union(m.GetBoundingBox(false)); }
+                    _accMats.AddRange(ot.Materials);
+                    _accNotes.AddRange(ot.Notes);
+                    if (!string.IsNullOrWhiteSpace(ot.Copyright)) _accCopyrights.Add(ot.Copyright);
+                    _accFiles.Add(ot.File);
+                    pipe.NewSinceRefresh = true;
+                }
+
+                // 4. Finished? (downloads done, nothing waiting to import or orient)
+                if (pipe.DownloadResult != null && pipe.Downloaded.IsEmpty && Volatile.Read(ref pipe.InFlight) == 0)
+                {
+                    try { pipe.UiTimer?.Dispose(); } catch { }
+                    _jobResult = pipe.DownloadResult;
+                    var doc = OnPingDocument();
+                    if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
+                    return;
+                }
+
+                // 5. Throttled refresh of what is shown
+                if (pipe.NewSinceRefresh)
+                {
+                    var since = (DateTime.UtcNow - pipe.LastRefresh).TotalMilliseconds;
+                    if (showTilesInOutputsWhileLoading && since >= OutputRefreshMs)
+                    {
+                        pipe.NewSinceRefresh = false; pipe.LastRefresh = DateTime.UtcNow; pipe.ProgressSolves++;
                         var doc = OnPingDocument();
                         if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
                     }
-                    else
+                    else if (!showTilesInOutputsWhileLoading && since >= PreviewRefreshMs)
                     {
-                        ImportPending(MaxImportsPerUpdate);
-                        if (!_pending.IsEmpty) RequestProgressiveUpdate(token);
+                        pipe.NewSinceRefresh = false; pipe.LastRefresh = DateTime.UtcNow; pipe.PreviewRedraws++;
                         ExpirePreview(true);
                         Rhino.RhinoDoc.ActiveDoc?.Views.Redraw();
                     }
-                }));
-            }, TaskScheduler.Default);
-        }
-
-        /// <summary>UI thread: import up to max queued GLBs (batch-mode import) and append to the accumulated results.</summary>
-        private void ImportPending(int max)
-        {
-            var batch = new List<string>();
-            while (batch.Count < max && _pending.TryDequeue(out var r))
-            {
-                if (r?.FilePath != null && !_accFiles.Contains(r.FilePath)) batch.Add(r.FilePath);
-            }
-            if (batch.Count == 0) return;
-
-            for (int i = 0; i < batch.Count; i += ImportBatchSize)
-            {
-                var sub = batch.Skip(i).Take(ImportBatchSize).ToList();
-                var meshes = TileImporter.ImportMeshesOriented(sub, out var mats, out var notes, out var copyrights);
-                if (meshes != null)
-                {
-                    _accMeshes.AddRange(meshes);
-                    foreach (var m in meshes) if (m != null) _accBox.Union(m.GetBoundingBox(false));
                 }
-                if (mats != null) _accMats.AddRange(mats);
-                if (notes != null) _accNotes.AddRange(notes);
-                if (copyrights != null) _accCopyrights.UnionWith(copyrights);
-                _accFiles.AddRange(sub);
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine("G3DTilesAOIAsync UiTick error: " + ex);
+            }
+            finally
+            {
+                long ms = tickSw.ElapsedMilliseconds;
+                if (ms > pipe.MaxTickMs) pipe.MaxTickMs = ms;
+                Interlocked.Exchange(ref pipe.TickQueued, 0);
             }
         }
 
@@ -656,7 +762,7 @@ namespace Heron
             get
             {
                 var box = base.ClippingBox;
-                if (DrawAccumulatedPreview) box.Union(_accBox);
+                if (DrawAccumulatedPreview) box.Union(_accBox); // cached, updated as meshes arrive
                 return box;
             }
         }
@@ -683,6 +789,8 @@ namespace Heron
             _jobContext = ctx;
             _jobPhase = "Connecting";
             var token = cts.Token;
+            StartPipeline(token);
+            var pipe = _pipe;
 
             Task.Run(() => RunJob(ctx, api, walker, token), token)
                 .ContinueWith(t =>
@@ -690,15 +798,7 @@ namespace Heron
                     if (token.IsCancellationRequested || (t.Status == TaskStatus.RanToCompletion && t.Result == null)) return; // superseded or Run=false
                     var result = t.Status == TaskStatus.RanToCompletion ? t.Result
                         : new JobResult { Error = t.Exception?.GetBaseException() ?? new Exception("Background job failed.") };
-                    Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
-                    {
-                        // Only deliver if this job is still the current one.
-                        if (token.IsCancellationRequested || _jobKey != ctx.Key) return;
-                        _jobResult = result;
-                        var doc = OnPingDocument();
-                        if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
-                        else ExpireSolution(true);
-                    }));
+                    pipe.DownloadResult = result; // the UI tick finishes once the import pipeline is drained
                 }, TaskScheduler.Default);
         }
 
@@ -720,7 +820,7 @@ namespace Heron
                 if (token.IsCancellationRequested) return null;
 
                 // ---- Streaming: downloads start as soon as the walker finds each tile ----
-                var pending = _pending; // this job's progressive-import queue
+                var pending = _pipe.Downloaded; // this job's progressive-import queue
                 var found = new System.Collections.Concurrent.ConcurrentDictionary<int, TileDownloadResult>();
                 var tasks = new List<Task>();
                 int planIndex = 0;
@@ -753,8 +853,7 @@ namespace Heron
                         }
                         var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
                         found[idx] = tr;
-                        pending.Enqueue(tr);                 // progressive loading
-                        RequestProgressiveUpdate(token);
+                        pending.Enqueue(tr);                 // picked up by the UI tick
                     }
                     catch (Exception ex)
                     {
@@ -784,12 +883,8 @@ namespace Heron
                 _jobPhase = "Planning";
                 ReportProgress(token);
                 List<PlannedTile> plan;
-                // Refresh "Planning: X tilesets" even before the first tile is found.
-                using (var planTicker = new Timer(_ => ReportProgress(token), null, 500, 500))
-                {
-                    try { plan = walker.PlanDownloads(root); }
-                    finally { walker.TilePlanned = null; }
-                }
+                try { plan = walker.PlanDownloads(root); }
+                finally { walker.TilePlanned = null; }
                 _planningDone = true;
                 if (token.IsCancellationRequested) return null;
 
@@ -832,19 +927,8 @@ namespace Heron
             return result;
         }
 
-        /// <summary>Throttled progress repaint, marshalled to the UI thread.</summary>
-        private void ReportProgress(CancellationToken token)
-        {
-            var now = DateTime.UtcNow;
-            if ((now - _lastProgressPaint).TotalMilliseconds < 250) return;
-            _lastProgressPaint = now;
-            Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
-            {
-                if (token.IsCancellationRequested) return;
-                Message = ProgressMessage();
-                OnDisplayExpired(false);
-            }));
-        }
+        /// <summary>Progress is shown by the UI tick; kept as a no-op so callers stay simple.</summary>
+        private void ReportProgress(CancellationToken token) { }
 
         /// <summary>UI thread: import the finished job's GLBs in batches, write the manifest and set outputs.</summary>
         private void CompleteJob(IGH_DataAccess da, List<string> info)
@@ -859,16 +943,24 @@ namespace Heron
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
             _activeWalker = null; _planningDone = false;
 
-            // Import anything not yet imported progressively, then take the accumulated results.
-            ImportPending(int.MaxValue);
+            // Everything has been imported progressively; take the accumulated results.
+            var pipe = _pipe;
             var accMeshes = new List<Mesh>(_accMeshes);
             var accMats = new List<Grasshopper.Kernel.Types.GH_Material>(_accMats);
             var accFiles = new List<string>(_accFiles);
             var accCopyrights = new HashSet<string>(_accCopyrights);
             var accNotes = new List<string>(_accNotes);
             ClearAccumulated();
+            ShutdownPipeline();
 
             info.AddRange(result.Info);
+            if (pipe != null)
+            {
+                info.Add(string.Format("UI thread: {0} ms importing {1} GLBs over {2} ticks (longest tick {3} ms); background orient: {4} ms",
+                    pipe.UiImportMs, pipe.Imported, pipe.Ticks, pipe.MaxTickMs, Interlocked.Read(ref pipe.OrientMs)));
+                info.Add(string.Format("Progressive solves: {0}, preview redraws: {1}, message repaints: {2}",
+                    pipe.ProgressSolves, pipe.PreviewRedraws, pipe.MessageRepaints));
+            }
             string attribution = string.Empty;
 
             if (result.Error != null)

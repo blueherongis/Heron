@@ -265,7 +265,7 @@ namespace Heron.Utilities.Google3DTiles
         /// Extracts copyright information from a GLB file's asset metadata.
         /// GLB format: 12-byte header + JSON chunk + BIN chunk
         /// </summary>
-        private static string ExtractCopyrightFromGlb(string glbPath)
+        internal static string ExtractCopyrightFromGlb(string glbPath)
         {
             using (var fs = new FileStream(glbPath, FileMode.Open, FileAccess.Read))
             using (var br = new BinaryReader(fs))
