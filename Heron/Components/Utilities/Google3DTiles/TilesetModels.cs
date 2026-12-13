@@ -56,6 +56,32 @@ namespace Heron.Utilities.Google3DTiles
         public int Depth;
         public BoundingVolume BV;
         public string Refine;       // ADD/REPLACE/null
+        public string StableKey;    // session-independent tile identity (TileIdentity), used for the GLB cache name
+    }
+
+    /// <summary>
+    /// Session-independent identity for a tile. Google's GLB URLs change with every session, so the
+    /// cache is keyed on the node's bounding volume, geometric error and refine mode instead.
+    /// </summary>
+    public static class TileIdentity
+    {
+        public static string ComputeStableKey(TileNode node, string refine)
+        {
+            if (node?.BoundingVolume == null) return null;
+            var bv = node.BoundingVolume;
+            string kind; double[] values;
+            if (bv.Box != null && bv.Box.Length > 0) { kind = "box"; values = bv.Box; }
+            else if (bv.Region != null && bv.Region.Length > 0) { kind = "region"; values = bv.Region; }
+            else if (bv.Sphere != null && bv.Sphere.Length > 0) { kind = "sphere"; values = bv.Sphere; }
+            else return null;
+
+            var ci = System.Globalization.CultureInfo.InvariantCulture;
+            var sb = new StringBuilder(kind);
+            foreach (var v in values) sb.Append('|').Append(v.ToString("G15", ci));
+            sb.Append("|ge=").Append(node.GeometricError.ToString("G15", ci));
+            sb.Append("|r=").Append((refine ?? string.Empty).ToUpperInvariant());
+            return sb.ToString();
+        }
     }
 
 }

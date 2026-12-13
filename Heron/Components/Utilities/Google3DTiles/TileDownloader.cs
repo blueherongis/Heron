@@ -8,6 +8,12 @@ namespace Heron.Utilities.Google3DTiles
         public string FilePath { get; set; }
         public long Bytes { get; set; }
         public TileCacheMetadata CacheMetadata { get; set; }
+        /// <summary>True if the tile was read from the disk cache rather than downloaded.</summary>
+        public bool FromCache { get; set; }
+        /// <summary>The tile content URI as given by the tileset (for diagnostics).</summary>
+        public string ContentUri { get; set; }
+        /// <summary>Session-independent tile identity used for the cache file name (for diagnostics).</summary>
+        public string StableKey { get; set; }
     }
 
     public class TileDownloader
@@ -65,7 +71,8 @@ namespace Heron.Utilities.Google3DTiles
 
                     // Try HEAD first for uncached tiles when downloading (cheap) to avoid overshoot.
                     long estSize = -1;
-                    if (download)
+                    // Skip the HEAD request when the tile is already on disk (no network call needed).
+                    if (download && !_api.IsGlbCached(uri, t.StableKey))
                     {
                         estSize = _api.HeadContentLength(uri);
                         if (estSize > 0)
@@ -80,7 +87,7 @@ namespace Heron.Utilities.Google3DTiles
                     }
 
                     // Now actually ensure the file (may download or pull from cache)
-                    var f = _api.EnsureGlb(uri, download, out bytes, out fromCache, out cacheMetadata);
+                    var f = _api.EnsureGlb(uri, t.StableKey, download, out bytes, out fromCache, out cacheMetadata);
 
                     // If HEAD failed (estSize==-1) and we now know the real size after download; enforce cap.
                     if (totalBytes + bytes > _capBytes)
@@ -104,7 +111,10 @@ namespace Heron.Utilities.Google3DTiles
                     {
                         FilePath = f,
                         Bytes = bytes,
-                        CacheMetadata = cacheMetadata
+                        CacheMetadata = cacheMetadata,
+                        FromCache = fromCache,
+                        ContentUri = uri,
+                        StableKey = t.StableKey
                     });
                     totalBytes += bytes;
 

@@ -22,86 +22,261 @@ namespace Heron.Utilities.Google3DTiles
             _cacheFolder = cacheFolder ?? throw new ArgumentNullException(nameof(cacheFolder));
         }
 
+        // ------------------------------------------------------------------
+        // Process-wide root tileset cache.
+        // Every request to root.json is a billable event. The root response
+        // carries a session token (in its child URIs) that stays valid for
+        // ~3 hours, so we keep one root response per API key and reuse it
+        // across solves and components for up to RootCacheLifetime.
+        // ------------------------------------------------------------------
+        private sealed class RootCacheEntry
+        {
+            public string Json;
+            public string Session;
+            public DateTime FetchedUtc;
+        }
+
+        private static readonly TimeSpan RootCacheLifetime = TimeSpan.FromHours(2.5);
+        private static readonly Dictionary<string, RootCacheEntry> _rootCache = new Dictionary<string, RootCacheEntry>(StringComparer.Ordinal);
+        private static readonly object _rootCacheLock = new object();
+        private static int _rootNetworkFetchCount;
+
+        /// <summary>
+        /// Number of real network requests made to root.json in this process (Rhino session).
+        /// </summary>
+        public static int RootNetworkFetchCount => System.Threading.Volatile.Read(ref _rootNetworkFetchCount);
+
+        /// <summary>
+        /// Clears the cached root tileset for every API key. The next GetRootTileset() call fetches from the network.
+        /// </summary>
+        public static void InvalidateRootCache()
+        {
+            lock (_rootCacheLock) { _rootCache.Clear(); }
+        }
+
+        /// <summary>
+        /// Clears the cached root tileset for one API key.
+        /// </summary>
+        public static void InvalidateRootCache(string apiKey)
+        {
+            if (string.IsNullOrEmpty(apiKey)) return;
+            lock (_rootCacheLock) { _rootCache.Remove(apiKey); }
+        }
+
+        /// <summary>
+        /// Returns the root tileset JSON for an API key, from the process-wide cache when it is
+        /// younger than RootCacheLifetime, otherwise from the network (billable).
+        /// The lock is held across the fetch so concurrent callers never trigger duplicate root requests.
+        /// </summary>
+        public static string GetRootTilesetJson(string apiKey, out string session, out bool fromCache)
+        {
+            if (string.IsNullOrEmpty(apiKey)) throw new ArgumentNullException(nameof(apiKey));
+
+            lock (_rootCacheLock)
+            {
+                if (_rootCache.TryGetValue(apiKey, out var entry) &&
+                    DateTime.UtcNow - entry.FetchedUtc < RootCacheLifetime)
+                {
+                    session = entry.Session;
+                    fromCache = true;
+                    return entry.Json;
+                }
+
+                var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={apiKey}";
+                string json;
+                using (var resp = _http.GetAsync(rootUrl).GetAwaiter().GetResult())
+                {
+                    // Count every request that reached Google, successful or not.
+                    System.Threading.Interlocked.Increment(ref _rootNetworkFetchCount);
+                    if (!resp.IsSuccessStatusCode)
+                        throw new Exception($"HTTP {(int)resp.StatusCode} when fetching root tileset.");
+                    json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                }
+
+                session = ExtractSessionFromJson(json);
+                _rootCache[apiKey] = new RootCacheEntry { Json = json, Session = session, FetchedUtc = DateTime.UtcNow };
+                fromCache = false;
+                return json;
+            }
+        }
+
+        /// <summary>
+        /// True if the last GetRootTileset() call on this instance was served from the in-memory cache (no billable request).
+        /// </summary>
+        public bool LastRootFromCache { get; private set; }
+
         public Tileset GetRootTileset()
         {
-            // Root tileset is always JSON; pass explicit key here, session is captured from follow-up requests
-            //var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
-            //var json = GetString(rootUrl);
-            //var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
-            //return ts;
+            var json = GetRootTilesetJson(_apiKey, out var session, out var fromCache);
+            LastRootFromCache = fromCache;
 
-            // 1. Check if we already have a valid session in the static manager
-            string existingSession = GoogleSessionManager.GetValidSession();
-
-            // We still need the Root URL, but if we have a session, 
-            // we append it to stay in the "Renderer" (free) tier
-            var rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={_apiKey}";
-            if (!string.IsNullOrEmpty(existingSession))
+            Tileset ts;
+            try
             {
-                // I commented this out because appending the session to the root url doesn't work any more, it results in a bad request error.
-                // The session is now only valid for child tileset requests, not the root url.
-                // We need to capture the session from the root url response and then use it for subsequent requests, but we can't send it in the root url request itself.
-                rootUrl += $"&session={existingSession}"; 
+                ts = JsonConvert.DeserializeObject<Tileset>(json);
+            }
+            catch
+            {
+                InvalidateRootCache(_apiKey);
+                throw;
+            }
+            if (ts == null)
+            {
+                InvalidateRootCache(_apiKey);
+                throw new Exception("Failed to parse root tileset.");
             }
 
-            var json = GetString(rootUrl);
-            var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse root tileset.");
-            /// not sure if this work correctly.  the session is not part of the root url (newer part of API, seems like Nico's code was ai generated using old methods)
-            /// need to check if i'm getting charged for each movement of the aoi or if the session persists on the billing side.
-            // 2. Capture and update the global session from the response
-            TryCaptureSessionFromUri(rootUrl);
-            if (!string.IsNullOrEmpty(_session))
-            {
-                GoogleSessionManager.UpdateSession(_session);
-            }
-            else if (!GoogleSessionManager.IsSessionValid)
-            {
-                // Try to capture session from the root tileset
-                TryCaptureSessionFromRootTileset(ts);
-                GoogleSessionManager.UpdateSession(_session);
-            }
-
+            // Seed the session so BuildUrl appends it to child requests that lack one.
+            if (!string.IsNullOrEmpty(session)) _session = session;
             return ts;
+        }
+
+        // Child tileset cache counters for this instance (one solve).
+        private int _childFromDisk;
+        private int _childFromNetwork;
+        /// <summary>Child tilesets served from the disk cache by this instance.</summary>
+        public int ChildTilesetsFromDisk => System.Threading.Volatile.Read(ref _childFromDisk);
+        /// <summary>Child tilesets fetched from Google by this instance.</summary>
+        public int ChildTilesetsFromNetwork => System.Threading.Volatile.Read(ref _childFromNetwork);
+
+        /// <summary>Sub-folder of the cache folder holding child tileset JSON.</summary>
+        public const string ChildTilesetFolderName = "tilesets";
+
+        private sealed class ChildTilesetMeta
+        {
+            public string Session { get; set; }
+            public TileCacheMetadata Cache { get; set; }
         }
 
         public Tileset GetChildTileset(string relativeJsonUri)
         {
-            // child.content.uri can be relative ('/v1/3dtiles/...json') — BuildUrl handles host + key + session
+            return GetChildTileset(relativeJsonUri, null);
+        }
+
+        /// <summary>
+        /// Returns a child tileset, from the disk cache when possible.
+        /// The URIs inside a child tileset carry session-specific file IDs (they change every session and,
+        /// as far as we can tell, only work with the session they were issued under), so a cached copy is
+        /// reused only when it was fetched under the current session and its Cache-Control / Expires
+        /// metadata says it is still fresh. stableKey (TileIdentity of the referencing node) names the file;
+        /// without it the URI minus key/session is used.
+        /// </summary>
+        public Tileset GetChildTileset(string relativeJsonUri, string stableKey)
+        {
+            string cachePath = null;
+            try { cachePath = GetChildTilesetCachePath(relativeJsonUri, stableKey); } catch { cachePath = null; }
+
+            // 1. Disk cache (same session + fresh only)
+            if (cachePath != null && !string.IsNullOrEmpty(_session) && File.Exists(cachePath))
+            {
+                var meta = ReadChildMeta(cachePath);
+                if (meta != null &&
+                    string.Equals(meta.Session, _session, StringComparison.Ordinal) &&
+                    !IsTileExpired(meta.Cache))
+                {
+                    try
+                    {
+                        var cachedTs = JsonConvert.DeserializeObject<Tileset>(File.ReadAllText(cachePath));
+                        if (cachedTs != null)
+                        {
+                            System.Threading.Interlocked.Increment(ref _childFromDisk);
+                            return cachedTs;
+                        }
+                    }
+                    catch { /* corrupt cache file: fall through to network */ }
+                }
+            }
+
+            // 2. Network. child.content.uri can be relative ('/v1/3dtiles/...json') — BuildUrl handles host + key + session
             var url = BuildUrl(relativeJsonUri);
-            var json = GetString(url);
+            var json = GetString(url, out var cacheMetadata);
             var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse child tileset.");
+            System.Threading.Interlocked.Increment(ref _childFromNetwork);
             TryCaptureSessionFromUri(relativeJsonUri);
+
+            if (cachePath != null)
+            {
+                try
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(cachePath));
+                    File.WriteAllText(cachePath, json);
+                    var usedSession = GetQueryParam(new Uri(url).Query, "session");
+                    File.WriteAllText(cachePath + ".meta", JsonConvert.SerializeObject(new ChildTilesetMeta { Session = usedSession, Cache = cacheMetadata }));
+                }
+                catch { /* non-critical */ }
+            }
             return ts;
+        }
+
+        /// <summary>Cache path for a child tileset: {cache}/tilesets/{sha1}.json.</summary>
+        public string GetChildTilesetCachePath(string jsonUri, string stableKey)
+        {
+            string basis = !string.IsNullOrEmpty(stableKey)
+                ? "tileset|" + stableKey
+                : NormalizeTileUriForCache(jsonUri);
+            return Path.Combine(_cacheFolder, ChildTilesetFolderName, Sha1(basis) + ".json");
+        }
+
+        private static ChildTilesetMeta ReadChildMeta(string jsonPath)
+        {
+            try
+            {
+                var metaPath = jsonPath + ".meta";
+                if (!File.Exists(metaPath)) return null;
+                return JsonConvert.DeserializeObject<ChildTilesetMeta>(File.ReadAllText(metaPath));
+            }
+            catch { return null; }
         }
 
         public string EnsureGlb(string relativeGlbUri, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
         {
+            return EnsureGlb(relativeGlbUri, null, download, out bytes, out fromCache, out cacheMetadata);
+        }
+
+        /// <summary>
+        /// Returns a local GLB for the tile, downloading it if needed.
+        /// stableKey (from TileIdentity) names the cache file so the same tile is found again across sessions;
+        /// Google's GLB URLs are session-specific and cannot be used for that. Without a stableKey the
+        /// URL (minus key/session) is used. A cached file is reused only while its saved Cache-Control /
+        /// Expires metadata says it is fresh; otherwise it is downloaded again (Download=true).
+        /// </summary>
+        public string EnsureGlb(string relativeGlbUri, string stableKey, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
+        {
             // IMPORTANT: Only GLB content should reach here; TilesetWalker avoids queuing .json
             var url = BuildUrl(relativeGlbUri);
-            var hashName = Sha1(url) + ".glb"; // cache key based on full request (includes key/session)
-            var local = Path.Combine(_cacheFolder, hashName);
-            fromCache = File.Exists(local);
+            // Files written under older naming schemes are left alone; manifests still point at them.
+            var local = GetGlbCachePath(relativeGlbUri, stableKey);
+            bool exists = File.Exists(local);
             bytes = 0;
             cacheMetadata = null;
 
-            if (!download && fromCache)
+            if (!download)
             {
+                if (!exists) throw new Exception("Tile not in cache and Download=false.");
+                // Download disabled: use whatever is on disk (expiry is reported by the manifest validation).
+                fromCache = true;
+                cacheMetadata = ReadGlbMeta(local);
                 bytes = new FileInfo(local).Length;
                 return local;
             }
-            if (!download && !fromCache) throw new Exception("Tile not in cache and Download=false.");
 
-            if (fromCache)
+            if (exists && IsCachedGlbFresh(local, stableKey, out var savedMeta))
             {
+                fromCache = true;
+                cacheMetadata = savedMeta;
                 bytes = new FileInfo(local).Length;
                 return local;
             }
+            fromCache = false;
 
             // Fetch tile content and validate it is a GLB
             using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
             {
                 if (!resp.IsSuccessStatusCode)
+                {
+                    InvalidateRootIfSessionRejected(resp.StatusCode);
                     throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tile content.");
+                }
 
                 var data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
 
@@ -126,11 +301,147 @@ namespace Heron.Utilities.Google3DTiles
 
                 // Extract and return cache metadata for manifest storage
                 cacheMetadata = ExtractCacheMetadata(resp);
+                WriteGlbMeta(local, cacheMetadata);
             }
 
             // Capture session token from the original relative URI if present
             TryCaptureSessionFromUri(relativeGlbUri);
             return local;
+        }
+
+        /// <summary>
+        /// Local cache path for a GLB tile URI. Based only on the tile's path and its query
+        /// parameters other than key and session, so it is stable across sessions and API keys.
+        /// </summary>
+        public string GetGlbCachePath(string glbUri)
+        {
+            return GetGlbCachePath(glbUri, null);
+        }
+
+        /// <summary>
+        /// Local cache path for a GLB tile. Uses the stable tile identity when given (see TileIdentity),
+        /// otherwise the URI without key/session.
+        /// </summary>
+        public string GetGlbCachePath(string glbUri, string stableKey)
+        {
+            string basis = !string.IsNullOrEmpty(stableKey)
+                ? "tile|" + stableKey
+                : NormalizeTileUriForCache(glbUri);
+            return Path.Combine(_cacheFolder, Sha1(basis) + ".glb");
+        }
+
+        /// <summary>Sidecar file holding the Cache-Control/Expires metadata for a cached GLB.</summary>
+        public static string GetGlbMetaPath(string glbPath) => glbPath + ".meta";
+
+        private static TileCacheMetadata ReadGlbMeta(string glbPath)
+        {
+            try
+            {
+                var metaPath = GetGlbMetaPath(glbPath);
+                if (!File.Exists(metaPath)) return null;
+                return JsonConvert.DeserializeObject<TileCacheMetadata>(File.ReadAllText(metaPath));
+            }
+            catch { return null; }
+        }
+
+        private static void WriteGlbMeta(string glbPath, TileCacheMetadata meta)
+        {
+            try
+            {
+                var metaPath = GetGlbMetaPath(glbPath);
+                if (meta == null) { if (File.Exists(metaPath)) File.Delete(metaPath); return; }
+                File.WriteAllText(metaPath, JsonConvert.SerializeObject(meta));
+            }
+            catch { /* non-critical */ }
+        }
+
+        /// <summary>
+        /// A stable-key file is fresh only with a sidecar that says so (no sidecar = unknown age = refetch).
+        /// URL-keyed files keep the old behaviour: no sidecar means reuse.
+        /// </summary>
+        private static bool IsCachedGlbFresh(string glbPath, string stableKey, out TileCacheMetadata meta)
+        {
+            meta = ReadGlbMeta(glbPath);
+            if (meta == null) return string.IsNullOrEmpty(stableKey);
+            return !IsTileExpired(meta);
+        }
+
+        /// <summary>True if a fresh copy of the GLB for this URI is on disk (URI-based name).</summary>
+        public bool IsGlbCached(string glbUri)
+        {
+            return IsGlbCached(glbUri, null);
+        }
+
+        /// <summary>True if a fresh (not expired) copy of this tile is on disk.</summary>
+        public bool IsGlbCached(string glbUri, string stableKey)
+        {
+            try
+            {
+                var path = GetGlbCachePath(glbUri, stableKey);
+                return File.Exists(path) && IsCachedGlbFresh(path, stableKey, out _);
+            }
+            catch { return false; }
+        }
+
+        /// <summary>
+        /// Lowercased host + path, plus query parameters except key/session, sorted.
+        /// Relative URIs ('/v1/3dtiles/...') resolve against https://tile.googleapis.com.
+        /// </summary>
+        internal static string NormalizeTileUriForCache(string uri)
+        {
+            if (uri == null) uri = string.Empty;
+            string abs = uri.StartsWith("/") ? "https://tile.googleapis.com" + uri : uri;
+
+            string hostAndPath;
+            string query;
+            try
+            {
+                var u = new Uri(abs);
+                hostAndPath = u.Host.ToLowerInvariant() + u.AbsolutePath;
+                query = u.Query;
+            }
+            catch
+            {
+                int q = abs.IndexOf('?');
+                hostAndPath = q >= 0 ? abs.Substring(0, q) : abs;
+                query = q >= 0 ? abs.Substring(q) : string.Empty;
+            }
+
+            var kept = new List<KeyValuePair<string, string>>();
+            if (!string.IsNullOrEmpty(query))
+            {
+                var qs = query[0] == '?' ? query.Substring(1) : query;
+                foreach (var part in qs.Split('&'))
+                {
+                    if (string.IsNullOrEmpty(part)) continue;
+                    var kv = part.Split(new[] { '=' }, 2);
+                    string k, v;
+                    try
+                    {
+                        k = Uri.UnescapeDataString(kv[0]);
+                        v = kv.Length > 1 ? Uri.UnescapeDataString(kv[1]) : string.Empty;
+                    }
+                    catch
+                    {
+                        k = kv[0];
+                        v = kv.Length > 1 ? kv[1] : string.Empty;
+                    }
+                    if (k.Equals("key", StringComparison.OrdinalIgnoreCase) ||
+                        k.Equals("session", StringComparison.OrdinalIgnoreCase)) continue;
+                    kept.Add(new KeyValuePair<string, string>(k, v));
+                }
+            }
+
+            var sorted = kept.OrderBy(p => p.Key, StringComparer.Ordinal).ThenBy(p => p.Value, StringComparer.Ordinal);
+            var sb = new StringBuilder(hostAndPath);
+            bool first = true;
+            foreach (var p in sorted)
+            {
+                sb.Append(first ? '?' : '&');
+                first = false;
+                sb.Append(Uri.EscapeDataString(p.Key)).Append('=').Append(Uri.EscapeDataString(p.Value));
+            }
+            return sb.ToString();
         }
 
         public long HeadContentLength(string relativeGlbUri)
@@ -227,6 +538,41 @@ namespace Heron.Utilities.Google3DTiles
             }
         }
 
+        private int _rootInvalidated; // 0/1: invalidate at most once per instance (one solve)
+
+        /// <summary>
+        /// A 400/401/403 on a child tileset or GLB usually means the cached session expired or was rejected.
+        /// Drop the cached root once so the next solve fetches a fresh one. No retry here.
+        /// </summary>
+        private void InvalidateRootIfSessionRejected(System.Net.HttpStatusCode status)
+        {
+            int code = (int)status;
+            if (code != 400 && code != 401 && code != 403) return;
+            if (System.Threading.Interlocked.Exchange(ref _rootInvalidated, 1) != 0) return;
+            InvalidateRootCache(_apiKey);
+        }
+
+        /// <summary>
+        /// Finds the first "session=" value in the raw root JSON (it appears in child content URIs).
+        /// </summary>
+        private static string ExtractSessionFromJson(string json)
+        {
+            if (string.IsNullOrEmpty(json)) return null;
+            var idx = json.IndexOf("session=", StringComparison.OrdinalIgnoreCase);
+            if (idx < 0) return null;
+            int start = idx + "session=".Length;
+            int end = start;
+            while (end < json.Length)
+            {
+                char c = json[end];
+                if (c == '&' || c == '"' || c == '\'' || c == '\\' || c == '#' || char.IsWhiteSpace(c)) break;
+                end++;
+            }
+            if (end <= start) return null;
+            try { return Uri.UnescapeDataString(json.Substring(start, end - start)); }
+            catch { return json.Substring(start, end - start); }
+        }
+
         private string BuildUrl(string relative)
         {
             // relative like: /v1/3dtiles/....glb?session=abc... or .../tileset.json?session=...
@@ -243,9 +589,19 @@ namespace Heron.Utilities.Google3DTiles
             return url;
         }
 
-        private string GetString(string url)
+        private string GetString(string url, out TileCacheMetadata cacheMetadata)
         {
-            var s = _http.GetStringAsync(url).GetAwaiter().GetResult();
+            string s;
+            using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
+            {
+                if (!resp.IsSuccessStatusCode)
+                {
+                    InvalidateRootIfSessionRejected(resp.StatusCode);
+                    throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tileset.");
+                }
+                s = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
+                cacheMetadata = ExtractCacheMetadata(resp);
+            }
             // Session can be present in returned URLs we later follow; also parse here for safety
             TryCaptureSessionFromUri(url);
             return s;
@@ -303,44 +659,6 @@ namespace Heron.Utilities.Google3DTiles
                 var sb = new StringBuilder();
                 foreach (var b in bytes) sb.Append(b.ToString("x2"));
                 return sb.ToString();
-            }
-        }
-        // PSEUDOCODE / PLAN:
-        // 1. Accept a deserialized Tileset object (may be null) and return nothing (store session on instance).
-        // 2. Safely serialize the Tileset back to JSON (using existing JsonConvert) to avoid depending on concrete TileNode types.
-        // 3. Search the serialized JSON for the first occurrence of "session=" (case-insensitive).
-        // 4. If found, extract the enclosing JSON string value (find the nearest surrounding quotes).
-        // 5. Pass the extracted string to the existing TryCaptureSessionFromUri method to parse and set _session.
-        // 6. Swallow any exceptions silently (non-critical best-effort parsing).
-        private void TryCaptureSessionFromRootTileset(Tileset ts)
-        {
-            if (ts == null) return;
-
-            try
-            {
-                // Serialize the tileset to JSON and look for any occurrence of "session=" inside string values.
-                var json = JsonConvert.SerializeObject(ts);
-                var idx = json.IndexOf("session=", StringComparison.OrdinalIgnoreCase);
-                if (idx < 0) return;
-
-                // Find the nearest surrounding quote characters to extract the full string value containing the session.
-                int startQuote = json.LastIndexOf('"', idx);
-                if (startQuote < 0) startQuote = json.LastIndexOf('\'', idx);
-                int endQuote = json.IndexOf('"', idx);
-                if (endQuote < 0) endQuote = json.IndexOf('\'', idx);
-
-                // If we couldn't locate quotes, bail out.
-                if (startQuote < 0 || endQuote < 0 || endQuote <= startQuote) return;
-
-                // Extract the candidate URI or value that contains the session parameter.
-                var candidate = json.Substring(startQuote + 1, endQuote - startQuote - 1);
-
-                // Let the existing URI parsing routine capture the session if present.
-                TryCaptureSessionFromUri(candidate);
-            }
-            catch
-            {
-                // Non-critical best-effort; ignore any errors.
             }
         }
     }

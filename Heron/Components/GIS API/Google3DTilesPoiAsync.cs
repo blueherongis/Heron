@@ -26,7 +26,7 @@ namespace Heron.Components.GIS_API
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.vector;
 
-        public override GH_Exposure Exposure => GH_Exposure.quarternary;
+        public override GH_Exposure Exposure => GH_Exposure.hidden;
 
         public Google3DTilesPoiAsync()
           : base("Google 3D Tiles POI Async", "G3DTilesPOIAsync",
@@ -152,9 +152,10 @@ namespace Heron.Components.GIS_API
                 CancellationToken.ThrowIfCancellationRequested();
 
                 // Get Root URL & Session ID (Valid for ~3 hours)
-                string rootUrl = $"https://tile.googleapis.com/v1/3dtiles/root.json?key={ApiKey}";
-
-                var tileset = await Client.GetFromJsonAsync<Tileset>(rootUrl);
+                // Root comes from the shared process-wide cache (billable only when not cached).
+                string rootJson = await Task.Run(() => GoogleTilesApi.GetRootTilesetJson(ApiKey, out _, out _), CancellationToken).ConfigureAwait(false);
+                var tileset = System.Text.Json.JsonSerializer.Deserialize<Tileset>(rootJson,
+                    new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
                 if (tileset?.root != null)
                 {
                     //var uri = tileset.root.Content.Uri;

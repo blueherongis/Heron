@@ -300,7 +300,7 @@ namespace Heron.Utilities.Google3DTiles
                                 Tileset subTs = null;
                                 try 
                                 { 
-                                    subTs = _api.GetChildTileset(uri);
+                                    subTs = _api.GetChildTileset(uri, TileIdentity.ComputeStableKey(node, nodeRefine));
                                 }
                                 catch { }
                                 if (subTs?.Root != null)
@@ -313,7 +313,7 @@ namespace Heron.Utilities.Google3DTiles
                         {
                             if (seenGlb.Add(uri))
                             {
-                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
                             }
                         }
                     }
@@ -337,7 +337,7 @@ namespace Heron.Utilities.Google3DTiles
                                 // Example: wrap SafeFetchChildTileset
                                 // (replace calls)
                                 fetchStopwatch.Restart();
-                                var subTs = SafeFetchChildTileset(childUri, visitedJson, ref jsonFetches);
+                                var subTs = SafeFetchChildTileset(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), visitedJson, ref jsonFetches);
                                 fetchStopwatch.Stop();
                                 totalFetchMs += fetchStopwatch.ElapsedMilliseconds;
                                 if (fetchStopwatch.ElapsedMilliseconds > 0) fetchCount++;
@@ -356,7 +356,7 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     if (seenGlb.Add(uri))
                     {
-                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine) });
                     }
                 }
             }
@@ -388,13 +388,13 @@ namespace Heron.Utilities.Google3DTiles
             return planned;
         }
 
-        private Tileset SafeFetchChildTileset(string jsonUri, HashSet<string> visitedJson, ref int jsonFetches)
+        private Tileset SafeFetchChildTileset(string jsonUri, string stableKey, HashSet<string> visitedJson, ref int jsonFetches)
         {
             try
             {
                 visitedJson.Add(jsonUri);
                 jsonFetches++;
-                var childTileset = _api.GetChildTileset(jsonUri);
+                var childTileset = _api.GetChildTileset(jsonUri, stableKey);
                 
                 return childTileset;
             }

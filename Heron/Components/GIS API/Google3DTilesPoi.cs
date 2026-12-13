@@ -306,6 +306,19 @@ namespace Heron
                     Grasshopper.Instances.RedrawCanvas();
 
                     // Delete tile files
+                    // Delete cached child tilesets (and their .meta sidecars)
+                    var tilesetDir = Path.Combine(cacheFolder, GoogleTilesApi.ChildTilesetFolderName);
+                    if (Directory.Exists(tilesetDir))
+                    {
+                        foreach (var f in Directory.EnumerateFiles(tilesetDir))
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
+                    foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb"))
                     {
                         try { File.Delete(f); } catch { }
@@ -327,6 +340,11 @@ namespace Heron
                 catch (Exception ex)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed to clear cache: " + ex.Message);
+                }
+                finally
+                {
+                    // One-shot: clear once, then turn the option off so later solves (and reopened files) don't wipe the cache again.
+                    clearCacheOption = false;
                 }
             }
             else if (!download && clearCacheOption)
@@ -427,14 +445,13 @@ namespace Heron
 
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
 
-                // Indicate billing status in Info output for transparency
-                if (GoogleSessionManager.IsSessionValid)
-                    info.Add("Active session found. Reusing existing session (Non-billable).");
-                else
-                    info.Add("No active session. Starting new billable Root Tileset request.");
 
                 var root = api.GetRootTileset();
-                info.Add("Fetched root tileset.");
+                // Indicate billing status in Info output for transparency
+                info.Add(api.LastRootFromCache
+                    ? "Root tileset reused from memory (no billable root request)."
+                    : "Root tileset fetched from Google (billable root request).");
+                info.Add("Root tileset network fetches this Rhino session: " + GoogleTilesApi.RootNetworkFetchCount);
 
                 try
                 {
@@ -458,6 +475,7 @@ namespace Heron
 
                 var plan = walker.PlanDownloads(root, true); // Poi functionality
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
+                info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
 
                 long capBytes = (long)(maxSizeGbOption * 1024 * 1024 * 1024);
                 List<TileDownloadResult> tileResults = new List<TileDownloadResult>();
@@ -529,6 +547,8 @@ namespace Heron
                     double totalMB = totalBytes / (1024.0 * 1024.0);
                     Message = $"Downloaded {downloadedTiles}/{totalTiles} ({totalMB:F1} MB)"; Grasshopper.Instances.RedrawCanvas();
                     info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, tileResults.Count, totalBytes));
+                    int tilesFromDisk = tileResults.Count(r => r.FromCache);
+                    info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", tilesFromDisk, tileResults.Count - tilesFromDisk));
                     if (skippedForCap > 0) info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skippedForCap, maxSizeGbOption));
                 }
                 else info.Add("No tiles planned (even after any relaxed attempt).");

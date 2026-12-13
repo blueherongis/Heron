@@ -85,31 +85,35 @@ namespace Heron.Utilities.Google3DTiles
                         notes.Add($"Failed to extract copyright from {Path.GetFileName(fp)}: {ex.Message}");
                     }
 
+                    // Try the batch-mode import first: the plain Import(fp) overload throws on some setups
+                    // (caught, but it raises an exception popup when a debugger or Rhino's exception
+                    // reporting is attached). Keep the plain overload only as a fallback.
                     bool imported = false;
+                    string importError = null;
                     try
                     {
-                        imported = temp.Import(fp);
+                        var readOpts = new FileReadOptions
+                        {
+                            BatchMode = true,
+                            ImportMode = true,
+                            UseScaleGeometry = false
+                        };
+                        imported = temp.Import(fp, readOpts.OptionsDictionary);
                     }
-                    catch { imported = false; }
+                    catch (Exception ex) { imported = false; importError = ex.GetType().Name + ": " + ex.Message; }
 
                     if (!imported)
                     {
                         try
                         {
-                            var readOpts = new FileReadOptions
-                            {
-                                BatchMode = true,
-                                ImportMode = true,
-                                UseScaleGeometry = false
-                            };
-                            imported = temp.Import(fp, readOpts.OptionsDictionary);
+                            imported = temp.Import(fp);
                         }
-                        catch { imported = false; }
+                        catch (Exception ex) { imported = false; importError = (importError == null ? "" : importError + " / ") + ex.GetType().Name + ": " + ex.Message; }
                     }
 
                     if (!imported)
                     {
-                        notes.Add($"Import failed: {Path.GetFileName(fp)}");
+                        notes.Add($"Import failed: {Path.GetFileName(fp)}" + (importError != null ? " (" + importError + ")" : ""));
                         continue;
                     }
 
