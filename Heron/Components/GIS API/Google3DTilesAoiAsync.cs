@@ -188,6 +188,14 @@ namespace Heron
             string apiKey = null;
             bool download = false;
 
+            // The async job handles one boundary. Extra iterations (several boundaries / branches) would each
+            // compute a different job key and cancel each other, so only the first is used.
+            if (da.Iteration > 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Async component uses only the first boundary; others are ignored.");
+                return;
+            }
+
             // Inputs: 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download
             if (!da.GetData(0, ref boundary) || boundary == null)
             {
@@ -366,8 +374,17 @@ namespace Heron
                 SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
                 return;
             }
-            // Inputs changed (or Run=false): stop any running job.
-            CancelJob();
+            // Inputs changed (or Run=false): stop any running job, and say why.
+            if (_jobKey != null)
+            {
+                string reason = !download ? "Run set to false" : "inputs changed (" + DescribeKeyChange(_jobKey, jobKey) + ")";
+                CancelJob(reason);
+            }
+            if (!string.IsNullOrEmpty(_lastCancelReason))
+            {
+                info.Add("Previous background job cancelled: " + _lastCancelReason);
+                if (download) _lastCancelReason = null; // shown once with the new job
+            }
 
             // Try manifest first (works both when download=false and download=true) to avoid traversal when valid
             ManifestData manifestData;
@@ -490,8 +507,30 @@ namespace Heron
             return string.IsNullOrEmpty(_jobPhase) ? "Loading..." : _jobPhase + "...";
         }
 
-        private void CancelJob()
+        private string _lastCancelReason;
+
+        private static readonly string[] KeyPartNames = { "boundary", "boundary (WGS84)", "Zoom", "Cache Folder", "API Key", "Max Size" };
+
+        private static string DescribeKeyChange(string oldKey, string newKey)
         {
+            var a = (oldKey ?? "").Split('|');
+            var b = (newKey ?? "").Split('|');
+            var changed = new List<string>();
+            for (int i = 0; i < Math.Max(a.Length, b.Length); i++)
+            {
+                string x = i < a.Length ? a[i] : null, y = i < b.Length ? b[i] : null;
+                if (x != y) changed.Add(i < KeyPartNames.Length ? KeyPartNames[i] : "input " + i);
+            }
+            return changed.Count == 0 ? "unknown" : string.Join(", ", changed);
+        }
+
+        private void CancelJob(string reason = null)
+        {
+            if (_jobCts != null && !string.IsNullOrEmpty(reason))
+            {
+                _lastCancelReason = reason;
+                System.Diagnostics.Debug.WriteLine("G3DTilesAOIAsync: cancelling job: " + reason);
+            }
             if (_jobCts != null)
             {
                 try { _jobCts.Cancel(); } catch { }
@@ -516,7 +555,7 @@ namespace Heron
             Task.Run(() => RunJob(ctx, api, walker, token), token)
                 .ContinueWith(t =>
                 {
-                    if (token.IsCancellationRequested) return; // superseded or Run=false
+                    if (token.IsCancellationRequested || (t.Status == TaskStatus.RanToCompletion && t.Result == null)) return; // superseded or Run=false
                     var result = t.Status == TaskStatus.RanToCompletion ? t.Result
                         : new JobResult { Error = t.Exception?.GetBaseException() ?? new Exception("Background job failed.") };
                     Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
@@ -537,7 +576,7 @@ namespace Heron
             var result = new JobResult();
             try
             {
-                token.ThrowIfCancellationRequested();
+                if (token.IsCancellationRequested) return null;
                 var root = api.GetRootTileset();
                 result.Info.Add(api.LastRootFromCache
                     ? "Root tileset reused from memory (no billable root request)."
@@ -546,7 +585,7 @@ namespace Heron
                 result.Info.Add(string.Format("AOI WGS84: [{0:F6},{1:F6}]–[{2:F6},{3:F6}]", ctx.MinLon, ctx.MinLat, ctx.MaxLon, ctx.MaxLat));
                 result.Info.Add(string.Format("AOI Model: [{0:F2},{1:F2}]–[{2:F2},{3:F2}]", ctx.AoiBounds.Min.X, ctx.AoiBounds.Min.Y, ctx.AoiBounds.Max.X, ctx.AoiBounds.Max.Y));
 
-                token.ThrowIfCancellationRequested();
+                if (token.IsCancellationRequested) return null;
                 _jobPhase = "Planning";
                 ReportProgress(token);
                 var plan = walker.PlanDownloads(root);
@@ -554,7 +593,7 @@ namespace Heron
                 result.Info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
                 result.Planned = plan.Count;
 
-                token.ThrowIfCancellationRequested();
+                if (token.IsCancellationRequested) return null;
                 if (plan.Count == 0)
                 {
                     result.Info.Add("No tiles planned (even after any relaxed attempt).");
@@ -583,10 +622,12 @@ namespace Heron
                         if (string.IsNullOrWhiteSpace(t.ContentUri)) continue;
                         tasks.Add(Task.Run(async () =>
                         {
-                            await gate.WaitAsync(token).ConfigureAwait(false); // throws on cancel before a slot is taken
+                            // Cancellation is handled without throwing so a debugger doesn't break on it.
+                            try { await gate.WaitAsync(token).ConfigureAwait(false); }
+                            catch (OperationCanceledException) { return; }
                             try
                             {
-                                token.ThrowIfCancellationRequested();
+                                if (token.IsCancellationRequested) return;
                                 if (Interlocked.Read(ref totalBytes) >= cap) { Interlocked.Increment(ref skipped); return; }
 
                                 var f = api.EnsureGlb(t.ContentUri, t.StableKey, true, out long bytes, out bool fromCache, out TileCacheMetadata meta);
@@ -601,7 +642,6 @@ namespace Heron
                                 }
                                 slots[idx] = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey };
                             }
-                            catch (OperationCanceledException) { throw; }
                             catch (Exception ex)
                             {
                                 Interlocked.Increment(ref failed);
@@ -613,12 +653,12 @@ namespace Heron
                                 Interlocked.Increment(ref _jobDone);
                                 ReportProgress(token);
                             }
-                        }, token));
+                        }));
                     }
-                    Task.WaitAll(tasks.ToArray());
+                    Task.WaitAll(tasks.ToArray()); // tasks return (not throw) on cancel
                 }
 
-                token.ThrowIfCancellationRequested();
+                if (token.IsCancellationRequested) return null;
                 result.Tiles = slots.Where(r => r != null).ToList(); // plan order
                 result.TotalBytes = Interlocked.Read(ref totalBytes);
                 result.SkippedForCap = skipped;
@@ -632,9 +672,11 @@ namespace Heron
                 if (result.Tiles.Count == 0 && skipped == 0 && firstError != null)
                     result.Error = new Exception("Failed to obtain any tile content (" + plan.Count + " planned). First error: " + firstError.Message, firstError);
             }
-            catch (OperationCanceledException) { throw; }
-            catch (AggregateException agg) when (agg.InnerExceptions.All(e => e is OperationCanceledException)) { throw new OperationCanceledException(token); }
-            catch (Exception ex) { result.Error = ex; }
+            catch (Exception ex)
+            {
+                if (token.IsCancellationRequested) return null;
+                result.Error = ex;
+            }
             return result;
         }
 
@@ -749,13 +791,15 @@ namespace Heron
 
         public override void RemovedFromDocument(GH_Document document)
         {
-            CancelJob();
+            CancelJob("component removed");
             base.RemovedFromDocument(document);
         }
 
         public override void DocumentContextChanged(GH_Document document, GH_DocumentContext context)
         {
-            if (context == GH_DocumentContext.Close || context == GH_DocumentContext.Unloaded) CancelJob();
+            // Only a closing document cancels. Unloaded/Lock also fire for things like switching canvas tabs;
+            // a job that finishes meanwhile just schedules a solution.
+            if (context == GH_DocumentContext.Close) CancelJob("document closed");
             base.DocumentContextChanged(document, context);
         }
 
