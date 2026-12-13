@@ -18,6 +18,10 @@ namespace Heron.Utilities.Google3DTiles
         public string CoarseKey { get; set; }
         /// <summary>Coarse-to-fine: a coarse preview tile.</summary>
         public bool IsCoarse { get; set; }
+        /// <summary>Set by callers that read the GLB on the download thread (e.g. GlbReader's RawTile).</summary>
+        public object Parsed { get; set; }
+        /// <summary>Why a background read was not possible (fallback reason), if any.</summary>
+        public string ParseNote { get; set; }
     }
 
     public class TileDownloader

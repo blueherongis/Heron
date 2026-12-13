@@ -33,6 +33,8 @@ namespace Heron.Utilities.Google3DTiles
             public List<GH_Material> Materials = new List<GH_Material>();
             public string Copyright;
             public List<string> Notes = new List<string>();
+            public List<string> TexturePaths; // GlbReader: base colour texture per mesh (materials made on the UI thread)
+            public bool Managed;               // read by GlbReader (not Rhino's importer)
             public string Group;     // caller's tag (coarse group)
             public bool IsCoarse;    // caller's tag
         }
@@ -123,6 +125,38 @@ namespace Heron.Utilities.Google3DTiles
 
             _temp.Objects.Clear();
             return raw;
+        }
+
+        private readonly Dictionary<string, GH_Material> _materialByTexture = new Dictionary<string, GH_Material>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>UI thread: materials for a tile read by GlbReader (one per mesh; shared per texture file).</summary>
+        public List<GH_Material> MaterialsFor(RawTile raw) => MaterialsFor(raw?.TexturePaths, raw?.File);
+
+        public List<GH_Material> MaterialsFor(List<string> texturePaths, string glbPath)
+        {
+            var list = new List<GH_Material>();
+            if (texturePaths == null) return list;
+            foreach (var tex in texturePaths)
+            {
+                if (string.IsNullOrEmpty(tex)) { list.Add(new GH_Material(System.Drawing.Color.White)); continue; }
+                if (!_materialByTexture.TryGetValue(tex, out var ghm))
+                {
+                    var name = "G3DTile-" + Path.GetFileNameWithoutExtension(tex);
+                    var m = new Material { Name = name, DiffuseColor = System.Drawing.Color.White };
+                    m.SetBitmapTexture(tex);
+                    var rmat = Rhino.Render.RenderMaterial.CreateBasicMaterial(m);
+                    if (rmat != null)
+                    {
+                        rmat.Name = name;
+                        ghm = new GH_Material(rmat);
+                        rmat.Dispose();
+                    }
+                    else ghm = new GH_Material(System.Drawing.Color.White);
+                    _materialByTexture[tex] = ghm;
+                }
+                list.Add(ghm);
+            }
+            return list;
         }
 
         public void Dispose()

@@ -86,6 +86,7 @@ namespace Heron
             public List<string> Notes = new List<string>();
             public string Group;
             public bool IsCoarse;
+            public List<string> TexturePaths;
         }
 
         // ---- Coarse-to-fine ----
@@ -116,6 +117,7 @@ namespace Heron
             public bool CoarseChanged;
             public DateTime LastCoarseRedraw = DateTime.MinValue;
             public int CoarseImported, CoarseReused;
+            public int ManagedTiles, FallbackTiles; public long ParseMs, MaterialMs; public string FirstFallbackReason;
             public HashSet<string> CoarseFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             public System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile> ToOrient = new System.Collections.Concurrent.BlockingCollection<TileImportSession.RawTile>();
             public System.Collections.Concurrent.ConcurrentQueue<OrientedTile> Oriented = new System.Collections.Concurrent.ConcurrentQueue<OrientedTile>();
@@ -157,6 +159,8 @@ namespace Heron
             }
         }
         private readonly Dictionary<string, MemTile> _memTiles = new Dictionary<string, MemTile>(StringComparer.OrdinalIgnoreCase);
+        // Keys of _memTiles, readable from download threads (so tiles already in memory are not parsed again)
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _memKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         private string _memTilesSignature;   // EarthAnchorPoint + units + Heron SRS the meshes were oriented for
         private long _memUseClock;
         private const int MemTilesMin = 300;  // LRU bound: max(MemTilesMin, 2 x last plan size) tiles
@@ -320,7 +324,7 @@ namespace Heron
             if (orientSig != _memTilesSignature)
             {
                 if (_memTiles.Count > 0) _memInvalidations++;
-                _memTiles.Clear();
+                _memTiles.Clear(); _memKeys.Clear();
                 _memTilesSignature = orientSig;
                 _shownFiles.Clear(); _carryFiles.Clear();
             }
@@ -743,7 +747,7 @@ namespace Heron
                 {
                     foreach (var raw in pipe.ToOrient.GetConsumingEnumerable())
                     {
-                        var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes, Group = raw.Group, IsCoarse = raw.IsCoarse };
+                        var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes, Group = raw.Group, IsCoarse = raw.IsCoarse, TexturePaths = raw.TexturePaths };
                         if (!token.IsCancellationRequested)
                         {
                             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -803,7 +807,7 @@ namespace Heron
                         pipe.CoarseChanged = true;
                         continue;
                     }
-                    var craw = pipe.Session.ImportRaw(ctr.FilePath);
+                    var craw = ctr.Parsed as TileImportSession.RawTile ?? FallbackImport(pipe, ctr);
                     craw.Group = ctr.CoarseKey; craw.IsCoarse = true;
                     Interlocked.Increment(ref pipe.InFlight);
                     pipe.ToOrient.Add(craw);
@@ -823,7 +827,9 @@ namespace Heron
                         continue;
                     }
                     _missedThisJob++;
-                    var raw = pipe.Session.ImportRaw(tr.FilePath);
+                    // Read on the download thread by GlbReader (cheap here); Rhino's importer only as a fallback.
+                    var raw = tr.Parsed as TileImportSession.RawTile ?? FallbackImport(pipe, tr);
+                    tr.Parsed = null;
                     raw.Group = tr.CoarseKey;
                     Interlocked.Increment(ref pipe.InFlight);
                     pipe.ToOrient.Add(raw);
@@ -835,9 +841,18 @@ namespace Heron
                 while (pipe.Oriented.TryDequeue(out var ot))
                 {
                     Interlocked.Decrement(ref pipe.InFlight);
+                    if (ot.TexturePaths != null && (ot.Materials == null || ot.Materials.Count == 0))
+                    {
+                        var msw = System.Diagnostics.Stopwatch.StartNew();
+                        ot.Materials = pipe.Session.MaterialsFor(ot.TexturePaths, ot.File);
+                        pipe.MaterialMs += msw.ElapsedMilliseconds;
+                    }
                     MemTile newMem = null;
                     if (ot.Meshes.Count > 0)
+                    {
                         _memTiles[ot.File] = newMem = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes), Lod = pipe.Lod, IsCoarse = ot.IsCoarse };
+                        _memKeys[ot.File] = 0;
+                    }
                     if (ot.IsCoarse)
                     {
                         if (newMem != null && ot.Group != null && pipe.Groups.TryGetValue(ot.Group, out var cg)) cg.Coarse = newMem;
@@ -916,6 +931,29 @@ namespace Heron
                 if (ms > pipe.MaxTickMs) pipe.MaxTickMs = ms;
                 Interlocked.Exchange(ref pipe.TickQueued, 0);
             }
+        }
+
+        /// <summary>UI thread: Rhino's importer for a tile GlbReader could not read.</summary>
+        private TileImportSession.RawTile FallbackImport(Pipeline pipe, TileDownloadResult tr)
+        {
+            pipe.FallbackTiles++;
+            if (pipe.FirstFallbackReason == null && tr.ParseNote != null)
+                pipe.FirstFallbackReason = Path.GetFileName(tr.FilePath) + ": " + tr.ParseNote;
+            return pipe.Session.ImportRaw(tr.FilePath);
+        }
+
+        /// <summary>Download thread: read the GLB with GlbReader unless the tile is already in memory.</summary>
+        private void ParseOnDownloadThread(Pipeline pipe, TileDownloadResult tr)
+        {
+            if (tr?.FilePath == null || _memKeys.ContainsKey(tr.FilePath)) return;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            if (GlbReader.TryRead(tr.FilePath, out var raw, out var reason))
+            {
+                tr.Parsed = raw;
+                Interlocked.Increment(ref pipe.ManagedTiles);
+            }
+            else tr.ParseNote = reason;
+            Interlocked.Add(ref pipe.ParseMs, sw.ElapsedMilliseconds);
         }
 
         private void AddToAccumulated(string file, List<Mesh> meshes, List<Grasshopper.Kernel.Types.GH_Material> mats, string copyright, List<string> notes, string group = null)
@@ -1016,7 +1054,7 @@ namespace Heron
             var keepSet = new HashSet<string>(keep ?? new string[0], StringComparer.OrdinalIgnoreCase);
             foreach (var k in _memTiles.Where(kv => !keepSet.Contains(kv.Key)).OrderBy(kv => kv.Value.LastUsed)
                                        .Take(_memTiles.Count - _memTilesLimit).Select(kv => kv.Key).ToList())
-                _memTiles.Remove(k);
+                { _memTiles.Remove(k); _memKeys.TryRemove(k, out _); }
         }
 
         /// <summary>Identity of the model-space orientation: EarthAnchorPoint, units and Heron SRS.</summary>
@@ -1148,6 +1186,7 @@ namespace Heron
                             return;
                         }
                         var tr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey, CoarseKey = t.CoarseKey };
+                        if (!token.IsCancellationRequested) ParseOnDownloadThread(pipe, tr);
                         found[idx] = tr;
                         pending.Enqueue(tr);                 // picked up by the UI tick
                         ok = true;
@@ -1175,7 +1214,9 @@ namespace Heron
                     {
                         if (token.IsCancellationRequested) return;
                         var f = api.EnsureGlb(t.ContentUri, t.StableKey, true, out long bytes, out bool fromCache, out TileCacheMetadata meta);
-                        pipe.CoarseDownloaded.Enqueue(new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey, CoarseKey = t.CoarseKey, IsCoarse = true });
+                        var ctr = new TileDownloadResult { FilePath = f, Bytes = bytes, CacheMetadata = meta, FromCache = fromCache, ContentUri = t.ContentUri, StableKey = t.StableKey, CoarseKey = t.CoarseKey, IsCoarse = true };
+                        if (!token.IsCancellationRequested) ParseOnDownloadThread(pipe, ctr);
+                        pipe.CoarseDownloaded.Enqueue(ctr);
                     }
                     catch { /* a missing coarse tile only means no early preview there */ }
                     finally { gate.Release(); }
@@ -1301,6 +1342,10 @@ namespace Heron
                 _lastJobLod = pipe.Lod;
             }
             if (_memInvalidations > 0) info.Add(string.Format("Memory cache cleared {0} time(s) because the geolocation (EarthAnchorPoint/units/SRS) changed.", _memInvalidations));
+            if (pipe != null)
+                info.Add(string.Format("GLB reader: SharpGLTF {0} tiles ({1} ms on download threads), Rhino importer fallback: {2}{3}; UI material setup {4} ms",
+                    pipe.ManagedTiles, Interlocked.Read(ref pipe.ParseMs), pipe.FallbackTiles,
+                    pipe.FirstFallbackReason != null ? " (first: " + pipe.FirstFallbackReason + ")" : "", pipe.MaterialMs));
             if (pipe != null && (pipe.CoarseImported + pipe.CoarseReused) > 0)
                 info.Add(string.Format("Coarse preview tiles: imported {0}, from memory {1}", pipe.CoarseImported, pipe.CoarseReused));
             var keep = new List<string>(accFiles);
@@ -1418,17 +1463,28 @@ namespace Heron
             var missing = tilePaths.Where(fp => !_memTiles.ContainsKey(fp)).ToList();
             if (missing.Count > 0)
             {
+                // Read GLBs in parallel with GlbReader (background threads), Rhino's importer for the rest.
+                var parsed = new TileImportSession.RawTile[missing.Count];
+                var notes = new string[missing.Count];
+                System.Threading.Tasks.Parallel.For(0, missing.Count, i =>
+                {
+                    if (GlbReader.TryRead(missing[i], out var r, out var why)) parsed[i] = r; else notes[i] = why;
+                });
+                int managed = parsed.Count(r => r != null);
+                info.Add(string.Format("GLB reader: SharpGLTF {0} tiles, Rhino importer fallback: {1}", managed, missing.Count - managed));
                 using (var session = new TileImportSession())
                 using (var orienter = new TileOrienter())
                 {
-                    foreach (var fp in missing)
+                    for (int mi = 0; mi < missing.Count; mi++)
                     {
-                        var raw = session.ImportRaw(fp);
+                        var fp = missing[mi];
+                        var raw = parsed[mi] ?? session.ImportRaw(fp);
+                        if (raw.Managed) raw.Materials = session.MaterialsFor(raw);
                         info.AddRange(raw.Notes);
                         var oriented = new List<Mesh>();
                         foreach (var m in raw.EcefMeshes) { try { oriented.Add(orienter.Orient(m)); } catch (Exception ex) { info.Add("Orient failed: " + ex.Message); } }
                         if (oriented.Count > 0)
-                            _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented), Lod = lod };
+                        { _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented), Lod = lod }; _memKeys[fp] = 0; }
                         imported++;
                     }
                 }
