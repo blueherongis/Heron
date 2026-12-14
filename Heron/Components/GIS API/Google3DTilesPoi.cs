@@ -473,6 +473,7 @@ namespace Heron
                     return;
                 }
 
+                walker.ConcurrentChildFetches = 4; // child tilesets fetched in parallel (same plan)
                 var plan = walker.PlanDownloads(root, true); // Poi functionality
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
                 info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
