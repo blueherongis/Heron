@@ -27,7 +27,7 @@ namespace Heron
     /// Run=false cancels the job. When the job finishes, a new solve imports the GLBs on the UI thread.
     /// Shares GoogleTilesApi / TilesetWalker / TileImporter (and their caches) with the regular component.
     /// </summary>
-    public class Google3DTilesAoiAsync : HeronComponent
+    public class Google3DTilesAoiAsync : HeronComponent, IGH_BakeAwareObject
     {
         // ---- Async job state (UI thread owns these fields unless noted) ----
         private const int MaxConcurrentDownloads = 5;
@@ -1029,11 +1029,22 @@ namespace Heron
         // Preview-only mode: draw tiles loaded so far (outputs are still empty while loading).
         private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _dispMeshes.Count > 0;
 
+
+        // ---- Textured preview and bake (meshes with their own materials; replaces the red default preview) ----
+        private readonly TilePreviewData _preview = new TilePreviewData();
+
+        public override void ClearData()
+        {
+            base.ClearData();
+            _preview.Clear();
+        }
+
         public override BoundingBox ClippingBox
         {
             get
             {
                 var box = base.ClippingBox;
+                if (!_preview.IsEmpty) box.Union(_preview.Box);
                 if (DrawAccumulatedPreview) box.Union(_dispBox); // cached, updated as meshes arrive
                 if (_jobKey != null && _coarseMeshes.Count > 0) box.Union(_coarseBox);
                 return box;
@@ -1042,25 +1053,27 @@ namespace Heron
 
         public override void DrawViewportMeshes(IGH_PreviewArgs args)
         {
-            base.DrawViewportMeshes(args);
-            if (_jobKey != null)
-            {
-                for (int i = 0; i < _coarseMeshes.Count; i++)
-                {
-                    var m = _coarseMeshes[i];
-                    if (m == null) continue;
-                    var mat = (i < _coarseMats.Count && _coarseMats[i]?.Value != null) ? _coarseMats[i].Value : args.ShadeMaterial;
-                    args.Display.DrawMeshShaded(m, mat);
-                }
-            }
-            if (!DrawAccumulatedPreview) return;
-            for (int i = 0; i < _dispMeshes.Count; i++)
-            {
-                var m = _dispMeshes[i];
-                if (m == null) continue;
-                var mat = (i < _dispMats.Count && _dispMats[i]?.Value != null) ? _dispMats[i].Value : args.ShadeMaterial;
-                args.Display.DrawMeshShaded(m, mat);
-            }
+            // No base call: the Meshes output would otherwise be drawn again as red ghosted meshes.
+            if (Hidden || Locked) return;
+            _preview.Draw(args);
+            if (_jobKey != null) TilePreview.Draw(args, _coarseMeshes, _coarseMats);      // coarse tiles while loading
+            if (DrawAccumulatedPreview) TilePreview.Draw(args, _dispMeshes, _dispMats); // preview-only loading mode
+        }
+
+        public override void DrawViewportWires(IGH_PreviewArgs args)
+        {
+            if (Hidden || Locked) return;
+            _preview.DrawWires(args, Attributes != null && Attributes.Selected);
+        }
+
+        public bool IsBakeCapable => !_preview.IsEmpty;
+
+        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+
+        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        {
+            if (doc == null || obj_ids == null) return;
+            _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
         }
 
         private void StartJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker)
@@ -1596,6 +1609,7 @@ namespace Heron
 
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         { 
+            _preview.Set(meshes, mats);
             da.SetDataList(0, info); 
             da.SetDataList(1, files); 
             da.SetDataList(2, meshes); 

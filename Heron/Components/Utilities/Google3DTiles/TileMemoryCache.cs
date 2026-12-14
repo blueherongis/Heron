@@ -1,4 +1,4 @@
-using Grasshopper.Kernel.Types;
+﻿using Grasshopper.Kernel.Types;
 using Rhino;
 using Rhino.Geometry;
 using System;
@@ -59,6 +59,7 @@ namespace Heron.Utilities.Google3DTiles
         {
             Tiles.Clear();
             Keys.Clear();
+            TilePreview.ClearDisplayMaterials();
         }
 
         /// <summary>UI thread, after GeoUtils.SetSpatialReferences: clears the cache if the geolocation changed. True if cleared.</summary>

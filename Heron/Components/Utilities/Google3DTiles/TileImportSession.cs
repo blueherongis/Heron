@@ -90,6 +90,7 @@ namespace Heron.Utilities.Google3DTiles
                     var rmat = ro.RenderMaterial;
                     if (rmat != null)
                     {
+                        string regTex = null;
                         try
                         {
                             rmat.Name = "G3DTile-" + baseName + "_" + incrementMaterialName;
@@ -109,14 +110,16 @@ namespace Heron.Utilities.Google3DTiles
                                         var newName = Path.GetFileNameWithoutExtension(fp) + "_" + incrementMaterialName + Path.GetExtension(unpacked);
                                         var destPath = Path.Combine(destDir, newName);
                                         File.Copy(unpacked, destPath, true);
-                                        try { diffuseTexture.Filename = destPath; } catch { }
+                                        try { diffuseTexture.Filename = destPath; regTex = destPath; } catch { }
                                     }
                                     catch (Exception ex) { raw.Notes.Add($"Failed to copy texture {unpacked}: {ex.Message}"); }
                                 }
                             }
                         }
                         catch { }
-                        raw.Materials.Add(new GH_Material(rmat));
+                        var ghmat = new GH_Material(rmat);
+                        TilePreview.RegisterTexture(ghmat, regTex);
+                        raw.Materials.Add(ghmat);
                         rmat.Dispose();
                     }
                 }
@@ -152,6 +155,7 @@ namespace Heron.Utilities.Google3DTiles
                         rmat.Dispose();
                     }
                     else ghm = new GH_Material(System.Drawing.Color.White);
+                    TilePreview.RegisterTexture(ghm, tex);
                     _materialByTexture[tex] = ghm;
                 }
                 list.Add(ghm);

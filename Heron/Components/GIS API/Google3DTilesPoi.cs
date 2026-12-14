@@ -19,7 +19,7 @@ using Grasshopper.Kernel.Types; // Manifest serialization
 
 namespace Heron
 {
-    public class Google3DTilesPoi : HeronComponent
+    public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject
     {
         // Progress tracking
         private bool isDownloading = false;
@@ -790,8 +790,52 @@ namespace Heron
             return minOk && maxOk;
         }
 
+
+        // ---- Textured preview and bake (meshes with their own materials; replaces the red default preview) ----
+        private readonly TilePreviewData _preview = new TilePreviewData();
+
+        public override void ClearData()
+        {
+            base.ClearData();
+            _preview.Clear();
+        }
+
+        public override BoundingBox ClippingBox
+        {
+            get
+            {
+                var box = base.ClippingBox;
+                if (!_preview.IsEmpty) box.Union(_preview.Box);
+                return box;
+            }
+        }
+
+        public override void DrawViewportMeshes(IGH_PreviewArgs args)
+        {
+            // No base call: the Meshes output would otherwise be drawn again as red ghosted meshes.
+            if (Hidden || Locked) return;
+            _preview.Draw(args);
+        }
+
+        public override void DrawViewportWires(IGH_PreviewArgs args)
+        {
+            if (Hidden || Locked) return;
+            _preview.DrawWires(args, Attributes != null && Attributes.Selected);
+        }
+
+        public bool IsBakeCapable => !_preview.IsEmpty;
+
+        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+
+        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        {
+            if (doc == null || obj_ids == null) return;
+            _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
+        }
+
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         {
+            _preview.Set(meshes, mats);
             da.SetDataList(0, info);
             da.SetDataList(1, files);
             da.SetDataList(2, meshes);
