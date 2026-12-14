@@ -30,6 +30,134 @@ namespace Heron.Utilities.Google3DTiles
             out List<string> notes,
             out HashSet<string> copyrights)
         {
+            return ImportMeshesFast(glbFiles, out ghMaterials, out notes, out copyrights, -1);
+        }
+
+        /// <summary>
+        /// Fast import used by all Google 3D Tiles components (UI thread; returns when done):
+        /// tiles already in TileMemoryCache are re-used; the rest are read with GlbReader (SharpGLTF) and
+        /// converted to model coordinates on worker threads, each with its own GDAL transforms. Tiles GlbReader
+        /// cannot read (Draco, unknown required extensions, parse errors) fall back to Rhino's importer.
+        /// Output order follows glbFiles.
+        /// </summary>
+        public static List<Mesh> ImportMeshesFast(
+            List<string> glbFiles,
+            out List<GH_Material> ghMaterials,
+            out List<string> notes,
+            out HashSet<string> copyrights,
+            int lod)
+        {
+            notes = new List<string>();
+            ghMaterials = new List<GH_Material>();
+            copyrights = new HashSet<string>();
+            var outMeshes = new List<Mesh>();
+            if (glbFiles == null || glbFiles.Count == 0) { notes.Add("No files to import."); return outMeshes; }
+
+            Heron.GdalConfiguration.ConfigureOgr();
+            if (GeoUtils._heronSrs == null || GeoUtils._wgsEcefSrs == null) GeoUtils.SetSpatialReferences();
+            if (TileMemoryCache.EnsureSignature())
+                notes.Add("Memory tile cache cleared: the geolocation (EarthAnchorPoint/units/SRS) changed.");
+
+            var swAll = System.Diagnostics.Stopwatch.StartNew();
+            var missing = glbFiles.Where(f => !string.IsNullOrWhiteSpace(f) && !TileMemoryCache.Tiles.ContainsKey(f))
+                                  .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (var f in missing.Where(f => !File.Exists(f)).ToList()) { notes.Add("Invalid path or file not found: " + f); missing.Remove(f); }
+            int reused = glbFiles.Count(f => f != null && TileMemoryCache.Tiles.ContainsKey(f));
+
+            // 1. Read GLBs in parallel (SharpGLTF)
+            var parsed = new TileImportSession.RawTile[missing.Count];
+            var reasons = new string[missing.Count];
+            System.Threading.Tasks.Parallel.For(0, missing.Count, i =>
+            {
+                if (GlbReader.TryRead(missing[i], out var r, out var why)) parsed[i] = r; else reasons[i] = why;
+            });
+            long parseMs = swAll.ElapsedMilliseconds;
+
+            // 2. ECEF -> model in parallel; each worker borrows an orienter (own GDAL objects, created here on the UI thread)
+            int workers = Math.Max(1, Math.Min(System.Environment.ProcessorCount, 8));
+            var pool = new System.Collections.Concurrent.ConcurrentBag<TileOrienter>();
+            for (int i = 0; i < workers; i++) pool.Add(new TileOrienter());
+            var oriented = new List<Mesh>[missing.Count];
+            var swOrient = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                System.Threading.Tasks.Parallel.For(0, missing.Count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = workers }, i =>
+                {
+                    if (parsed[i] == null) return;
+                    if (!pool.TryTake(out var o)) o = null;
+                    try
+                    {
+                        var list = new List<Mesh>();
+                        foreach (var m in parsed[i].EcefMeshes) list.Add(o.Orient(m));
+                        oriented[i] = list;
+                    }
+                    catch (Exception ex) { reasons[i] = "orient failed: " + ex.Message; parsed[i] = null; }
+                    finally { if (o != null) pool.Add(o); }
+                });
+                long orientMs = swOrient.ElapsedMilliseconds;
+
+                // 3. UI thread: materials, Rhino-importer fallback, cache
+                int managed = 0, fallback = 0; string firstReason = null;
+                using (var session = new TileImportSession())
+                {
+                    TileOrienter uiOrienter = null;
+                    pool.TryTake(out uiOrienter);
+                    for (int i = 0; i < missing.Count; i++)
+                    {
+                        var raw = parsed[i];
+                        List<Mesh> meshes = oriented[i];
+                        if (raw != null)
+                        {
+                            raw.Materials = session.MaterialsFor(raw);
+                            managed++;
+                        }
+                        else
+                        {
+                            fallback++;
+                            if (firstReason == null) firstReason = Path.GetFileName(missing[i]) + ": " + reasons[i];
+                            raw = session.ImportRaw(missing[i]);
+                            notes.AddRange(raw.Notes);
+                            meshes = new List<Mesh>();
+                            foreach (var m in raw.EcefMeshes)
+                            {
+                                try { meshes.Add(uiOrienter.Orient(m)); }
+                                catch (Exception ex) { notes.Add("Orient failed for " + Path.GetFileName(missing[i]) + ": " + ex.Message); }
+                            }
+                        }
+                        if (meshes != null && meshes.Count > 0)
+                            TileMemoryCache.Put(missing[i], new CachedTile { Meshes = meshes, Materials = raw.Materials, Copyright = raw.Copyright, Box = CachedTile.BoxOf(meshes), Lod = lod });
+                    }
+                    if (uiOrienter != null) pool.Add(uiOrienter);
+                }
+                notes.Add(string.Format("GLB reader: SharpGLTF {0} tiles, Rhino importer fallback: {1}{2}; reused from memory: {3}",
+                    managed, fallback, firstReason != null ? " (first: " + firstReason + ")" : "", reused));
+                notes.Add(string.Format("Import time: {0} ms (parallel read {1} ms, parallel orient {2} ms, {3} worker threads)",
+                    swAll.ElapsedMilliseconds, parseMs, orientMs, workers));
+            }
+            finally
+            {
+                while (pool.TryTake(out var o)) o.Dispose();
+            }
+
+            // 4. Outputs in the order given
+            foreach (var f in glbFiles)
+            {
+                if (!TileMemoryCache.TryGet(f, out var t)) continue;
+                outMeshes.AddRange(t.Meshes);
+                ghMaterials.AddRange(t.Materials);
+                if (!string.IsNullOrWhiteSpace(t.Copyright)) copyrights.Add(t.Copyright);
+            }
+            TileMemoryCache.Trim(glbFiles);
+            return outMeshes;
+        }
+
+        /// <summary>Previous implementation (Rhino's importer, per-vertex conversion). Kept for comparison; not used.</summary>
+        public static List<Mesh> ImportMeshesOrientedWithRhino(
+            List<string> glbFiles,
+            out List<GH_Material> ghMaterials,
+            out List<string> notes,
+            out HashSet<string> copyrights)
+        {
             notes = new List<string>();
             ghMaterials = new List<GH_Material>();
             copyrights = new HashSet<string>();

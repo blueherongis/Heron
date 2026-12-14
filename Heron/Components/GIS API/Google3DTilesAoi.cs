@@ -447,7 +447,7 @@ namespace Heron
 
                 if (localGlbs.Count > 0)
                 {
-                    var importMeshes = TileImporter.ImportMeshesOriented(localGlbs, out mats, out var importNotes, out glbCopyrights);
+                    var importMeshes = TileImporter.ImportMeshesFast(localGlbs, out mats, out var importNotes, out glbCopyrights, maxLod);
                     meshes = importMeshes ?? new List<Mesh>();
                     info.AddRange(importNotes);
                     
@@ -525,7 +525,7 @@ namespace Heron
             info.Add("Tile files: " + tilePaths.Count);
             List<Grasshopper.Kernel.Types.GH_Material> mats;
             HashSet<string> glbCopyrights;
-            var meshes = TileImporter.ImportMeshesOriented(tilePaths, out mats, out var importNotes, out glbCopyrights) ?? new List<Mesh>();
+            var meshes = TileImporter.ImportMeshesFast(tilePaths, out mats, out var importNotes, out glbCopyrights, -1) ?? new List<Mesh>();
             info.AddRange(importNotes);
             
             // If attribution from manifest is empty and we have GLB copyrights, use those

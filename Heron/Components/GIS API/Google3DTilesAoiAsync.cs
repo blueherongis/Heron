@@ -10,6 +10,7 @@ using Rhino;
 using Rhino.DocObjects;
 using Rhino.Geometry;
 using SysEnv = System.Environment;
+using MemTile = Heron.Utilities.Google3DTiles.CachedTile;
 using GH_IO.Serialization;
 using Rhino.Input; // For RhinoGet
 using Rhino.Commands; // For Result
@@ -142,31 +143,11 @@ namespace Heron
         // ---- In-memory tile cache: imported + oriented meshes, kept across jobs (UI thread only) ----
         // Keyed by the GLB cache file path, which is already named from the stable tile identity.
         // Panning the AOI re-uses every tile still in the plan; only new edge tiles are imported.
-        private sealed class MemTile
-        {
-            public List<Mesh> Meshes = new List<Mesh>();
-            public List<Grasshopper.Kernel.Types.GH_Material> Materials = new List<Grasshopper.Kernel.Types.GH_Material>();
-            public string Copyright;
-            public long LastUsed;
-            public BoundingBox Box = BoundingBox.Empty;
-            public int Lod = -1;          // requested LOD of the job that imported it (-1 unknown)
-            public bool IsCoarse;         // imported as a coarse preview tile
-            public static BoundingBox BoxOf(List<Mesh> meshes)
-            {
-                var b = BoundingBox.Empty;
-                foreach (var m in meshes) if (m != null) b.Union(m.GetBoundingBox(false));
-                return b;
-            }
-        }
-        private readonly Dictionary<string, MemTile> _memTiles = new Dictionary<string, MemTile>(StringComparer.OrdinalIgnoreCase);
-        // Keys of _memTiles, readable from download threads (so tiles already in memory are not parsed again)
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, byte> _memKeys = new System.Collections.Concurrent.ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-        private string _memTilesSignature;   // EarthAnchorPoint + units + Heron SRS the meshes were oriented for
-        private long _memUseClock;
-        private const int MemTilesMin = 300;  // LRU bound: max(MemTilesMin, 2 x last plan size) tiles
-        private int _memTilesLimit = MemTilesMin;
+        // Shared with the other Google 3D Tiles components (TileMemoryCache, UI thread only; Keys readable anywhere)
+        private static Dictionary<string, MemTile> _memTiles => TileMemoryCache.Tiles;
+        private static System.Collections.Concurrent.ConcurrentDictionary<string, byte> _memKeys => TileMemoryCache.Keys;
+        private static long _memUseClock { get => TileMemoryCache.UseClock; set => TileMemoryCache.UseClock = value; }
         private int _reusedThisJob, _importedThisJob, _missedThisJob;
-        private int _memInvalidations;     // times the memory cache was cleared because the geolocation changed
         private int _lastJobLod = -1;      // LOD of the previous job (for Info)
 
         // ---- What is shown (outputs / preview) ----
@@ -320,12 +301,8 @@ namespace Heron
             GeoUtils.SetSpatialReferences();
 
             // Meshes in memory are in model coordinates: drop them if the geolocation setup changed.
-            var orientSig = ComputeOrientationSignature();
-            if (orientSig != _memTilesSignature)
+            if (TileMemoryCache.EnsureSignature())
             {
-                if (_memTiles.Count > 0) _memInvalidations++;
-                _memTiles.Clear(); _memKeys.Clear();
-                _memTilesSignature = orientSig;
                 _shownFiles.Clear(); _carryFiles.Clear();
             }
 
@@ -1046,31 +1023,8 @@ namespace Heron
             _carryFiles = carry;
         }
 
-        /// <summary>LRU trim of the in-memory tile cache; tiles in keep are never dropped.</summary>
-        private void TrimMemTiles(ICollection<string> keep)
-        {
-            _memTilesLimit = Math.Max(MemTilesMin, 2 * (keep?.Count ?? 0));
-            if (_memTiles.Count <= _memTilesLimit) return;
-            var keepSet = new HashSet<string>(keep ?? new string[0], StringComparer.OrdinalIgnoreCase);
-            foreach (var k in _memTiles.Where(kv => !keepSet.Contains(kv.Key)).OrderBy(kv => kv.Value.LastUsed)
-                                       .Take(_memTiles.Count - _memTilesLimit).Select(kv => kv.Key).ToList())
-                { _memTiles.Remove(k); _memKeys.TryRemove(k, out _); }
-        }
-
-        /// <summary>Identity of the model-space orientation: EarthAnchorPoint, units and Heron SRS.</summary>
-        private static string ComputeOrientationSignature()
-        {
-            var doc = RhinoDoc.ActiveDoc;
-            if (doc == null) return "nodoc";
-            var e = doc.EarthAnchorPoint;
-            var ci = System.Globalization.CultureInfo.InvariantCulture;
-            string srs = "";
-            try { if (GeoUtils._heronSrs != null) { GeoUtils._heronSrs.ExportToWkt(out srs, null); } } catch { srs = "?"; }
-            return string.Join("|",
-                e.EarthBasepointLatitude.ToString("R", ci), e.EarthBasepointLongitude.ToString("R", ci), e.EarthBasepointElevation.ToString("R", ci),
-                e.ModelBasePoint.ToString(), e.ModelNorth.ToString(), doc.ModelUnitSystem.ToString(),
-                GeoUtils._heronSrsToModelTransform.ToString(), srs);
-        }
+        /// <summary>LRU trim of the shared in-memory tile cache; tiles in keep are never dropped.</summary>
+        private void TrimMemTiles(ICollection<string> keep) => TileMemoryCache.Trim(keep);
 
         // Preview-only mode: draw tiles loaded so far (outputs are still empty while loading).
         private bool DrawAccumulatedPreview => !showTilesInOutputsWhileLoading && _jobKey != null && _dispMeshes.Count > 0;
@@ -1341,7 +1295,7 @@ namespace Heron
                     pipe.Lod, _lastJobLod < 0 ? "none" : _lastJobLod.ToString(), sameLod));
                 _lastJobLod = pipe.Lod;
             }
-            if (_memInvalidations > 0) info.Add(string.Format("Memory cache cleared {0} time(s) because the geolocation (EarthAnchorPoint/units/SRS) changed.", _memInvalidations));
+            if (TileMemoryCache.Invalidations > 0) info.Add(string.Format("Memory cache cleared {0} time(s) because the geolocation (EarthAnchorPoint/units/SRS) changed.", TileMemoryCache.Invalidations));
             if (pipe != null)
                 info.Add(string.Format("GLB reader: SharpGLTF {0} tiles ({1} ms on download threads), Rhino importer fallback: {2}{3}; UI material setup {4} ms",
                     pipe.ManagedTiles, Interlocked.Read(ref pipe.ParseMs), pipe.FallbackTiles,
