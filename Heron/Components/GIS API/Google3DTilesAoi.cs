@@ -18,7 +18,7 @@ using OSGeo.OSR; // Manifest serialization
 
 namespace Heron
 {
-    public class Google3DTilesAoi : HeronComponent
+    public class Google3DTilesAoi : HeronComponent, IGH_BakeAwareObject
     {
         // Progress tracking
         private bool isDownloading = false;
@@ -410,6 +410,7 @@ namespace Heron
                     return;
                 }
 
+                walker.ConcurrentChildFetches = 4; // child tilesets fetched in parallel (same plan)
                 var plan = walker.PlanDownloads(root);
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
                 info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
@@ -447,7 +448,7 @@ namespace Heron
 
                 if (localGlbs.Count > 0)
                 {
-                    var importMeshes = TileImporter.ImportMeshesOriented(localGlbs, out mats, out var importNotes, out glbCopyrights);
+                    var importMeshes = TileImporter.ImportMeshesFast(localGlbs, out mats, out var importNotes, out glbCopyrights, maxLod);
                     meshes = importMeshes ?? new List<Mesh>();
                     info.AddRange(importNotes);
                     
@@ -525,7 +526,7 @@ namespace Heron
             info.Add("Tile files: " + tilePaths.Count);
             List<Grasshopper.Kernel.Types.GH_Material> mats;
             HashSet<string> glbCopyrights;
-            var meshes = TileImporter.ImportMeshesOriented(tilePaths, out mats, out var importNotes, out glbCopyrights) ?? new List<Mesh>();
+            var meshes = TileImporter.ImportMeshesFast(tilePaths, out mats, out var importNotes, out glbCopyrights, -1) ?? new List<Mesh>();
             info.AddRange(importNotes);
             
             // If attribution from manifest is empty and we have GLB copyrights, use those
@@ -665,8 +666,52 @@ namespace Heron
             return minOk && maxOk;
         }
 
+
+        // ---- Textured preview and bake (meshes with their own materials; replaces the red default preview) ----
+        private readonly TilePreviewData _preview = new TilePreviewData();
+
+        public override void ClearData()
+        {
+            base.ClearData();
+            _preview.Clear();
+        }
+
+        public override BoundingBox ClippingBox
+        {
+            get
+            {
+                var box = base.ClippingBox;
+                if (!_preview.IsEmpty) box.Union(_preview.Box);
+                return box;
+            }
+        }
+
+        public override void DrawViewportMeshes(IGH_PreviewArgs args)
+        {
+            // No base call: the Meshes output would otherwise be drawn again as red ghosted meshes.
+            if (Hidden || Locked) return;
+            _preview.Draw(args);
+        }
+
+        public override void DrawViewportWires(IGH_PreviewArgs args)
+        {
+            if (Hidden || Locked) return;
+            _preview.DrawWires(args, Attributes != null && Attributes.Selected);
+        }
+
+        public bool IsBakeCapable => !_preview.IsEmpty;
+
+        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+
+        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        {
+            if (doc == null || obj_ids == null) return;
+            _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
+        }
+
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         { 
+            _preview.Set(meshes, mats);
             da.SetDataList(0, info); 
             da.SetDataList(1, files); 
             da.SetDataList(2, meshes); 

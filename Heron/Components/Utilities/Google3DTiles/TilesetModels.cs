@@ -57,6 +57,8 @@ namespace Heron.Utilities.Google3DTiles
         public BoundingVolume BV;
         public string Refine;       // ADD/REPLACE/null
         public string StableKey;    // session-independent tile identity (TileIdentity), used for the GLB cache name
+        public string CoarseKey;    // coarse-to-fine: ContentUri of the coarse ancestor this tile replaces (null if none)
+        public bool IsCoarse;       // coarse-to-fine: this is a coarse preview tile, not part of the plan
     }
 
     /// <summary>
