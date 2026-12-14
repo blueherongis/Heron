@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -18,9 +18,10 @@ namespace Heron
     public class Google3DTilesPoiAsync : Google3DTilesAoiAsync
     {
         public Google3DTilesPoiAsync()
-          : base("Google 3D Tiles POI Async (Experimental)",
+          : base("Google 3D Tiles POI Async",
                  "G3DTilesPOIAsync",
-                 "EXPERIMENTAL. Like Google 3D Tiles POI, but downloads in the background so the canvas stays responsive. " +
+                 "Like Google 3D Tiles POI, but downloads in the background so the canvas stays responsive; tiles appear as they load. " +
+                 "Uses the first boundary only. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
                  "Download + cache Google Photorealistic 3D Tiles within a boundary, with more detail closer to the Points of Interest, " +
                  "and import as meshes aligned to EarthAnchorPoint.")
         { }

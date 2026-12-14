@@ -22,7 +22,7 @@ using System.Threading.Tasks;
 namespace Heron
 {
     /// <summary>
-    /// EXPERIMENTAL: async version of Google3DTilesAoi. Root fetch, traversal and GLB downloads run on a
+    /// Async version of Google3DTilesAoi. Root fetch, traversal and GLB downloads run on a
     /// background task (several GLBs at once) so the canvas stays responsive; changing inputs or setting
     /// Run=false cancels the job. When the job finishes, a new solve imports the GLBs on the UI thread.
     /// Shares GoogleTilesApi / TilesetWalker / TileImporter (and their caches) with the regular component.
@@ -183,9 +183,10 @@ namespace Heron
         private const string ManifestPrefix = "manifest_"; // manifest_{hash}.json
 
         public Google3DTilesAoiAsync()
-          : base("Google 3D Tiles AOI Async (Experimental)",
+          : base("Google 3D Tiles AOI Async",
                  "G3DTilesAOIAsync",
-                 "EXPERIMENTAL. Like Google 3D Tiles AOI, but downloads in the background so the canvas stays responsive. " +
+                 "Like Google 3D Tiles AOI, but downloads in the background so the canvas stays responsive; tiles appear as they load. " +
+                 "Uses the first boundary only. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
                  "Download + cache Google Photorealistic 3D Tiles for a boundary (Area of Interest) and import as meshes aligned to EarthAnchorPoint.",
                  "GIS API")
         { }
@@ -640,7 +641,7 @@ namespace Heron
                 _shownFiles = carrySeed;
                 SeedCarry(aoiBounds, maxLod);
                 RebuildDisplay();
-                info.Add("Started background download (experimental async component).");
+                info.Add("Started background download.");
                 if (_carryFiles.Count > 0) info.Add(string.Format("Showing {0} tiles from memory while loading.", _carryFiles.Count));
                 Message = ProgressMessage();
                 if (showTilesInOutputsWhileLoading)
