@@ -120,7 +120,6 @@
 	</ItemGroup>
 
 	<ItemGroup>
-		<Compile Remove="Components\GIS API\Google3DTilesPoiAsync.cs" />
 		<Compile Remove="Components\GIS API\MapboxIsochroneSpeckle.cs" />
 		<Compile Remove="Components\GIS Tools\GdalConcaveHull.cs" />
 		<Compile Remove="Components\GIS Tools\GdalPoligonize.cs" />
@@ -128,7 +127,6 @@
 	</ItemGroup>
 	<ItemGroup>
 		<None Include="app.config" />
-		<None Include="Components\GIS API\Google3DTilesPoiAsync.cs" />
 		<None Include="Components\GIS API\MapboxIsochroneSpeckle.cs" />
 		<None Include="Components\GIS Tools\GdalConcaveHull.cs" />
 		<None Include="Components\GIS Tools\GdalPoligonize.cs" />

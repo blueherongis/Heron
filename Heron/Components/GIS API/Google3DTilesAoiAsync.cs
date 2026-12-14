@@ -190,6 +190,24 @@ namespace Heron
                  "GIS API")
         { }
 
+        /// <summary>For variants (POI Async) that reuse the whole async pipeline.</summary>
+        protected Google3DTilesAoiAsync(string name, string nickname, string description)
+          : base(name, nickname, description, "GIS API")
+        { }
+
+        // ---- Hooks for variants (defaults = AOI behaviour) ----
+        /// <summary>Walk the tileset in POI / screen-space-error mode (PlanDownloads usePoi).</summary>
+        protected virtual bool PoiMode => false;
+        protected virtual int InBoundary => 0;
+        protected virtual int InZoom => 1;
+        protected virtual int InFolder => 2;
+        protected virtual int InKey => 3;
+        protected virtual int InRun => 4;
+        /// <summary>Read variant-specific inputs. Returns a string that identifies them (part of the job key and manifest name), or null with error set.</summary>
+        protected virtual string ReadExtraInputs(IGH_DataAccess da, out string error) { error = null; return ""; }
+        /// <summary>Build the walker (UI thread).</summary>
+        protected virtual TilesetWalker CreateWalker(GoogleTilesApi api, Polyline aoi, int maxLod) => new TilesetWalker(api, aoi, maxLod);
+
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
             get { return GH_Exposure.quarternary; }
@@ -320,8 +338,8 @@ namespace Heron
                 return;
             }
 
-            // Inputs: 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download
-            if (!da.GetData(0, ref boundary) || boundary == null)
+            // Inputs (AOI): 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download (variants map these through In* hooks)
+            if (!da.GetData(InBoundary, ref boundary) || boundary == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
                 SetOutputs(da, new List<string> { "Error: Boundary is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
@@ -337,9 +355,9 @@ namespace Heron
                 return;
             }
 
-            da.GetData(1, ref maxLod);
-            da.GetData(2, ref cacheFolder);
-            if (!da.GetData(3, ref apiKey) || string.IsNullOrWhiteSpace(apiKey))
+            da.GetData(InZoom, ref maxLod);
+            da.GetData(InFolder, ref cacheFolder);
+            if (!da.GetData(InKey, ref apiKey) || string.IsNullOrWhiteSpace(apiKey))
             {
                 var envKey = System.Environment.GetEnvironmentVariable("HERONGOOGLEAPIKEY");
                 if (envKey is string && !string.IsNullOrWhiteSpace(envKey))
@@ -353,7 +371,15 @@ namespace Heron
                     return;
                 }
             }
-            da.GetData(4, ref download);
+            da.GetData(InRun, ref download);
+
+            string extraKey = ReadExtraInputs(da, out var extraError);
+            if (extraKey == null)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, extraError ?? "Invalid input.");
+                SetOutputs(da, new List<string> { "Error: " + (extraError ?? "Invalid input.") }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
+                return;
+            }
 
             if (!boundary.TryGetPlane(out var boundaryPlane))
             {
@@ -407,6 +433,12 @@ namespace Heron
 
             string wgsVertexHash = ComputeWgsVertexHash(aoi);
             string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod); // model-space hash retained
+            if (!string.IsNullOrEmpty(extraKey))
+            {
+                // Variant inputs (e.g. POIs, SSE, K) are part of what is planned: give them their own manifest.
+                using (var md5 = MD5.Create())
+                    boundaryHash = string.Concat(md5.ComputeHash(Encoding.UTF8.GetBytes(boundaryHash + "|" + extraKey)).Select(b => b.ToString("x2")));
+            }
             string manifestPath = Path.Combine(cacheFolder, ManifestPrefix + boundaryHash + ".json");
 
             // Cache clearing option
@@ -484,7 +516,7 @@ namespace Heron
             string attribution = string.Empty; // Store attribution from root tileset
 
             // ---- Async: a finished job for these exact inputs? Import + output now (UI thread). ----
-            string jobKey = BuildJobKey(boundaryHash, wgsVertexHash, maxLod, cacheFolder, apiKey, maxSizeGbOption);
+            string jobKey = BuildJobKey(boundaryHash, wgsVertexHash, maxLod, cacheFolder, apiKey, maxSizeGbOption) + "|" + extraKey;
             if (download && _jobKey == jobKey && _jobResult != null)
             {
                 CompleteJob(da, info);
@@ -600,7 +632,7 @@ namespace Heron
 
                 // The walker reads the active doc / EarthAnchorPoint in its constructor: build it here on the UI thread.
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
-                var walker = new TilesetWalker(api, aoi, maxLod);
+                var walker = CreateWalker(api, aoi, maxLod);
 
                 var carrySeed = new List<string>(_shownFiles); // CancelJob inside StartJob clears the accumulators
                 carrySeed.AddRange(_accFiles); carrySeed.AddRange(_carryFiles);
@@ -657,7 +689,7 @@ namespace Heron
 
         private string _lastCancelReason;
 
-        private static readonly string[] KeyPartNames = { "boundary", "boundary (WGS84)", "Zoom", "Cache Folder", "API Key", "Max Size" };
+        private static readonly string[] KeyPartNames = { "boundary", "boundary (WGS84)", "Zoom", "Cache Folder", "API Key", "Max Size", "POIs / SSE / K" };
 
         private static string DescribeKeyChange(string oldKey, string newKey)
         {
@@ -1219,7 +1251,7 @@ namespace Heron
                 List<PlannedTile> plan;
                 walker.ConcurrentChildFetches = ConcurrentChildFetches;
                 var planSw = System.Diagnostics.Stopwatch.StartNew();
-                try { plan = walker.PlanDownloads(root); }
+                try { plan = walker.PlanDownloads(root, PoiMode); }
                 finally { walker.TilePlanned = null; walker.CoarsePlanned = null; walker.CoarseGroupPlanned = null; }
                 if (walker.CoarseDepth >= 0)
                     result.Info.Add(string.Format("Coarse preview: {0} tiles at depth {1} (shown while loading, not output)", pipe.Groups.Count, walker.CoarseDepth));
