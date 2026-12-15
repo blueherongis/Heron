@@ -49,8 +49,8 @@
 		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('Windows'))">win</PlatformFolder>
 		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('OSX'))">mac</PlatformFolder>
 
-		<!-- Append the folder to the existing OutputPath -->
-		<OutputPath>$([MSBuild]::NormalizeDirectory('$([System.IO.Path]::Combine('$(ProjectDir)', 'Heron', 'bin', '$(Configuration)', '$(PlatformFolder)'))'))</OutputPath>
+		<!-- Anchor to the project folder. ProjectDir is still empty here, which made the path relative to the current directory -->
+		<OutputPath>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'bin', '$(Configuration)', '$(PlatformFolder)'))</OutputPath>
 		<!-- <OutputPath>$(ProjectDir)bin\$(Configuration)\$(PlatformFolder)\</OutputPath> -->
 
 		<!-- Clean up the path (optional but recommended) -->
