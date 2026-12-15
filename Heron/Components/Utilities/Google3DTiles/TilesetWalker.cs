@@ -189,8 +189,7 @@ namespace Heron.Utilities.Google3DTiles
             // Translate the AOI to an ECEF oriented box for disjoint test
             _aoiEcefBox = GetAoiEcefBox(_aoiEcefCenter, _aoiEcefMinExpanded, _aoiEcefMaxExpanded);
 
-            ///Is this necessary?
-            // Approximate AOI size in meters for size heuristics
+            // Approximate AOI size in meters. Only used for tiles with a "region" bounding volume (see PlanDownloadsCore).
             var diagonal = _aoiEcefMax - _aoiEcefMin;
             _aoiWidthMeters = Math.Max(diagonal.X, diagonal.Y); // Rough approximation
             _aoiHeightMeters = Math.Max(diagonal.X, diagonal.Y);
@@ -415,13 +414,12 @@ namespace Heron.Utilities.Google3DTiles
                 nodeVisits++;
                 if (depth > stats.MaxDepthSeen) stats.MaxDepthSeen = depth;
 
-                // SSE-based pruning if using POI
+                // POI mode: is this tile detailed enough for its distance to the nearest POI?
                 double distance = 1.0;
                 double sse = 1.0;
                 bool withinMaxSse = false;
                 if (usePoi && _poisEcefCloud.IsValid && node.BoundingVolume != null)
                 {
-                    //PointCloud pc = new PointCloud();
                     var bboxCenter = GetEcefBox(node.BoundingVolume.Box).Center;
                     var cp = _poisEcefCloud.ClosestPoint(bboxCenter);
                     distance = _poisEcefCloud[cp].Location.DistanceTo(bboxCenter);
@@ -431,7 +429,6 @@ namespace Heron.Utilities.Google3DTiles
                     {
                         stats.PrunedByAoi++;
                         // Too coarse here: keep going to its children. (Only counted as pruned, not actually skipped.)
-                        //continue;
                     }
                     else withinMaxSse = true;
                 }
@@ -456,7 +453,6 @@ namespace Heron.Utilities.Google3DTiles
                 bool treatAsLeaf = (!hasChildren) || (reachedLod && isGlbContent) || (withinMaxSse && isGlbContent);
                 
                 
-                ///IS THIS NECESSARY?
                 // Stop early when the tile is already about as small as a tile at the requested LOD would be.
                 // Only applies to tiles whose bounding volume is a "region".
                 if (!treatAsLeaf && TryRegionSizeMeters(node.BoundingVolume, out double regionWidthM, out double regionHeightM))
@@ -693,7 +689,7 @@ namespace Heron.Utilities.Google3DTiles
                 if (IsSeparatingAxis(cornersA, cornersB, axis)) return false;
             }
 
-            // Note: A full 3D SAT implementation for boxes also requires checking
+            // Note: A full 3D SAT (separating axis test) implementation for boxes also requires checking
             // 9 cross-product axes for edge-edge collisions, but the above 6
             // are often sufficient for simple checks or as a quick-exit broad-phase test.
 

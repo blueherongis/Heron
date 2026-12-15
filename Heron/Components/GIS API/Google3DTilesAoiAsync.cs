@@ -205,7 +205,7 @@ namespace Heron
         private readonly List<string> _accNotes = new List<string>();
         private BoundingBox _accBox = BoundingBox.Empty;
 
-        // Component options (previously dynamic inputs)
+        // Component options (right-click menu)
         private bool clearCacheOption = false;
         private double maxSizeGbOption = 1.0; // soft cap in GB
 
@@ -248,7 +248,6 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            // Order requested: Boundary, LOD (Zoom), Folder, API Key, Download
             string defaultCacheFolder;
             var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
             if (!string.IsNullOrEmpty(rhinoDocPath))
@@ -272,7 +271,6 @@ namespace Heron
 
         protected override void RegisterOutputParams(GH_OutputParamManager p)
         {
-            // Order requested: Info, Files, Meshes, Materials, Attribution, Logo
             p.AddTextParameter("Info", "I", "Status messages / diagnostics.", GH_ParamAccess.list);
             p.AddTextParameter("Files", "F", "Tile .glb files used (cache paths).", GH_ParamAccess.list);
             p.AddMeshParameter("Meshes", "M", "Imported meshes, oriented to EarthAnchorPoint.", GH_ParamAccess.list);
@@ -369,7 +367,8 @@ namespace Heron
                 return;
             }
 
-            // Inputs (AOI): 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download (variants map these through In* hooks)
+            // Inputs: 0 Boundary, 1 Zoom (LOD), 2 Cache Folder, 3 API Key, 4 Run ("download" in the code).
+            // POI Async has them in other positions, hence InBoundary etc.
             if (!da.GetData(InBoundary, ref boundary) || boundary == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
@@ -463,7 +462,7 @@ namespace Heron
             }
 
             string wgsVertexHash = ComputeWgsVertexHash(aoi);
-            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod); // model-space hash retained
+            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod);
             if (!string.IsNullOrEmpty(extraKey))
             {
                 // Variant inputs (e.g. POIs, SSE, K) are part of what is planned: give them their own manifest.
@@ -480,8 +479,7 @@ namespace Heron
                     Message = "Clearing cache...";
                     Grasshopper.Instances.RedrawCanvas();
                     
-                    // Delete tile files
-                    // Delete cached child tilesets (and their .meta sidecars)
+                    // Delete cached child tilesets (and their .meta files)
                     var tilesetDir = Path.Combine(cacheFolder, GoogleTilesApi.ChildTilesetFolderName);
                     if (Directory.Exists(tilesetDir))
                     {
@@ -490,6 +488,7 @@ namespace Heron
                             try { File.Delete(f); } catch { }
                         }
                     }
+                    // Delete tile files (and their .meta files)
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
                     {
                         try { File.Delete(f); } catch { }
@@ -505,7 +504,7 @@ namespace Heron
                         try { File.Delete(mf); } catch { } 
                     }
                     
-                    // Delete consolidated metadata file
+                    // Delete the metadata file that older versions of Heron wrote
                     var metadataFile = Path.Combine(cacheFolder, "tiles_cache_metadata.json");
                     if (File.Exists(metadataFile))
                     {
@@ -614,7 +613,7 @@ namespace Heron
                 {
                     info.Add("All cached tiles present. Loading from cache (Download=false).  No API calls made.");
 
-                    // Wrap loading in try-catch to handle CacheExpiredException
+                    // CacheExpiredException is not thrown by anything at the moment; the catch is kept as a safety net.
                     try
                     {
                         LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
@@ -1675,7 +1674,7 @@ namespace Heron
             var sb = new StringBuilder();
             for (int i = 0; i < pl.Count; i++)
             {
-                var w = Heron.Convert.XYZToWGS(pl[i]); // X=Lon, Y=Lat assumed
+                var w = Heron.Convert.XYZToWGS(pl[i]); // X = longitude, Y = latitude
                 sb.Append(Math.Round(w.X, 6)).Append(',').Append(Math.Round(w.Y, 6)).Append(';');
             }
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
@@ -1687,8 +1686,8 @@ namespace Heron
             data = null; if (!File.Exists(path)) return false; try { data = JsonConvert.DeserializeObject<ManifestData>(File.ReadAllText(path)); if (data == null) return false; if (data.Min == null || data.Max == null || data.Tiles == null) return false; return true; } catch { return false; }
         }
 
-        // New validation including geodetic info. Falls back to legacy model-space only if Version < 2
         // True if a manifest was made for this boundary, location and LOD, i.e. its tiles can be used again.
+        // Manifests from before version 2 have no location or LOD, so only their model coordinates are compared.
         private bool NewBoundaryMatches(ManifestData data, BoundingBox modelCurrent, double modelTol, double minLon, double minLat, double maxLon, double maxLat, double degTol, string wgsHash, int lod)
         {
             if (data.Version >= 2)
@@ -1698,7 +1697,7 @@ namespace Heron
                 bool hashOk = string.Equals(data.WgsHash, wgsHash, StringComparison.OrdinalIgnoreCase);
                 if (!wgsOk || !hashOk) return false;
             }
-            // Always verify model bbox (legacy compatibility)
+            // Always compare the model coordinates too
             bool minOk = Math.Abs(data.Min[0] - modelCurrent.Min.X) <= modelTol && Math.Abs(data.Min[1] - modelCurrent.Min.Y) <= modelTol;
             bool maxOk = Math.Abs(data.Max[0] - modelCurrent.Max.X) <= modelTol && Math.Abs(data.Max[1] - modelCurrent.Max.Y) <= modelTol;
             return minOk && maxOk;
@@ -1714,7 +1713,6 @@ namespace Heron
             da.SetDataList(3, mats); 
             da.SetData(4, attribution);
             
-            // Create a simple Google Maps logo placeholder
             // TODO: Replace with actual Google Maps logo from resources once added
             // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
             var logo = CreateGoogleMapsLogoPlaceholder();

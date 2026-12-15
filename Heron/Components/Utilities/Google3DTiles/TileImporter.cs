@@ -306,7 +306,6 @@ namespace Heron.Utilities.Google3DTiles
                         try
                         {
                             var rmat = ro.RenderMaterial;
-                            //var mat = ro.GetMaterial(true);
                             
                             if (rmat != null)
                             {
@@ -338,7 +337,6 @@ namespace Heron.Utilities.Google3DTiles
                                             File.Copy(diffuseBitmapUnpacked, destPath, true);
                                             // Update the texture filename to the new copied path if desired
                                             try { diffuseTexture.Filename = destPath; } catch { }
-                                            //notes.Add($"Copied texture to {destPath}");
                                         }
                                         catch (Exception ex)
                                         {
