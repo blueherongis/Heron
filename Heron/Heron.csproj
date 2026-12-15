@@ -131,7 +131,6 @@
 		<None Include="Components\GIS Tools\GdalConcaveHull.cs" />
 		<None Include="Components\GIS Tools\GdalPoligonize.cs" />
 		<None Include="Components\Utilities\DecimateTopoFromPoint.cs" />
-		<None Include="packages.config" />
 		<None Include="Resources\HeronServiceEndpoints.json" />
 		<None Include="Resources\Icon.png" />
 	</ItemGroup>
