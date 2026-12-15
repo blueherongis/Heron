@@ -1,3 +1,13 @@
+// Google 3D Tiles, step 5: turns a tile file into Rhino meshes.
+// (See TilesetModels.cs for how the files fit together.)
+//
+// A GLB is the binary form of glTF, a common 3D file format: a header, a block of JSON describing the
+// scene, then the raw numbers (vertices, faces) and images. The open source SharpGLTF library does most of the reading.
+// "Nodes" are the objects in the scene. Each has a matrix that places it relative to its parent.
+//
+// Why not just use Rhino's importer? It has to run on the UI thread, one file at a time, which freezes
+// Rhino while it works. It also rounds coordinates (see the note on double precision below).
+
 using Newtonsoft.Json.Linq;
 using Rhino.Geometry;
 using System;
@@ -25,6 +35,10 @@ namespace Heron.Utilities.Google3DTiles
         private static readonly HashSet<string> SupportedRequired =
             new HashSet<string>(StringComparer.Ordinal) { "KHR_materials_unlit" };
 
+        /// <summary>
+        /// Reads one GLB. Returns true with the meshes in raw, or false with the reason; it never throws.
+        /// The meshes are still in ECEF: TileOrienter moves them to their place in the model.
+        /// </summary>
         public static bool TryRead(string fp, out TileImportSession.RawTile raw, out string reason)
         {
             raw = null; reason = null;
@@ -34,6 +48,9 @@ namespace Heron.Utilities.Google3DTiles
                 var bytes = File.ReadAllBytes(fp);
 
                 // ---- GLB header + JSON chunk (read here too, to get node matrices in double precision) ----
+                // Why double precision matters: ECEF coordinates are ~6,400,000 m. A "float" has about 7 digits, so
+                // at that size it can only step in half meters. A "double" has about 15 digits. SharpGLTF hands out
+                // the matrices as floats, so they are read from the JSON text instead.
                 if (bytes.Length < 20 || BitConverter.ToUInt32(bytes, 0) != 0x46546C67) { reason = "not a GLB"; return false; }
                 int jsonLen = (int)BitConverter.ToUInt32(bytes, 12);
                 if (BitConverter.ToUInt32(bytes, 16) != 0x4E4F534A || 20 + jsonLen > bytes.Length) { reason = "no JSON chunk"; return false; }
@@ -65,12 +82,14 @@ namespace Heron.Utilities.Google3DTiles
                 var texByImage = new Dictionary<int, string>();
                 int texCounter = 0;
 
+                // Handles one node, then its children. A node's final position = parent matrix * its own matrix.
                 void Visit(SharpGLTF.Schema2.Node node, Transform parent)
                 {
                     var world = parent * LocalMatrix(jsonNodes, node.LogicalIndex);
                     if (node.Mesh != null)
                     {
                         var xf = yUpToZUp * world;
+                        // A "primitive" is one piece of a mesh with a single material.
                         foreach (var prim in node.Mesh.Primitives)
                         {
                             if (prim.DrawPrimitiveType != SharpGLTF.Schema2.PrimitiveType.TRIANGLES)
@@ -89,12 +108,14 @@ namespace Heron.Utilities.Google3DTiles
                                 p.Transform(xf);
                                 mesh.Vertices.Add(p);
                             }
+                            // UV = where each vertex sits on the texture image. glTF counts V from the top, Rhino from the bottom.
                             if (uv != null && uv.Count == pos.Count)
                             {
                                 mesh.TextureCoordinates.Capacity = uv.Count;
                                 for (int i = 0; i < uv.Count; i++) mesh.TextureCoordinates.Add(uv[i].X, 1.0 - uv[i].Y);
                             }
 
+                            // Faces: every three numbers are the vertices of one triangle.
                             var idxAcc = prim.IndexAccessor;
                             if (idxAcc != null)
                             {
@@ -120,6 +141,7 @@ namespace Heron.Utilities.Google3DTiles
                                     texPath = Path.Combine(dir, baseName + "_" + (++texCounter) + "." + ext);
                                     if (!File.Exists(texPath))
                                     {
+                                        // Write under a temporary name first, so another thread never sees a half-written image.
                                         var tmp = texPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
                                         File.WriteAllBytes(tmp, content.Content.ToArray());
                                         try { File.Move(tmp, texPath, true); } catch { try { File.Delete(tmp); } catch { } }
@@ -156,12 +178,13 @@ namespace Heron.Utilities.Google3DTiles
             var n = nodes[index];
             if (n["matrix"] is JArray m && m.Count == 16)
             {
-                // column-major
+                // glTF lists the 16 numbers column by column
                 for (int c = 0; c < 4; c++)
                     for (int r = 0; r < 4; r++)
                         t[r, c] = (double)m[c * 4 + r];
                 return t;
             }
+            // Otherwise the node has separate translation, rotation and scale: scale first, then rotate, then move.
             var T = Transform.Identity; var R = Transform.Identity; var S = Transform.Identity;
             if (n["translation"] is JArray tr && tr.Count == 3)
                 T = Transform.Translation((double)tr[0], (double)tr[1], (double)tr[2]);

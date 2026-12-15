@@ -1,4 +1,15 @@
-﻿using Newtonsoft.Json;
+﻿// Google 3D Tiles, step 2: all communication with Google, plus the disk cache.
+// (See TilesetModels.cs for how the files fit together.)
+//
+// Three kinds of files are requested:
+//   - root.json       the top of the tile tree. Each request is billed, so it is kept in memory and shared.
+//   - child tilesets  more JSON that continues the tree (used by TilesetWalker).
+//   - GLB files       the actual meshes with textures (used by TileDownloader and the async components).
+//
+// Session token: Google puts a temporary code ("session") in the links inside root.json. It has to be sent
+// along with every later request and stops working after about 3 hours.
+
+using Newtonsoft.Json;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -9,12 +20,17 @@ using System.Text;
 
 namespace Heron.Utilities.Google3DTiles
 {
+    /// <summary>
+    /// Fetches tilesets and tiles from Google, using cached copies when they are still allowed to be used.
+    /// The components create a new one for each solve or job; the root cache below is static, so it is shared by all of them.
+    /// </summary>
     public class GoogleTilesApi
     {
         private readonly string _apiKey;
         private readonly string _cacheFolder;
+        // One HttpClient for everything: it is made to be shared between threads and re-uses connections.
         private static readonly HttpClient _http = new HttpClient();
-        private string _session; // captured from first root/child link
+        private string _session; // session token, taken from root.json or a child link
 
         public GoogleTilesApi(string apiKey, string cacheFolder)
         {
@@ -36,9 +52,11 @@ namespace Heron.Utilities.Google3DTiles
             public DateTime FetchedUtc;
         }
 
+        // 2.5 hours: safely below the ~3 hours the session token lasts, so a job does not start with one about to expire.
         private static readonly TimeSpan RootCacheLifetime = TimeSpan.FromHours(2.5);
         private static readonly Dictionary<string, RootCacheEntry> _rootCache = new Dictionary<string, RootCacheEntry>(StringComparer.Ordinal);
         private static readonly object _rootCacheLock = new object();
+        // Counts the billable requests, shown in the Info output.
         private static int _rootNetworkFetchCount;
 
         /// <summary>
@@ -74,6 +92,7 @@ namespace Heron.Utilities.Google3DTiles
 
             lock (_rootCacheLock)
             {
+                // "lock" lets one thread in at a time; others wait here and then find the cached copy.
                 if (_rootCache.TryGetValue(apiKey, out var entry) &&
                     DateTime.UtcNow - entry.FetchedUtc < RootCacheLifetime)
                 {
@@ -105,6 +124,7 @@ namespace Heron.Utilities.Google3DTiles
         /// </summary>
         public bool LastRootFromCache { get; private set; }
 
+        /// <summary>Returns the top of the tile tree, from memory if possible (see GetRootTilesetJson).</summary>
         public Tileset GetRootTileset()
         {
             var json = GetRootTilesetJson(_apiKey, out var session, out var fromCache);
@@ -132,6 +152,7 @@ namespace Heron.Utilities.Google3DTiles
         }
 
         // Child tileset cache counters for this instance (one solve).
+        // "Volatile.Read" and "Interlocked" (used in these files) are safe ways to read and change a number that several threads share.
         private int _childFromDisk;
         private int _childFromNetwork;
         /// <summary>Child tilesets served from the disk cache by this instance.</summary>
@@ -142,12 +163,14 @@ namespace Heron.Utilities.Google3DTiles
         /// <summary>Sub-folder of the cache folder holding child tileset JSON.</summary>
         public const string ChildTilesetFolderName = "tilesets";
 
+        /// <summary>Saved next to each cached child tileset: which session it came from and how long it may be used.</summary>
         private sealed class ChildTilesetMeta
         {
             public string Session { get; set; }
             public TileCacheMetadata Cache { get; set; }
         }
 
+        /// <summary>Same as below, without a stable key.</summary>
         public Tileset GetChildTileset(string relativeJsonUri)
         {
             return GetChildTileset(relativeJsonUri, null);
@@ -192,6 +215,7 @@ namespace Heron.Utilities.Google3DTiles
             var json = GetString(url, out var cacheMetadata);
             var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse child tileset.");
             System.Threading.Interlocked.Increment(ref _childFromNetwork);
+            // Remember the session token if the link carries one.
             TryCaptureSessionFromUri(relativeJsonUri);
 
             if (cachePath != null)
@@ -199,6 +223,7 @@ namespace Heron.Utilities.Google3DTiles
                 try
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(cachePath));
+                    // Save the JSON, plus a ".meta" file with its session and expiry, for next time.
                     File.WriteAllText(cachePath, json);
                     var usedSession = GetQueryParam(new Uri(url).Query, "session");
                     File.WriteAllText(cachePath + ".meta", JsonConvert.SerializeObject(new ChildTilesetMeta { Session = usedSession, Cache = cacheMetadata }));
@@ -228,6 +253,7 @@ namespace Heron.Utilities.Google3DTiles
             catch { return null; }
         }
 
+        /// <summary>Same as below, without a stable key.</summary>
         public string EnsureGlb(string relativeGlbUri, bool download, out long bytes, out bool fromCache, out TileCacheMetadata cacheMetadata)
         {
             return EnsureGlb(relativeGlbUri, null, download, out bytes, out fromCache, out cacheMetadata);
@@ -280,6 +306,7 @@ namespace Heron.Utilities.Google3DTiles
 
                 var data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
 
+                // "Magic" = the fixed first bytes that identify a file type.
                 // Validate GLB magic: 'glTF' (0x67 0x6C 0x54 0x46)
                 bool looksGlb = data != null && data.Length >= 4 &&
                                 data[0] == 0x67 && data[1] == 0x6C && data[2] == 0x54 && data[3] == 0x46;
@@ -299,7 +326,7 @@ namespace Heron.Utilities.Google3DTiles
                 File.WriteAllBytes(local, data);
                 bytes = data.LongLength;
 
-                // Extract and return cache metadata for manifest storage
+                // Keep the expiry information: in a ".meta" file next to the GLB, and in the manifest (written by the component)
                 cacheMetadata = ExtractCacheMetadata(resp);
                 WriteGlbMeta(local, cacheMetadata);
             }
@@ -325,6 +352,7 @@ namespace Heron.Utilities.Google3DTiles
         public string GetGlbCachePath(string glbUri, string stableKey)
         {
             string basis = !string.IsNullOrEmpty(stableKey)
+                // The SHA-1 hash turns the long identity text into a short, valid file name.
                 ? "tile|" + stableKey
                 : NormalizeTileUriForCache(glbUri);
             return Path.Combine(_cacheFolder, Sha1(basis) + ".glb");
@@ -444,6 +472,7 @@ namespace Heron.Utilities.Google3DTiles
             return sb.ToString();
         }
 
+        /// <summary>Asks Google for the size of a tile without downloading it (an HTTP "HEAD" request). -1 if unknown.</summary>
         public long HeadContentLength(string relativeGlbUri)
         {
             try
@@ -461,6 +490,10 @@ namespace Heron.Utilities.Google3DTiles
             return -1;
         }
 
+        /// <summary>
+        /// Reads how long Google allows a file to be cached, from the response headers. Tiles currently come
+        /// with "Cache-Control: max-age=14400", i.e. 4 hours.
+        /// </summary>
         private TileCacheMetadata ExtractCacheMetadata(HttpResponseMessage response)
         {
             try
@@ -573,6 +606,7 @@ namespace Heron.Utilities.Google3DTiles
             catch { return json.Substring(start, end - start); }
         }
 
+        /// <summary>Turns a link from a tileset into a full URL with the API key and session token.</summary>
         private string BuildUrl(string relative)
         {
             // relative like: /v1/3dtiles/....glb?session=abc... or .../tileset.json?session=...
@@ -589,6 +623,7 @@ namespace Heron.Utilities.Google3DTiles
             return url;
         }
 
+        /// <summary>Downloads a text (JSON) file.</summary>
         private string GetString(string url, out TileCacheMetadata cacheMetadata)
         {
             string s;
@@ -607,6 +642,7 @@ namespace Heron.Utilities.Google3DTiles
             return s;
         }
 
+        /// <summary>Stores the session token if the link contains one.</summary>
         private void TryCaptureSessionFromUri(string uri)
         {
             if (string.IsNullOrEmpty(uri)) return;
@@ -651,6 +687,7 @@ namespace Heron.Utilities.Google3DTiles
             return null;
         }
 
+        /// <summary>Short fingerprint of a text. The same text always gives the same result. Used for file names only, not security.</summary>
         private static string Sha1(string s)
         {
             using (var sha = System.Security.Cryptography.SHA1.Create())
@@ -664,8 +701,8 @@ namespace Heron.Utilities.Google3DTiles
     }
 
     /// <summary>
-    /// Metadata stored for each cached tile for cache control.
-    /// Stored directly in the manifest JSON under each tile entry.
+    /// When a cached file was downloaded and how long it may be used, from Google's response headers.
+    /// Saved in the ".meta" file next to each cached file, and in the manifest under each tile entry.
     /// </summary>
     public class TileCacheMetadata
     {
@@ -680,7 +717,7 @@ namespace Heron.Utilities.Google3DTiles
     }
 
     /// <summary>
-    /// Custom exception thrown when cached tiles have expired.
+    /// Meant to signal that cached tiles have expired. The components catch it, but nothing throws it at the moment.
     /// </summary>
     public class CacheExpiredException : Exception
     {

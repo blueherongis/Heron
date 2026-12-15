@@ -1,4 +1,11 @@
-﻿using System;
+﻿// Google 3D Tiles POI component (POI = point of interest): tiles inside a boundary, with the most detail
+// close to the points and less farther away, which needs far fewer tiles for a large area.
+// The steps it uses are in Utilities/Google3DTiles; start with TilesetModels.cs for an overview.
+//
+// It works like Google3DTilesAoi. The differences: the POI, Max Screen Space Error and K inputs, and the
+// walker running in POI mode (PlanDownloads(root, true)).
+
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -13,12 +20,13 @@ using SysEnv = System.Environment;
 using GH_IO.Serialization;
 using Rhino.Input; // For RhinoGet
 using Rhino.Commands; // For Result
-using Newtonsoft.Json;
+using Newtonsoft.Json; // Manifest serialization
 using OSGeo.OSR;
-using Grasshopper.Kernel.Types; // Manifest serialization
+using Grasshopper.Kernel.Types;
 
 namespace Heron
 {
+    /// <summary>Downloads and imports Google 3D Tiles with detail falling off from points of interest. Rhino waits while it works.</summary>
     public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject
     {
         // Progress tracking
@@ -156,6 +164,7 @@ namespace Heron
             // Set up GDAL/OGR
             Heron.GdalConfiguration.ConfigureGdal();
 
+            // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
             GeoUtils.SetSpatialReferences();
 
@@ -290,6 +299,11 @@ namespace Heron
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed WGS84 bounds: " + exWgsBounds.Message);
             }
 
+            // The POIs are added to the boundary points, so moving a POI gives a different hash (and manifest).
+            // Note: aoiPoiForHash is not a copy. It is the same polyline as aoi, so from here on aoi also lacks its
+            // closing point and ends with the POIs, and that is what the walker gets. The walker takes the corners
+            // from the first four points, so the area is still right; only its center point shifts a little.
+            // Google3DTilesPoiAsync does the same on purpose, to pick the same tiles.
             var aoiPoiForHash = aoi;
             aoiPoiForHash.Remove(aoiPoiForHash.Last);
             foreach (var pt in pois) aoiPoiForHash.Add(pt);
@@ -369,8 +383,9 @@ namespace Heron
 
             var info = new List<string>();
             var usedFiles = new List<string>();
-            string attribution = string.Empty; // Store attribution from root tileset
+            string attribution = string.Empty; // Google's copyright text, from the manifest or the tiles themselves
 
+            // ---- 1. Have we done this exact boundary before? Then use the tiles on disk. ----
             // Try manifest first (works both when download=false and download=true) to avoid traversal when valid
             ManifestData manifestData;
             Message = "Verifying manifest...";
@@ -439,6 +454,7 @@ namespace Heron
 
             try
             {
+                // ---- 2. Ask Google: root tileset, then plan which tiles are needed ----
                 // Download mode (or manifest invalid)
                 Message = "Connecting to API...";
                 Grasshopper.Instances.RedrawCanvas();
@@ -478,27 +494,14 @@ namespace Heron
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
                 info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
 
+                // ---- 3. Download them (tiles already in the cache folder are not downloaded again) ----
                 long capBytes = (long)(maxSizeGbOption * 1024 * 1024 * 1024);
                 List<TileDownloadResult> tileResults = new List<TileDownloadResult>();
                 long totalBytes = 0;
                 int skippedForCap = 0;
 
 
-                // PSEUDOCODE / PLAN (detailed):
-                // 1. Replace the synchronous call to TileDownloader.Ensure(...) with a call that attempts to
-                //    supply a progress callback so the component can update Message as downloads proceed.
-                // 2. Use dynamic invocation to try calling an overload of Ensure that accepts a progress
-                //    callback (so we don't have to modify TileDownloader here). The progress callback
-                //    signature we expect: Action<int doneCount, int totalCount, long bytesDownloaded, string currentFile>
-                // 3. In the progress callback update local fields downloadedTiles and downloadedBytes, then
-                //    set Message with the formatted progress and call Grasshopper.Instances.RedrawCanvas().
-                // 4. If the Ensure overload with a progress parameter is not available (runtime binder
-                //    throws), fall back to the original Ensure(...) call that returns after completion.
-                // 5. This keeps behavior backwards compatible while enabling progress updates when
-                //    TileDownloader supports a progress callback overload.
-                //
-                // Implementation below replaces the single-line Ensure call with a try/catch dynamic invocation
-                // that attempts to pass the progress callback and updates Message accordingly.
+                // Download with live progress shown on the component.
 
                 if (plan.Count > 0)
                 {
@@ -506,8 +509,7 @@ namespace Heron
                     Message = $"Downloading (0/{totalTiles})"; Grasshopper.Instances.RedrawCanvas();
                     var downloader = new TileDownloader(api, capBytes);
 
-                    // Try to call an Ensure overload that accepts a progress callback.
-                    // If such overload doesn't exist at runtime, fall back to the original call.
+                    // TileDownloader calls "progress" a few times per second while this waits.
                     try
                     {
                         // Progress callback updates component fields and UI message.
@@ -527,15 +529,13 @@ namespace Heron
                             }
                         };
 
-                        // Use dynamic to attempt calling Ensure with the progress callback.
-                        // If TileDownloader has an overload like:
-                        // List<TileDownloadResult> Ensure(List<...> plan, bool download, out long totalBytes, out int skipped, Action<int,int,long,string> progress)
-                        // this invocation will succeed and provide live progress updates.
+                        // "dynamic" looks the method up while running instead of when compiling. It dates from before
+                        // TileDownloader had a progress version; that version exists now, so this call finds it.
                         tileResults = ((dynamic)downloader).Ensure(plan, download, out totalBytes, out skippedForCap, progress);
                     }
                     catch (Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
                     {
-                        // No matching overload found; fall back to existing behavior.
+                        // Not expected any more: no progress version found, so download without progress.
                         tileResults = downloader.Ensure(plan, download, out totalBytes, out skippedForCap);
                     }
                     catch (Exception)
@@ -555,6 +555,7 @@ namespace Heron
                 else info.Add("No tiles planned (even after any relaxed attempt).");
 
 
+                // ---- 4. Turn the files into meshes and materials ----
                 // Extract file paths for use
                 var localGlbs = tileResults.Select(r => r.FilePath).ToList();
                 usedFiles.AddRange(localGlbs);
@@ -596,6 +597,7 @@ namespace Heron
                 else { Message = "Complete: No meshes"; info.Add("Complete: No meshes imported."); }
                 System.Threading.Thread.Sleep(100); Grasshopper.Instances.RedrawCanvas();
 
+                // ---- 5. Write the manifest, so step 1 works next time ----
                 if (tileResults.Count > 0)
                 {
                     try
@@ -643,6 +645,7 @@ namespace Heron
             }
         }
 
+        /// <summary>Outputs tiles that are already in the cache folder, without contacting Google.</summary>
         private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "")
         {
             Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
@@ -665,6 +668,10 @@ namespace Heron
             SetOutputs(da, info, tilePaths, meshes, mats.Cast<object>().ToList(), attribution);
         }
 
+        /// <summary>
+        /// Warns if tiles listed in the manifest are missing or older than Google allows. It only reports:
+        /// expired tiles are still loaded, also when Run is true.
+        /// </summary>
         private void ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info)
         {
             if (!File.Exists(manifestPath)) return;
@@ -747,6 +754,10 @@ namespace Heron
 
         private long SafeFileSize(string path) { try { return new FileInfo(path).Length; } catch { return 0; } }
 
+        /// <summary>
+        /// Short fingerprint of the boundary and LOD, used in the manifest's file name. A hash turns any text into
+        /// a fixed-length code: same input, same code. Rounding keeps tiny differences from changing it.
+        /// </summary>
         private string ComputeBoundaryHash(Curve c, int lod)
         {
             Polyline pl; if (!c.TryGetPolyline(out pl)) { pl = c.ToPolyline(0, 0, 0.1, 0.1).ToPolyline(); }
@@ -757,6 +768,7 @@ namespace Heron
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Same idea using longitude/latitude, so moving the EarthAnchorPoint also counts as a change.</summary>
         private string ComputeWgsVertexHash(Polyline pl)
         {
             if (pl == null || pl.Count == 0) return string.Empty;
@@ -769,12 +781,14 @@ namespace Heron
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Reads a manifest file. False if it is missing or damaged.</summary>
         private bool TryLoadManifest(string path, out ManifestData data)
         {
             data = null; if (!File.Exists(path)) return false; try { data = JsonConvert.DeserializeObject<ManifestData>(File.ReadAllText(path)); if (data == null) return false; if (data.Min == null || data.Max == null || data.Tiles == null) return false; return true; } catch { return false; }
         }
 
         // New validation including geodetic info. Falls back to legacy model-space only if Version < 2
+        // True if a manifest was made for this boundary, location and LOD, i.e. its tiles can be used again.
         private bool NewBoundaryMatches(ManifestData data, BoundingBox modelCurrent, double modelTol, double minLon, double minLat, double maxLon, double maxLat, double degTol, string wgsHash, int lod)
         {
             if (data.Version >= 2)
@@ -833,6 +847,7 @@ namespace Heron
             _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
         }
 
+        /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         {
             _preview.Set(meshes, mats);
@@ -851,7 +866,7 @@ namespace Heron
 
         private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()
         {
-            // Create a simple placeholder with "Google Maps Logo Required" text
+            // Create a simple placeholder with the text "Google Maps"
             // Users should add the actual Google Maps logo per Google's requirements
             var bmp = new System.Drawing.Bitmap(200, 40);
             using (var g = System.Drawing.Graphics.FromImage(bmp))
@@ -878,7 +893,8 @@ namespace Heron
             return bmp;
         }
 
-        // Manifest classes
+        // The manifest: a small JSON file per boundary + LOD in the cache folder, listing the tiles that were used.
+        // With it, the same boundary can be loaded again without walking the tile tree.
         private class ManifestData
         {
             public int Version { get; set; }
