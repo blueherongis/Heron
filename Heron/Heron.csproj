@@ -8,6 +8,8 @@
         Rhino 8 Mac: net7.0, net7.0-macos, net7.0-macos12.0, etc BW: remove net48 if this doesn't work
     -->
 		<TargetFrameworks>net8.0-windows;net8.0</TargetFrameworks>
+		<!-- Both targets share the same obj and bin folders, so build them one after the other -->
+		<BuildInParallel>false</BuildInParallel>
 		<EnableDynamicLoading>true</EnableDynamicLoading>
 		<TargetExt>.gha</TargetExt>
 		<NoWarn>NU1701;NETSDK1086</NoWarn>
