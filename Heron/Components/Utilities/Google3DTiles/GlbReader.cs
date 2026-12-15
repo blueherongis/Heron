@@ -129,7 +129,7 @@ namespace Heron.Utilities.Google3DTiles
                             }
                             if (mesh.Faces.Count == 0) continue;
 
-                            // Base colour texture -> file next to the GLB (re-used if already there)
+                            // Base colour texture -> file next to the GLB (re-used if the same image is already there)
                             string texPath = null;
                             var image = prim.Material?.FindChannel("BaseColor")?.Texture?.PrimaryImage;
                             if (image != null)
@@ -138,12 +138,17 @@ namespace Heron.Utilities.Google3DTiles
                                 {
                                     var content = image.Content;
                                     var ext = string.IsNullOrEmpty(content.FileExtension) ? "jpg" : content.FileExtension;
+                                    var imageBytes = content.Content.ToArray();
                                     texPath = Path.Combine(dir, baseName + "_" + (++texCounter) + "." + ext);
+                                    // The tile was downloaded again with a different image: give it a new name. The old file
+                                    // stays, as baked objects may use it, and Rhino would keep showing it under the same name.
+                                    if (File.Exists(texPath) && !GoogleTilesApi.SameContent(texPath, imageBytes))
+                                        texPath = Path.Combine(dir, baseName + "_" + texCounter + "_" + ShortHash(imageBytes) + "." + ext);
                                     if (!File.Exists(texPath))
                                     {
                                         // Write under a temporary name first, so another thread never sees a half-written image.
                                         var tmp = texPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                                        File.WriteAllBytes(tmp, content.Content.ToArray());
+                                        File.WriteAllBytes(tmp, imageBytes);
                                         try { File.Move(tmp, texPath, true); } catch { try { File.Delete(tmp); } catch { } }
                                     }
                                     texByImage[image.LogicalIndex] = texPath;
@@ -168,6 +173,13 @@ namespace Heron.Utilities.Google3DTiles
                 reason = ex.GetType().Name + ": " + ex.Message;
                 return false;
             }
+        }
+
+        /// <summary>Short fingerprint of an image, to tell versions apart in the file name.</summary>
+        private static string ShortHash(byte[] data)
+        {
+            using (var sha = System.Security.Cryptography.SHA1.Create())
+                return BitConverter.ToString(sha.ComputeHash(data), 0, 4).Replace("-", "").ToLowerInvariant();
         }
 
         /// <summary>Node local matrix from the glTF JSON, in double precision (matrix or TRS).</summary>

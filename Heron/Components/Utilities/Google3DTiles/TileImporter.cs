@@ -64,10 +64,10 @@ namespace Heron.Utilities.Google3DTiles
                 notes.Add("Memory tile cache cleared: the geolocation (EarthAnchorPoint/units/SRS) changed.");
 
             var swAll = System.Diagnostics.Stopwatch.StartNew();
-            var missing = glbFiles.Where(f => !string.IsNullOrWhiteSpace(f) && !TileMemoryCache.Tiles.ContainsKey(f))
+            var missing = glbFiles.Where(f => !string.IsNullOrWhiteSpace(f) && !TileMemoryCache.IsCurrent(f))
                                   .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             foreach (var f in missing.Where(f => !File.Exists(f)).ToList()) { notes.Add("Invalid path or file not found: " + f); missing.Remove(f); }
-            int reused = glbFiles.Count(f => f != null && TileMemoryCache.Tiles.ContainsKey(f));
+            int reused = glbFiles.Count(f => TileMemoryCache.IsCurrent(f));
 
             // 1. Read GLBs in parallel (SharpGLTF)
             var parsed = new TileImportSession.RawTile[missing.Count];
