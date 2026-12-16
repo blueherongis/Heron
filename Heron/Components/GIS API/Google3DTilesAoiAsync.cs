@@ -594,7 +594,7 @@ namespace Heron
                 
                 // VALIDATE CACHE EXPIRATION
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
-                ValidateCachedTiles(api, manifestPath, info);
+                int expired = ValidateCachedTiles(api, manifestPath, info, download);
                 
                 var manifestTilePaths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
                 bool allExist = manifestTilePaths.All(File.Exists);
@@ -626,6 +626,11 @@ namespace Heron
                         SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), attribution);
                         return;
                     }
+                }
+                else if (expired > 0)
+                {
+                    // Continue below as for a new boundary. Only the expired tiles are downloaded; the others are on disk.
+                    info.Add("Refreshing expired tiles.");
                 }
                 else
                 {
@@ -852,7 +857,7 @@ namespace Heron
                 {
                     if (ctr?.FilePath == null || ctr.CoarseKey == null) continue;
                     pipe.CoarseFiles.Add(ctr.FilePath);
-                    if (_memTiles.TryGetValue(ctr.FilePath, out var cmem))
+                    if (TileMemoryCache.IsCurrent(ctr.FilePath) && _memTiles.TryGetValue(ctr.FilePath, out var cmem))
                     {
                         cmem.LastUsed = ++_memUseClock;
                         if (pipe.Groups.TryGetValue(ctr.CoarseKey, out var cg)) cg.Coarse = cmem;
@@ -869,7 +874,7 @@ namespace Heron
                 while (importSw.ElapsedMilliseconds < UiImportBudgetMs && pipe.Downloaded.TryDequeue(out var tr))
                 {
                     if (tr?.FilePath == null) continue;
-                    if (_memTiles.TryGetValue(tr.FilePath, out var mem))
+                    if (TileMemoryCache.IsCurrent(tr.FilePath) && _memTiles.TryGetValue(tr.FilePath, out var mem))
                     {
                         // Already imported for an earlier AOI: show it instantly, no import.
                         mem.LastUsed = ++_memUseClock;
@@ -1335,6 +1340,7 @@ namespace Heron
                 result.Info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, result.Tiles.Count, result.TotalBytes));
                 int fromDisk = result.Tiles.Count(r => r.FromCache);
                 result.Info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", fromDisk, result.Tiles.Count - fromDisk));
+                if (api.ExpiredTilesKept > 0) result.Info.Add(string.Format("Expired tiles that could not be downloaded again (old copies used): {0}", api.ExpiredTilesKept));
                 result.Info.Add(string.Format("Concurrent downloads: {0}", MaxConcurrentDownloads));
                 if (skipped > 0) result.Info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skipped, ctx.MaxSizeGb));
                 if (failed > 0) result.Info.Add(string.Format("Failed tiles: {0}. First error: {1}", failed, firstError?.Message));
@@ -1512,7 +1518,7 @@ namespace Heron
             var mats = new List<Grasshopper.Kernel.Types.GH_Material>();
             var glbCopyrights = new HashSet<string>();
             int reused = 0, imported = 0;
-            var missing = tilePaths.Where(fp => !_memTiles.ContainsKey(fp)).ToList();
+            var missing = tilePaths.Where(fp => !TileMemoryCache.IsCurrent(fp)).ToList();
             if (missing.Count > 0)
             {
                 // Read GLBs in parallel with GlbReader (background threads), Rhino's importer for the rest.
@@ -1568,13 +1574,14 @@ namespace Heron
         }
 
         /// <summary>
-        /// Warns if tiles listed in the manifest are missing or older than Google allows. It only reports:
-        /// expired tiles are still loaded, also when Run is true.
+        /// Reports tiles listed in the manifest that are missing or older than Google allows, and returns the
+        /// number of expired ones. With Run on (download) they are then downloaded again; with Run off they are used as they are.
         /// </summary>
-        private void ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info)
+        private int ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info, bool download)
         {
-            if (!File.Exists(manifestPath)) return;
+            if (!File.Exists(manifestPath)) return 0;
 
+            int expiredCount = 0;
             try
             {
                 // Read manifest
@@ -1582,10 +1589,9 @@ namespace Heron
                 if (!TryLoadManifest(manifestPath, out manifestData) || manifestData.Tiles == null)
                 {
                     info.Add("Cache validation skipped: manifest invalid or no tiles");
-                    return;
+                    return 0;
                 }
 
-                int expiredCount = 0;
                 int missingCount = 0;
                 List<string> expiredTiles = new List<string>();
 
@@ -1601,15 +1607,18 @@ namespace Heron
                         continue;
                     }
 
-                    // Check if tile has expired using cache metadata from manifest
-                    if (GoogleTilesApi.IsTileExpired(tile.CacheMetadata))
+                    if (GoogleTilesApi.IsCachedTileExpired(tilePath, tile.CacheMetadata))
                     {
                         expiredCount++;
                         expiredTiles.Add(tile.File);
                     }
                 }
 
-                if (expiredCount > 0)
+                if (expiredCount > 0 && download)
+                {
+                    info.Add($"{expiredCount} cached tiles have expired and will be downloaded again.");
+                }
+                else if (expiredCount > 0)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                         $"{expiredCount} cached tiles have EXPIRED based on HTTP Cache-Control headers. " +
@@ -1649,6 +1658,7 @@ namespace Heron
                     $"Could not validate cache: {ex.Message}");
                 info.Add($"Cache validation skipped: {ex.Message}");
             }
+            return expiredCount;
         }
 
         private long SafeFileSize(string path) { try { return new FileInfo(path).Length; } catch { return 0; } }

@@ -295,6 +295,27 @@ namespace Heron.Utilities.Google3DTiles
             }
             fromCache = false;
 
+            try { bytes = DownloadGlb(relativeGlbUri, url, local, exists, out cacheMetadata); }
+            catch (Exception) when (exists)
+            {
+                // Could not refresh an expired tile: an old tile is better than a hole. Its expiry stays as it was, so
+                // the next solve tries again.
+                System.Threading.Interlocked.Increment(ref _expiredTilesKept);
+                fromCache = true;
+                cacheMetadata = ReadGlbMeta(local);
+                bytes = new FileInfo(local).Length;
+            }
+            return local;
+        }
+
+        private int _expiredTilesKept;
+        /// <summary>Expired tiles this instance could not download again, so the old copy was used.</summary>
+        public int ExpiredTilesKept => System.Threading.Volatile.Read(ref _expiredTilesKept);
+
+        /// <summary>Downloads a tile to a file in the cache folder and returns its size. Throws if that fails.</summary>
+        private long DownloadGlb(string relativeGlbUri, string url, string local, bool exists, out TileCacheMetadata cacheMetadata)
+        {
+            long bytes;
             // Fetch tile content and validate it is a GLB
             using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
             {
@@ -323,6 +344,9 @@ namespace Heron.Utilities.Google3DTiles
                     throw new Exception($"Downloaded content is not a GLB (bad magic) for URI '{relativeGlbUri}'.");
                 }
 
+                // A newer version of a tile we already had: meshes in memory were made from the old one.
+                // (If the content is the same, they can still be used.)
+                if (exists && !SameContent(local, data)) TileMemoryCache.MarkOutdated(local);
                 File.WriteAllBytes(local, data);
                 bytes = data.LongLength;
 
@@ -333,7 +357,14 @@ namespace Heron.Utilities.Google3DTiles
 
             // Capture session token from the original relative URI if present
             TryCaptureSessionFromUri(relativeGlbUri);
-            return local;
+            return bytes;
+        }
+
+        /// <summary>True if the file holds exactly these bytes.</summary>
+        internal static bool SameContent(string path, byte[] data)
+        {
+            try { return new FileInfo(path).Length == data.LongLength && File.ReadAllBytes(path).SequenceEqual(data); }
+            catch { return false; }
         }
 
         /// <summary>
@@ -522,6 +553,15 @@ namespace Heron.Utilities.Google3DTiles
                 // Non-critical - return null if extraction fails
                 return null;
             }
+        }
+
+        /// <summary>
+        /// True if a tile on disk is older than Google allows. Uses the ".meta" file next to it, because another
+        /// boundary may have refreshed the tile since this manifest was written; else what the manifest says.
+        /// </summary>
+        public static bool IsCachedTileExpired(string glbPath, TileCacheMetadata fromManifest)
+        {
+            return IsTileExpired(ReadGlbMeta(glbPath) ?? fromManifest);
         }
 
         /// <summary>

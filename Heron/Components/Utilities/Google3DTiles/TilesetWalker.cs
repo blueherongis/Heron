@@ -651,16 +651,14 @@ namespace Heron.Utilities.Google3DTiles
             
             var ecefBox = new Box(ecefPlane, new List<Point3d>() { _aoiEcefMinExpanded, _aoiEcefMaxExpanded } );
 
-            // Meant to be 10,000 meters up and down (Mt. Everest is 8,849 meters). ECEF is always in meters, so
-            // dividing by the model unit scale is only exact for models in meters: the box gets taller for
-            // smaller units (feet, millimeters) and shorter for larger ones (kilometers, miles).
-            var activeDoc = RhinoDoc.ActiveDoc;
-            if (activeDoc == null)
-                throw new Exception("Active Rhino document required for EarthAnchorPoint conversion.");
-            double unitScaleModelToMeters = Rhino.RhinoMath.UnitScale(activeDoc.ModelUnitSystem, UnitSystem.Meters);
+            // Make the box 10,000 meters taller, up and down (Mt. Everest is 8,849 meters).
+            // ECEF is always in meters, so this does not depend on the model units.
+            // The box is flat but the Earth is round: for very large boundaries the ground in the middle bulges
+            // above the box by about radius^2 / (2 x Earth radius), so add that (4 cm at 700 m, 8 km at 320 km).
+            const double earthRadiusMeters = 6371000;
+            double bulge = _aoiEcefRadiusExpanded * _aoiEcefRadiusExpanded / (2 * earthRadiusMeters);
+            ecefBox.Inflate(0, 0, 10000 + bulge);
 
-            ecefBox.Inflate(0,0,10000 / unitScaleModelToMeters); 
-            
             return ecefBox;
         }
         /// <summary>

@@ -40,8 +40,8 @@ namespace Heron.Utilities.Google3DTiles
     /// </summary>
     public static class TileMemoryCache
     {
-        // Keys holds the same file names as Tiles. A normal Dictionary must not be read while another thread
-        // changes it, so download threads check Keys (a thread-safe type) to see if a tile is already in memory.
+        // Keys holds the names of the tiles in Tiles that are up to date. A normal Dictionary must not be read while
+        // another thread changes it, so download threads only use Keys (a thread-safe type).
         public static readonly Dictionary<string, CachedTile> Tiles = new Dictionary<string, CachedTile>(StringComparer.OrdinalIgnoreCase);
         public static readonly ConcurrentDictionary<string, byte> Keys = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
         // Goes up by one on every use. The tile with the lowest LastUsed is the one unused for longest.
@@ -51,6 +51,15 @@ namespace Heron.Utilities.Google3DTiles
         public static int Invalidations;
         // LRU = "least recently used": when there are too many tiles, the ones unused for longest go first.
         public const int MinTiles = 600;  // LRU bound: max(MinTiles, 2 x the plan being kept)
+
+        /// <summary>True if the tile is in memory and was made from the file as it is now. Any thread.</summary>
+        public static bool IsCurrent(string file) => file != null && Keys.ContainsKey(file);
+
+        /// <summary>
+        /// Any thread: the file was replaced by a different version, so it has to be imported again. The old meshes
+        /// stay in Tiles until then, so they can still be shown while loading.
+        /// </summary>
+        public static void MarkOutdated(string file) => Keys.TryRemove(file, out _);
 
         /// <summary>Adds a tile, or replaces it.</summary>
         public static void Put(string file, CachedTile tile)

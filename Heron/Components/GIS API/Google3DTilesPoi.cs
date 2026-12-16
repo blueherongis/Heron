@@ -399,7 +399,7 @@ namespace Heron
 
                 // VALIDATE CACHE EXPIRATION
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
-                ValidateCachedTiles(api, manifestPath, info);
+                int expired = ValidateCachedTiles(api, manifestPath, info, download);
 
                 var manifestTilePaths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
                 bool allExist = manifestTilePaths.All(File.Exists);
@@ -416,7 +416,9 @@ namespace Heron
                 }
                 else if (!download)
                 {
-                    info.Add("All cached tiles are present and will be loaded from cache when Run = true.  No API calls made.");
+                    info.Add(expired > 0
+                        ? "All cached tiles are present, but the expired ones will be downloaded again when Run = true.  No API calls made."
+                        : "All cached tiles are present and will be loaded from cache when Run = true.  No API calls made.");
 
                     // With Run off this component only reports that the tiles are there; it does not output them.
                     // CacheExpiredException is not thrown by anything at the moment; the catch is kept as a safety net.
@@ -433,6 +435,11 @@ namespace Heron
                         SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), attribution);
                         return;
                     }
+                }
+                else if (expired > 0)
+                {
+                    // Continue below as for a new boundary. Only the expired tiles are downloaded; the others are on disk.
+                    info.Add("Refreshing expired tiles.");
                 }
                 else
                 {
@@ -548,6 +555,7 @@ namespace Heron
                     info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, tileResults.Count, totalBytes));
                     int tilesFromDisk = tileResults.Count(r => r.FromCache);
                     info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", tilesFromDisk, tileResults.Count - tilesFromDisk));
+                    if (api.ExpiredTilesKept > 0) info.Add(string.Format("Expired tiles that could not be downloaded again (old copies used): {0}", api.ExpiredTilesKept));
                     if (skippedForCap > 0) info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skippedForCap, maxSizeGbOption));
                 }
                 else info.Add("No tiles planned (even after any relaxed attempt).");
@@ -667,13 +675,14 @@ namespace Heron
         }
 
         /// <summary>
-        /// Warns if tiles listed in the manifest are missing or older than Google allows. It only reports:
-        /// expired tiles are still loaded, also when Run is true.
+        /// Reports tiles listed in the manifest that are missing or older than Google allows, and returns the
+        /// number of expired ones. With Run on (download) they are then downloaded again; with Run off they are used as they are.
         /// </summary>
-        private void ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info)
+        private int ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info, bool download)
         {
-            if (!File.Exists(manifestPath)) return;
+            if (!File.Exists(manifestPath)) return 0;
 
+            int expiredCount = 0;
             try
             {
                 // Read manifest
@@ -681,10 +690,9 @@ namespace Heron
                 if (!TryLoadManifest(manifestPath, out manifestData) || manifestData.Tiles == null)
                 {
                     info.Add("Cache validation skipped: manifest invalid or no tiles");
-                    return;
+                    return 0;
                 }
 
-                int expiredCount = 0;
                 int missingCount = 0;
                 List<string> expiredTiles = new List<string>();
 
@@ -700,15 +708,18 @@ namespace Heron
                         continue;
                     }
 
-                    // Check if tile has expired using cache metadata from manifest
-                    if (GoogleTilesApi.IsTileExpired(tile.CacheMetadata))
+                    if (GoogleTilesApi.IsCachedTileExpired(tilePath, tile.CacheMetadata))
                     {
                         expiredCount++;
                         expiredTiles.Add(tile.File);
                     }
                 }
 
-                if (expiredCount > 0)
+                if (expiredCount > 0 && download)
+                {
+                    info.Add($"{expiredCount} cached tiles have expired and will be downloaded again.");
+                }
+                else if (expiredCount > 0)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                         $"{expiredCount} cached tiles have EXPIRED based on HTTP Cache-Control headers. " +
@@ -748,6 +759,7 @@ namespace Heron
                     $"Could not validate cache: {ex.Message}");
                 info.Add($"Cache validation skipped: {ex.Message}");
             }
+            return expiredCount;
         }
 
         private long SafeFileSize(string path) { try { return new FileInfo(path).Length; } catch { return 0; } }
