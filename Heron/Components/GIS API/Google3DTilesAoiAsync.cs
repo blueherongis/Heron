@@ -1,4 +1,25 @@
-﻿using System;
+﻿// Google 3D Tiles AOI Async component: same result as Google3DTilesAoi, but loading in the background.
+// The steps it uses are in Utilities/Google3DTiles; start with TilesetModels.cs for an overview.
+// It helps to read Google3DTilesAoi.cs first: it does the same work without the background parts.
+//
+// How a job runs:
+//   SolveInstance   checks the inputs. Same inputs as the running job: output what is there so far.
+//                   New inputs: cancel the old job, start a new one and return at once.
+//   RunJob          (background) gets the root, walks the tile tree, and downloads and reads each tile
+//                   as soon as the walker finds it.
+//   StartPipeline   starts one background thread that moves the meshes to model coordinates, and a timer.
+//   UiTick          (UI thread, 4 times a second) does a little of the work that must happen on the UI
+//                   thread, then refreshes what is shown.
+//   CompleteJob     (UI thread, in the last solve) sets the final outputs and writes the manifest.
+//
+// Words used below:
+//   UI thread          the thread that runs Rhino's interface. If it is busy, Rhino freezes, so it gets little to do.
+//   job key            text made of all inputs. A different key means the inputs changed.
+//   CancellationToken  a "please stop" flag that the background work checks regularly.
+//   coarse tiles       low-detail tiles drawn first, then swapped for the detailed ones.
+//   carry tiles        tiles from before, kept visible while new ones load.
+
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -14,8 +35,8 @@ using MemTile = Heron.Utilities.Google3DTiles.CachedTile;
 using GH_IO.Serialization;
 using Rhino.Input; // For RhinoGet
 using Rhino.Commands; // For Result
-using Newtonsoft.Json;
-using OSGeo.OSR; // Manifest serialization
+using Newtonsoft.Json; // Manifest serialization
+using OSGeo.OSR;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -24,15 +45,17 @@ namespace Heron
     /// <summary>
     /// Async version of Google3DTilesAoi. Root fetch, traversal and GLB downloads run on a
     /// background task (several GLBs at once) so the canvas stays responsive; changing inputs or setting
-    /// Run=false cancels the job. When the job finishes, a new solve imports the GLBs on the UI thread.
+    /// Run=false cancels the job. Tiles are read on the download threads and appear as they arrive; when all are in, a
+    /// last solve sets the final outputs.
     /// Shares GoogleTilesApi / TilesetWalker / TileImporter (and their caches) with the regular component.
     /// </summary>
     public class Google3DTilesAoiAsync : HeronComponent, IGH_BakeAwareObject
     {
         // ---- Async job state (UI thread owns these fields unless noted) ----
         private const int MaxConcurrentDownloads = 5;
-        private const int ImportBatchSize = 8; // GLBs imported per batch (structured for progressive output later)
+        private const int ImportBatchSize = 8; // not used any more: tiles are imported one by one (see UiTick)
 
+        /// <summary>What RunJob hands back when all downloads are finished.</summary>
         private sealed class JobResult
         {
             public List<string> Info = new List<string>();
@@ -43,6 +66,7 @@ namespace Heron
             public Exception Error;
         }
 
+        /// <summary>The inputs of a job, copied when it starts so later input changes cannot affect it.</summary>
         private sealed class JobContext
         {
             public string Key;
@@ -68,9 +92,10 @@ namespace Heron
         private DateTime _lastProgressPaint = DateTime.MinValue;
 
         // ---- Progressive loading ----
-        // Download threads queue finished tiles. A UI tick (~4 per second, never more than one queued)
-        // imports queued GLBs one at a time within a small time budget, hands the ECEF meshes to ONE
-        // background thread that converts them to model coordinates, and collects the finished meshes.
+        // Download threads read each GLB (GlbReader) and queue it. A UI tick (~4 per second, never more than one
+        // queued) passes queued tiles to ONE background thread that converts them to model coordinates, and
+        // collects the finished meshes. Tiles GlbReader cannot read are imported by Rhino in the tick, within a
+        // small time budget.
         private const int ConcurrentChildFetches = 4;      // child tileset JSON fetched in parallel while planning
         private const int UiTickMs = 250;                  // progress + import tick
         private const int UiImportBudgetMs = 40;           // max UI-thread import time per tick
@@ -78,6 +103,7 @@ namespace Heron
         private const int PreviewRefreshMs = 1000;         // preview mode: at most one redraw per second
         private bool showTilesInOutputsWhileLoading = true; // right-click option, persisted
 
+        /// <summary>A tile whose meshes are in model coordinates, on its way back to the UI thread.</summary>
         private sealed class OrientedTile
         {
             public string File;
@@ -96,6 +122,7 @@ namespace Heron
         // Coarse tiles never go to the outputs; they are cached on disk and in memory like any tile.
         private const int CoarseLevelsUp = 2;
 
+        /// <summary>One coarse tile and the count of detailed tiles that will replace it.</summary>
         private sealed class CoarseGroup
         {
             public int Planned, Settled, Dropped;   // detailed tiles: planned / download finished / failed or skipped (download threads)
@@ -112,6 +139,8 @@ namespace Heron
         {
             public CancellationToken Token;
             public int Lod = -1;
+            // "Concurrent" and "Blocking" collections can be used by several threads at once. They are how
+            // tiles are handed from one thread to the next: Downloaded -> ToOrient -> Oriented.
             public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> Downloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
             public System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult> CoarseDownloaded = new System.Collections.Concurrent.ConcurrentQueue<TileDownloadResult>();
             public System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup> Groups = new System.Collections.Concurrent.ConcurrentDictionary<string, CoarseGroup>(StringComparer.OrdinalIgnoreCase);
@@ -176,7 +205,7 @@ namespace Heron
         private readonly List<string> _accNotes = new List<string>();
         private BoundingBox _accBox = BoundingBox.Empty;
 
-        // Component options (previously dynamic inputs)
+        // Component options (right-click menu)
         private bool clearCacheOption = false;
         private double maxSizeGbOption = 1.0; // soft cap in GB
 
@@ -219,7 +248,6 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            // Order requested: Boundary, LOD (Zoom), Folder, API Key, Download
             string defaultCacheFolder;
             var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
             if (!string.IsNullOrEmpty(rhinoDocPath))
@@ -243,7 +271,6 @@ namespace Heron
 
         protected override void RegisterOutputParams(GH_OutputParamManager p)
         {
-            // Order requested: Info, Files, Meshes, Materials, Attribution, Logo
             p.AddTextParameter("Info", "I", "Status messages / diagnostics.", GH_ParamAccess.list);
             p.AddTextParameter("Files", "F", "Tile .glb files used (cache paths).", GH_ParamAccess.list);
             p.AddMeshParameter("Meshes", "M", "Imported meshes, oriented to EarthAnchorPoint.", GH_ParamAccess.list);
@@ -316,6 +343,7 @@ namespace Heron
             // Set up GDAL/OGR
             Heron.GdalConfiguration.ConfigureGdal();
 
+            // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
             GeoUtils.SetSpatialReferences();
 
@@ -339,7 +367,8 @@ namespace Heron
                 return;
             }
 
-            // Inputs (AOI): 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download (variants map these through In* hooks)
+            // Inputs: 0 Boundary, 1 Zoom (LOD), 2 Cache Folder, 3 API Key, 4 Run ("download" in the code).
+            // POI Async has them in other positions, hence InBoundary etc.
             if (!da.GetData(InBoundary, ref boundary) || boundary == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
@@ -433,7 +462,7 @@ namespace Heron
             }
 
             string wgsVertexHash = ComputeWgsVertexHash(aoi);
-            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod); // model-space hash retained
+            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod);
             if (!string.IsNullOrEmpty(extraKey))
             {
                 // Variant inputs (e.g. POIs, SSE, K) are part of what is planned: give them their own manifest.
@@ -450,8 +479,7 @@ namespace Heron
                     Message = "Clearing cache...";
                     Grasshopper.Instances.RedrawCanvas();
                     
-                    // Delete tile files
-                    // Delete cached child tilesets (and their .meta sidecars)
+                    // Delete cached child tilesets (and their .meta files)
                     var tilesetDir = Path.Combine(cacheFolder, GoogleTilesApi.ChildTilesetFolderName);
                     if (Directory.Exists(tilesetDir))
                     {
@@ -460,6 +488,7 @@ namespace Heron
                             try { File.Delete(f); } catch { }
                         }
                     }
+                    // Delete tile files (and their .meta files)
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
                     {
                         try { File.Delete(f); } catch { }
@@ -475,7 +504,7 @@ namespace Heron
                         try { File.Delete(mf); } catch { } 
                     }
                     
-                    // Delete consolidated metadata file
+                    // Delete the metadata file that older versions of Heron wrote
                     var metadataFile = Path.Combine(cacheFolder, "tiles_cache_metadata.json");
                     if (File.Exists(metadataFile))
                     {
@@ -514,15 +543,17 @@ namespace Heron
 
             var info = new List<string>();
             var usedFiles = new List<string>();
-            string attribution = string.Empty; // Store attribution from root tileset
+            string attribution = string.Empty; // Google's copyright text, from the manifest or the tiles themselves
 
-            // ---- Async: a finished job for these exact inputs? Import + output now (UI thread). ----
+            // ---- Async: is there already a job for these exact inputs? ----
             string jobKey = BuildJobKey(boundaryHash, wgsVertexHash, maxLod, cacheFolder, apiKey, maxSizeGbOption) + "|" + extraKey;
+            // Case 1: the job for these inputs has finished.
             if (download && _jobKey == jobKey && _jobResult != null)
             {
                 CompleteJob(da, info);
                 return;
             }
+            // Case 2: it is still running.
             if (download && _jobKey == jobKey && _jobCts != null && !_jobCts.IsCancellationRequested)
             {
                 // Same inputs, job still running (progressive update or unrelated re-solve):
@@ -536,7 +567,7 @@ namespace Heron
                     SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty); // drawn by preview only
                 return;
             }
-            // Inputs changed (or Run=false): stop any running job, and say why.
+            // Case 3: inputs changed (or Run=false): stop any running job, and say why.
             if (_jobKey != null)
             {
                 string reason = !download ? "Run set to false" : "inputs changed (" + DescribeKeyChange(_jobKey, jobKey) + ")";
@@ -582,7 +613,7 @@ namespace Heron
                 {
                     info.Add("All cached tiles present. Loading from cache (Download=false).  No API calls made.");
 
-                    // Wrap loading in try-catch to handle CacheExpiredException
+                    // CacheExpiredException is not thrown by anything at the moment; the catch is kept as a safety net.
                     try
                     {
                         LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
@@ -660,6 +691,7 @@ namespace Heron
         // Async job
         // =====================================================================
 
+        /// <summary>All inputs that affect the result, as one text. Order matches KeyPartNames.</summary>
         private static string BuildJobKey(string boundaryHash, string wgsHash, int lod, string cacheFolder, string apiKey, double maxGb)
         {
             // API key is hashed so it never sits in plain text in component state.
@@ -673,6 +705,7 @@ namespace Heron
         private volatile TilesetWalker _activeWalker;  // for planning progress
         private volatile bool _planningDone;
 
+        /// <summary>Text shown under the component while loading.</summary>
         private string ProgressMessage()
         {
             int total = System.Threading.Volatile.Read(ref _jobTotal);
@@ -692,6 +725,7 @@ namespace Heron
 
         private static readonly string[] KeyPartNames = { "boundary", "boundary (WGS84)", "Zoom", "Cache Folder", "API Key", "Max Size", "POIs / SSE / K" };
 
+        /// <summary>Compares two job keys and names the inputs that differ (for the Info output).</summary>
         private static string DescribeKeyChange(string oldKey, string newKey)
         {
             var a = (oldKey ?? "").Split('|');
@@ -705,6 +739,10 @@ namespace Heron
             return changed.Count == 0 ? "unknown" : string.Join(", ", changed);
         }
 
+        /// <summary>
+        /// Tells the background work to stop and forgets the job. Does not wait for it: the old threads notice the
+        /// token and stop by themselves, and whatever they still deliver is ignored.
+        /// </summary>
         private void CancelJob(string reason = null)
         {
             if (_jobCts != null && !string.IsNullOrEmpty(reason))
@@ -726,6 +764,7 @@ namespace Heron
             ClearAccumulated();
         }
 
+        /// <summary>Empties the lists of loaded and displayed tiles. The tiles stay in TileMemoryCache.</summary>
         private void ClearAccumulated()
         {
             _accMeshes.Clear(); _accMats.Clear(); _accFiles.Clear(); _accCopyrights.Clear(); _accNotes.Clear();
@@ -746,6 +785,7 @@ namespace Heron
             try { pipe.Session.Dispose(); } catch { }
         }
 
+        /// <summary>UI thread: start the orient thread and the UI timer for a new job.</summary>
         private void StartPipeline(CancellationToken token)
         {
             var pipe = new Pipeline { Token = token };
@@ -755,6 +795,7 @@ namespace Heron
             {
                 try
                 {
+                    // Waits for the next tile and ends when ShutdownPipeline calls CompleteAdding.
                     foreach (var raw in pipe.ToOrient.GetConsumingEnumerable())
                     {
                         var ot = new OrientedTile { File = raw.File, Materials = raw.Materials, Copyright = raw.Copyright, Notes = raw.Notes, Group = raw.Group, IsCoarse = raw.IsCoarse, TexturePaths = raw.TexturePaths };
@@ -777,6 +818,7 @@ namespace Heron
             {
                 // Never more than one tick queued on the UI thread.
                 if (Interlocked.CompareExchange(ref pipe.TickQueued, 1, 0) != 0) return;
+                // The timer runs on a background thread; this asks Rhino to run the tick on the UI thread.
                 Rhino.RhinoApp.InvokeOnUiThread((Action)(() => UiTick(pipe)));
             }, null, UiTickMs, UiTickMs);
             _pipe = pipe;
@@ -788,6 +830,7 @@ namespace Heron
             var tickSw = System.Diagnostics.Stopwatch.StartNew();
             try
             {
+                // A tick left over from a cancelled job: ignore it.
                 if (pipe != _pipe || pipe.Token.IsCancellationRequested) return;
                 pipe.Ticks++;
 
@@ -903,6 +946,7 @@ namespace Heron
                 if (pipe.DownloadResult != null && pipe.Downloaded.IsEmpty && Volatile.Read(ref pipe.InFlight) == 0)
                 {
                     try { pipe.UiTimer?.Dispose(); } catch { }
+                    // Ask Grasshopper for one more solve; it finds _jobResult and runs CompleteJob.
                     _jobResult = pipe.DownloadResult;
                     var doc = OnPingDocument();
                     if (doc != null) doc.ScheduleSolution(1, d => ExpireSolution(false));
@@ -966,6 +1010,7 @@ namespace Heron
             Interlocked.Add(ref pipe.ParseMs, sw.ElapsedMilliseconds);
         }
 
+        /// <summary>UI thread: add a finished tile to this job's results.</summary>
         private void AddToAccumulated(string file, List<Mesh> meshes, List<Grasshopper.Kernel.Types.GH_Material> mats, string copyright, List<string> notes, string group = null)
         {
             var r = new AccRange { File = file, MeshStart = _accMeshes.Count, MatStart = _accMats.Count, Group = group, Box = BoundingBox.Empty };
@@ -1109,6 +1154,7 @@ namespace Heron
             _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
         }
 
+        /// <summary>UI thread: cancel any old job and start RunJob on a background thread. Returns at once.</summary>
         private void StartJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker)
         {
             CancelJob();
@@ -1162,6 +1208,8 @@ namespace Heron
                 long cap = ctx.CapBytes <= 0 ? long.MaxValue : ctx.CapBytes;
                 var gate = new SemaphoreSlim(MaxConcurrentDownloads);
 
+                // Downloads and reads one planned tile. All tiles get a task right away, but "gate" lets only
+                // MaxConcurrentDownloads of them work at the same time.
                 Task StartTile(PlannedTile t, int idx) => Task.Run(async () =>
                 {
                     CoarseGroup grp = null;
@@ -1222,6 +1270,8 @@ namespace Heron
                     finally { gate.Release(); }
                 });
 
+                // The walker calls these small functions while it walks, so downloads start before planning is done.
+                // Coarse tiles are skipped when the LOD is too low for them to be useful.
                 walker.Cancellation = token;
                 walker.CoarseDepth = ctx.MaxLod - CoarseLevelsUp >= 2 ? ctx.MaxLod - CoarseLevelsUp : -1;
                 walker.CoarsePlanned = t =>
@@ -1302,7 +1352,7 @@ namespace Heron
         /// <summary>Progress is shown by the UI tick; kept as a no-op so callers stay simple.</summary>
         private void ReportProgress(CancellationToken token) { }
 
-        /// <summary>UI thread: import the finished job's GLBs in batches, write the manifest and set outputs.</summary>
+        /// <summary>UI thread, last solve of a job: set the final outputs and Info, and write the manifest.</summary>
         private void CompleteJob(IGH_DataAccess da, List<string> info)
         {
             var result = _jobResult;
@@ -1364,6 +1414,7 @@ namespace Heron
             }
 
             // Tiles that arrived but were never imported (e.g. queued after the last update) are imported here.
+            // (Normally none.)
             var leftovers = result.Tiles.Select(r => r.FilePath).Where(fp => fp != null && !accFiles.Contains(fp)).ToList();
             if (leftovers.Count > 0)
             {
@@ -1450,6 +1501,7 @@ namespace Heron
             base.DocumentContextChanged(document, context);
         }
 
+        /// <summary>Outputs tiles that are already in the cache folder, without contacting Google.</summary>
         private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "", int lod = -1)
         {
             Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
@@ -1515,6 +1567,10 @@ namespace Heron
             SetOutputs(da, info, tilePaths, meshes, mats.Cast<object>().ToList(), attribution);
         }
 
+        /// <summary>
+        /// Warns if tiles listed in the manifest are missing or older than Google allows. It only reports:
+        /// expired tiles are still loaded, also when Run is true.
+        /// </summary>
         private void ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info)
         {
             if (!File.Exists(manifestPath)) return;
@@ -1597,6 +1653,10 @@ namespace Heron
 
         private long SafeFileSize(string path) { try { return new FileInfo(path).Length; } catch { return 0; } }
 
+        /// <summary>
+        /// Short fingerprint of the boundary and LOD, used in the manifest's file name. A hash turns any text into
+        /// a fixed-length code: same input, same code. Rounding keeps tiny differences from changing it.
+        /// </summary>
         private string ComputeBoundaryHash(Curve c, int lod)
         {
             Polyline pl; if (!c.TryGetPolyline(out pl)) { pl = c.ToPolyline(0, 0, 0.1, 0.1).ToPolyline(); }
@@ -1607,24 +1667,27 @@ namespace Heron
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Same idea using longitude/latitude, so moving the EarthAnchorPoint also counts as a change.</summary>
         private string ComputeWgsVertexHash(Polyline pl)
         {
             if (pl == null || pl.Count == 0) return string.Empty;
             var sb = new StringBuilder();
             for (int i = 0; i < pl.Count; i++)
             {
-                var w = Heron.Convert.XYZToWGS(pl[i]); // X=Lon, Y=Lat assumed
+                var w = Heron.Convert.XYZToWGS(pl[i]); // X = longitude, Y = latitude
                 sb.Append(Math.Round(w.X, 6)).Append(',').Append(Math.Round(w.Y, 6)).Append(';');
             }
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Reads a manifest file. False if it is missing or damaged.</summary>
         private bool TryLoadManifest(string path, out ManifestData data)
         {
             data = null; if (!File.Exists(path)) return false; try { data = JsonConvert.DeserializeObject<ManifestData>(File.ReadAllText(path)); if (data == null) return false; if (data.Min == null || data.Max == null || data.Tiles == null) return false; return true; } catch { return false; }
         }
 
-        // New validation including geodetic info. Falls back to legacy model-space only if Version < 2
+        // True if a manifest was made for this boundary, location and LOD, i.e. its tiles can be used again.
+        // Manifests from before version 2 have no location or LOD, so only their model coordinates are compared.
         private bool NewBoundaryMatches(ManifestData data, BoundingBox modelCurrent, double modelTol, double minLon, double minLat, double maxLon, double maxLat, double degTol, string wgsHash, int lod)
         {
             if (data.Version >= 2)
@@ -1634,12 +1697,13 @@ namespace Heron
                 bool hashOk = string.Equals(data.WgsHash, wgsHash, StringComparison.OrdinalIgnoreCase);
                 if (!wgsOk || !hashOk) return false;
             }
-            // Always verify model bbox (legacy compatibility)
+            // Always compare the model coordinates too
             bool minOk = Math.Abs(data.Min[0] - modelCurrent.Min.X) <= modelTol && Math.Abs(data.Min[1] - modelCurrent.Min.Y) <= modelTol;
             bool maxOk = Math.Abs(data.Max[0] - modelCurrent.Max.X) <= modelTol && Math.Abs(data.Max[1] - modelCurrent.Max.Y) <= modelTol;
             return minOk && maxOk;
         }
 
+        /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         { 
             _preview.Set(meshes, mats);
@@ -1649,7 +1713,6 @@ namespace Heron
             da.SetDataList(3, mats); 
             da.SetData(4, attribution);
             
-            // Create a simple Google Maps logo placeholder
             // TODO: Replace with actual Google Maps logo from resources once added
             // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
             var logo = CreateGoogleMapsLogoPlaceholder();
@@ -1658,7 +1721,7 @@ namespace Heron
         
         private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()
         {
-            // Create a simple placeholder with "Google Maps Logo Required" text
+            // Create a simple placeholder with the text "Google Maps"
             // Users should add the actual Google Maps logo per Google's requirements
             var bmp = new System.Drawing.Bitmap(200, 40);
             using (var g = System.Drawing.Graphics.FromImage(bmp))
@@ -1685,7 +1748,8 @@ namespace Heron
             return bmp;
         }
 
-        // Manifest classes
+        // The manifest: a small JSON file per boundary + LOD in the cache folder, listing the tiles that were used.
+        // With it, the same boundary can be loaded again without walking the tile tree.
         private class ManifestData
         {
             public int Version { get; set; }

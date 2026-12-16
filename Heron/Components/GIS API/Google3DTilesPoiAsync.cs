@@ -1,4 +1,9 @@
-﻿using System;
+﻿// Google 3D Tiles POI Async component: the POI component, loading in the background.
+// Almost everything is inherited from Google3DTilesAoiAsync ("class X : Y" means X starts with all of Y's code).
+// This file only changes what is different: the inputs, and the walker running in POI mode.
+// "override" replaces a part that the AOI version marked as "virtual" (replaceable).
+
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -38,6 +43,7 @@ namespace Heron
         protected override int InKey => 6;
         protected override int InRun => 7;
 
+        // Inputs read by ReadExtraInputs, used by CreateWalker in the same solve
         private List<Point3d> _pois = new List<Point3d>();
         private int _maxSse = 16;
         private int _k = 600;
@@ -72,6 +78,7 @@ namespace Heron
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
         }
 
+        /// <summary>Reads the inputs the AOI version doesn't have.</summary>
         protected override string ReadExtraInputs(IGH_DataAccess da, out string error)
         {
             error = null;
@@ -98,6 +105,7 @@ namespace Heron
             return sb.ToString();
         }
 
+        /// <summary>Creates the walker with the POIs.</summary>
         protected override TilesetWalker CreateWalker(GoogleTilesApi api, Polyline aoi, int maxLod)
         {
             // Same walker input as Google 3D Tiles POI: the AOI polyline without its closing point, followed by the POIs.

@@ -1,9 +1,15 @@
-﻿using System;
+﻿// Google 3D Tiles, step 4: downloads the tiles the walker planned, several at a time, up to the size limit.
+// (See TilesetModels.cs for how the files fit together.)
+// Used by the regular AOI and POI components. The async components have their own download code (RunJob in
+// Google3DTilesAoiAsync.cs), because they start downloading while the walker is still planning.
+
+using System;
 using System.Linq;
 using System.Collections.Generic;
 
 namespace Heron.Utilities.Google3DTiles
 {
+    /// <summary>One tile that is now on disk, with where it came from.</summary>
     public class TileDownloadResult
     {
         public string FilePath { get; set; }
@@ -25,25 +31,29 @@ namespace Heron.Utilities.Google3DTiles
         public string ParseNote { get; set; }
     }
 
+    /// <summary>Downloads a list of planned tiles and stops at the size limit (Max Size in the right-click menu).</summary>
     public class TileDownloader
     {
         private readonly GoogleTilesApi _api;
         private readonly long _capBytes;
 
+        /// <summary>capBytes: size limit in bytes; 0 or less = no limit.</summary>
         public TileDownloader(GoogleTilesApi api, long capBytes)
         {
             _api = api;
             _capBytes = capBytes <= 0 ? long.MaxValue : capBytes;
         }
 
-        // Backwards compatible Ensure (no progress)
+        /// <summary>
+        /// Makes sure every planned tile is on disk and returns the files, in plan order.
+        /// Waits until all downloads are finished. download = false only uses tiles that are already cached.
+        /// </summary>
         public List<TileDownloadResult> Ensure(List<PlannedTile> plan, bool download, out long totalBytes, out int skippedForCap)
         {
             return EnsureImpl(plan, download, out totalBytes, out skippedForCap, null);
         }
 
-        // New overload expected by Google3DTilesPoi: progress callback as last parameter
-        // Signature matches attempt in Google3DTilesPoi: Ensure(plan, download, out totalBytes, out skippedForCap, progress)
+        /// <summary>Same, and calls progress(done, total, bytes, file) regularly so the caller can show it (used by Google3DTilesPoi).</summary>
         public List<TileDownloadResult> Ensure(List<PlannedTile> plan, bool download, out long totalBytes, out int skippedForCap, Action<int, int, long, string> progress)
         {
             return EnsureImpl(plan, download, out totalBytes, out skippedForCap, progress);
@@ -59,6 +69,7 @@ namespace Heron.Utilities.Google3DTiles
             if (plan == null) plan = new List<PlannedTile>();
             var items = plan.Where(t => !string.IsNullOrWhiteSpace(t?.ContentUri)).ToList();
             int totalPlan = plan.Count;
+            // One slot per tile: downloads finish in any order, but each result goes in its own slot, which keeps plan order.
             var slots = new TileDownloadResult[items.Count];
 
             long bytesSoFar = 0;
@@ -67,6 +78,7 @@ namespace Heron.Utilities.Google3DTiles
             string firstErrorUri = null;
             const long HeadMargin = 64L * 1024 * 1024; // only ask for sizes (HEAD) when close to the cap
 
+            // The downloads run on background threads; this thread waits further down and reports progress.
             var work = System.Threading.Tasks.Task.Run(() =>
             {
                 System.Threading.Tasks.Parallel.For(0, items.Count,
@@ -111,6 +123,7 @@ namespace Heron.Utilities.Google3DTiles
                     }
                     catch (Exception ex)
                     {
+                        // One failed tile does not stop the others. The first error is kept for the message below.
                         System.Threading.Interlocked.Increment(ref failedCount);
                         if (System.Threading.Interlocked.CompareExchange(ref firstError, ex, null) == null) firstErrorUri = uri;
                     }

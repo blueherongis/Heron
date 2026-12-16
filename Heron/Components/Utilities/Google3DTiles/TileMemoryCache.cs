@@ -1,4 +1,9 @@
-﻿using Grasshopper.Kernel.Types;
+﻿// Google 3D Tiles, step 6: remembers imported tiles, so moving the boundary or zooming back does not import them again.
+// (See TilesetModels.cs for how the files fit together.)
+// There are two caches: the files in the cache folder (GoogleTilesApi) save downloading, and this one saves
+// reading and converting. This one is gone when Rhino closes.
+
+using Grasshopper.Kernel.Types;
 using Rhino;
 using Rhino.Geometry;
 using System;
@@ -17,8 +22,9 @@ namespace Heron.Utilities.Google3DTiles
         public long LastUsed;
         public BoundingBox Box = BoundingBox.Empty;
         public int Lod = -1;          // requested LOD of the job that imported it (-1 unknown)
-        public bool IsCoarse;         // imported as a coarse preview tile (AOI Async)
+        public bool IsCoarse;         // imported as a coarse preview tile (async components)
 
+        /// <summary>Bounding box around all the meshes of a tile.</summary>
         public static BoundingBox BoxOf(List<Mesh> meshes)
         {
             var b = BoundingBox.Empty;
@@ -34,13 +40,19 @@ namespace Heron.Utilities.Google3DTiles
     /// </summary>
     public static class TileMemoryCache
     {
+        // Keys holds the same file names as Tiles. A normal Dictionary must not be read while another thread
+        // changes it, so download threads check Keys (a thread-safe type) to see if a tile is already in memory.
         public static readonly Dictionary<string, CachedTile> Tiles = new Dictionary<string, CachedTile>(StringComparer.OrdinalIgnoreCase);
         public static readonly ConcurrentDictionary<string, byte> Keys = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+        // Goes up by one on every use. The tile with the lowest LastUsed is the one unused for longest.
         public static long UseClock;
+        // Geolocation the cached meshes were made for (see EnsureSignature)
         public static string Signature;
         public static int Invalidations;
+        // LRU = "least recently used": when there are too many tiles, the ones unused for longest go first.
         public const int MinTiles = 600;  // LRU bound: max(MinTiles, 2 x the plan being kept)
 
+        /// <summary>Adds a tile, or replaces it.</summary>
         public static void Put(string file, CachedTile tile)
         {
             tile.LastUsed = ++UseClock;
@@ -48,6 +60,7 @@ namespace Heron.Utilities.Google3DTiles
             Keys[file] = 0;
         }
 
+        /// <summary>Looks up a tile and marks it as just used.</summary>
         public static bool TryGet(string file, out CachedTile tile)
         {
             if (file != null && Tiles.TryGetValue(file, out tile)) { tile.LastUsed = ++UseClock; return true; }
@@ -55,6 +68,7 @@ namespace Heron.Utilities.Google3DTiles
             return false;
         }
 
+        /// <summary>Forgets all tiles.</summary>
         public static void Clear()
         {
             Tiles.Clear();

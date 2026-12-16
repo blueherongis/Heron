@@ -1,3 +1,7 @@
+// Google 3D Tiles, step 6 (continued): draws the tiles with their textures in the viewport, and bakes them.
+// (See TilesetModels.cs for how the files fit together.)
+// Grasshopper would normally draw mesh outputs in plain red. The components draw through this file instead.
+
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Types;
 using Rhino;
@@ -16,6 +20,8 @@ namespace Heron.Utilities.Google3DTiles
     /// </summary>
     public static class TilePreview
     {
+        // Extra information attached to a material: its texture file. A ConditionalWeakTable does not keep the
+        // material alive, so the entry disappears by itself once the material is no longer used.
         private static readonly ConditionalWeakTable<GH_Material, string> _textureOf = new ConditionalWeakTable<GH_Material, string>();
         private static readonly Dictionary<string, DisplayMaterial> _displayByTexture = new Dictionary<string, DisplayMaterial>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _lock = new object();
@@ -27,6 +33,7 @@ namespace Heron.Utilities.Google3DTiles
             lock (_lock) { _textureOf.AddOrUpdate(material, texturePath); }
         }
 
+        /// <summary>Texture file of a tile material, or null.</summary>
         public static string TextureOf(GH_Material material)
         {
             if (material == null) return null;
@@ -52,6 +59,7 @@ namespace Heron.Utilities.Google3DTiles
             }
         }
 
+        /// <summary>Frees the cached display materials.</summary>
         public static void ClearDisplayMaterials()
         {
             lock (_lock)
@@ -61,6 +69,7 @@ namespace Heron.Utilities.Google3DTiles
             }
         }
 
+        /// <summary>Draws each mesh with the material at the same position in the list. Called on every redraw, so it has to be quick.</summary>
         public static void Draw(IGH_PreviewArgs args, IList<Mesh> meshes, IList<GH_Material> mats)
         {
             if (meshes == null) return;
@@ -92,6 +101,7 @@ namespace Heron.Utilities.Google3DTiles
                     if (!byTexture.TryGetValue(tex, out var rm))
                     {
                         string name = "G3DTile-" + System.IO.Path.GetFileNameWithoutExtension(tex);
+                        // Already in the document from an earlier bake? Then use that one instead of adding a copy.
                         foreach (var existing in doc.RenderMaterials)
                             if (string.Equals(existing.Name, name, StringComparison.Ordinal)) { rm = existing; break; }
                         if (rm == null)
@@ -128,6 +138,7 @@ namespace Heron.Utilities.Google3DTiles
 
         public bool IsEmpty => Meshes.Count == 0;
 
+        /// <summary>Replaces what is shown.</summary>
         public void Set(IEnumerable<Mesh> meshes, IEnumerable<object> mats)
         {
             Clear();
@@ -139,6 +150,7 @@ namespace Heron.Utilities.Google3DTiles
 
         public void Draw(IGH_PreviewArgs args) => TilePreview.Draw(args, Meshes, Materials);
 
+        /// <summary>Mesh edges, only while the component is selected.</summary>
         public void DrawWires(IGH_PreviewArgs args, bool selected)
         {
             if (!selected) return;

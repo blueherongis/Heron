@@ -1,4 +1,9 @@
-﻿using Grasshopper.Kernel.Types;
+﻿// Google 3D Tiles, step 5 (continued): imports a whole list of tile files at once.
+// (See TilesetModels.cs for how the files fit together.)
+// ImportMeshesFast is the one in use. It combines GlbReader, TileOrienter, TileImportSession and TileMemoryCache.
+// The async components do the same steps bit by bit instead, so that Rhino stays responsive.
+
+using Grasshopper.Kernel.Types;
 using Newtonsoft.Json.Linq;
 using OSGeo.OSR;
 using Rhino;
@@ -17,12 +22,12 @@ using System.Text;
 
 namespace Heron.Utilities.Google3DTiles
 {
+    /// <summary>Turns a list of GLB files into meshes and materials placed in the model.</summary>
     public static class TileImporter
     {
         /// <summary>
-        /// Imports GLBs into a headless doc (meters), converts ECEF vertex positions to model coordinates (using EarthAnchorPoint)
-        /// by performing per-vertex ECEF -> WGS84 (lon,lat,h) -> Model conversion, extracts meshes and materials.
-        /// Also extracts copyright information from GLB asset metadata.
+        /// Short form of ImportMeshesFast for callers that don't know the LOD. Returns meshes in model coordinates,
+        /// their materials, notes for the Info output and the copyright texts found in the files.
         /// </summary>
         public static List<Mesh> ImportMeshesOriented(
             List<string> glbFiles,
@@ -34,11 +39,11 @@ namespace Heron.Utilities.Google3DTiles
         }
 
         /// <summary>
-        /// Fast import used by all Google 3D Tiles components (UI thread; returns when done):
+        /// Import used by the regular AOI and POI components (UI thread; returns when done):
         /// tiles already in TileMemoryCache are re-used; the rest are read with GlbReader (SharpGLTF) and
         /// converted to model coordinates on worker threads, each with its own GDAL transforms. Tiles GlbReader
         /// cannot read (Draco, unknown required extensions, parse errors) fall back to Rhino's importer.
-        /// Output order follows glbFiles.
+        /// Output order follows glbFiles. lod is only remembered with the cached tiles (-1 = unknown).
         /// </summary>
         public static List<Mesh> ImportMeshesFast(
             List<string> glbFiles,
@@ -84,6 +89,7 @@ namespace Heron.Utilities.Google3DTiles
                 System.Threading.Tasks.Parallel.For(0, missing.Count, new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = workers }, i =>
                 {
                     if (parsed[i] == null) return;
+                    // Borrow an orienter, use it, put it back ("finally"), so no two threads use the same one at once.
                     if (!pool.TryTake(out var o)) o = null;
                     try
                     {
@@ -151,7 +157,10 @@ namespace Heron.Utilities.Google3DTiles
             return outMeshes;
         }
 
-        /// <summary>Previous implementation (Rhino's importer, per-vertex conversion). Kept for comparison; not used.</summary>
+        /// <summary>
+        /// Previous implementation (Rhino's importer, per-vertex conversion). Kept for comparison; not used.
+        /// Skip this when reading the code for the first time.
+        /// </summary>
         public static List<Mesh> ImportMeshesOrientedWithRhino(
             List<string> glbFiles,
             out List<GH_Material> ghMaterials,
@@ -297,7 +306,6 @@ namespace Heron.Utilities.Google3DTiles
                         try
                         {
                             var rmat = ro.RenderMaterial;
-                            //var mat = ro.GetMaterial(true);
                             
                             if (rmat != null)
                             {
@@ -329,7 +337,6 @@ namespace Heron.Utilities.Google3DTiles
                                             File.Copy(diffuseBitmapUnpacked, destPath, true);
                                             // Update the texture filename to the new copied path if desired
                                             try { diffuseTexture.Filename = destPath; } catch { }
-                                            //notes.Add($"Copied texture to {destPath}");
                                         }
                                         catch (Exception ex)
                                         {
