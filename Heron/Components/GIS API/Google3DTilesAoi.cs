@@ -1,4 +1,10 @@
-﻿using System;
+﻿// Google 3D Tiles AOI component (AOI = area of interest): all tiles inside a boundary, at one level of detail.
+// The steps it uses are in Utilities/Google3DTiles; start with TilesetModels.cs for an overview.
+//
+// This is the simplest of the four components: SolveInstance does everything in order and Grasshopper
+// waits until it is done. Google3DTilesAoiAsync does the same work in the background.
+
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.IO;
@@ -13,12 +19,13 @@ using SysEnv = System.Environment;
 using GH_IO.Serialization;
 using Rhino.Input; // For RhinoGet
 using Rhino.Commands; // For Result
-using Newtonsoft.Json;
-using OSGeo.OSR; // Manifest serialization
+using Newtonsoft.Json; // Manifest serialization
+using OSGeo.OSR;
 
 namespace Heron
 {
-    public class Google3DTilesAoi : HeronComponent
+    /// <summary>Downloads and imports Google 3D Tiles for a boundary. Rhino waits while it works.</summary>
+    public class Google3DTilesAoi : HeronComponent, IGH_BakeAwareObject
     {
         // Progress tracking
         private bool isDownloading = false;
@@ -26,7 +33,7 @@ namespace Heron
         private int downloadedTiles = 0;
         private long downloadedBytes = 0;
 
-        // Component options (previously dynamic inputs)
+        // Component options (right-click menu)
         private bool clearCacheOption = false;
         private double maxSizeGbOption = 1.0; // soft cap in GB
 
@@ -49,7 +56,6 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            // Order requested: Boundary, LOD (Zoom), Folder, API Key, Download
             string defaultCacheFolder;
             var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
             if (!string.IsNullOrEmpty(rhinoDocPath))
@@ -73,7 +79,6 @@ namespace Heron
 
         protected override void RegisterOutputParams(GH_OutputParamManager p)
         {
-            // Order requested: Info, Files, Meshes, Materials, Attribution, Logo
             p.AddTextParameter("Info", "I", "Status messages / diagnostics.", GH_ParamAccess.list);
             p.AddTextParameter("Files", "F", "Tile .glb files used (cache paths).", GH_ParamAccess.list);
             p.AddMeshParameter("Meshes", "M", "Imported meshes, oriented to EarthAnchorPoint.", GH_ParamAccess.list);
@@ -138,6 +143,7 @@ namespace Heron
             // Set up GDAL/OGR
             Heron.GdalConfiguration.ConfigureGdal();
 
+            // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
             GeoUtils.SetSpatialReferences();
 
@@ -147,7 +153,7 @@ namespace Heron
             string apiKey = null;
             bool download = false;
 
-            // Inputs: 0 B, 1 LOD, 2 Folder, 3 Key, 4 Download
+            // Inputs: 0 Boundary, 1 Zoom (LOD), 2 Cache Folder, 3 API Key, 4 Run ("download" in the code)
             if (!da.GetData(0, ref boundary) || boundary == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
@@ -233,7 +239,7 @@ namespace Heron
             }
 
             string wgsVertexHash = ComputeWgsVertexHash(aoi);
-            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod); // model-space hash retained
+            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod);
             string manifestPath = Path.Combine(cacheFolder, ManifestPrefix + boundaryHash + ".json");
 
             // Cache clearing option
@@ -244,7 +250,20 @@ namespace Heron
                     Message = "Clearing cache...";
                     Grasshopper.Instances.RedrawCanvas();
                     
-                    // Delete tile files
+                    // Delete cached child tilesets (and their .meta files)
+                    var tilesetDir = Path.Combine(cacheFolder, GoogleTilesApi.ChildTilesetFolderName);
+                    if (Directory.Exists(tilesetDir))
+                    {
+                        foreach (var f in Directory.EnumerateFiles(tilesetDir))
+                        {
+                            try { File.Delete(f); } catch { }
+                        }
+                    }
+                    // Delete tile files (and their .meta files)
+                    foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb")) 
                     { 
                         try { File.Delete(f); } catch { } 
@@ -256,7 +275,7 @@ namespace Heron
                         try { File.Delete(mf); } catch { } 
                     }
                     
-                    // Delete consolidated metadata file
+                    // Delete the metadata file that older versions of Heron wrote
                     var metadataFile = Path.Combine(cacheFolder, "tiles_cache_metadata.json");
                     if (File.Exists(metadataFile))
                     {
@@ -266,6 +285,11 @@ namespace Heron
                 catch (Exception ex)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed to clear cache: " + ex.Message);
+                }
+                finally
+                {
+                    // One-shot: clear once, then turn the option off so later solves (and reopened files) don't wipe the cache again.
+                    clearCacheOption = false;
                 }
             }
             else if (!download && clearCacheOption)
@@ -290,8 +314,9 @@ namespace Heron
 
             var info = new List<string>();
             var usedFiles = new List<string>();
-            string attribution = string.Empty; // Store attribution from root tileset
+            string attribution = string.Empty; // Google's copyright text, from the manifest or the tiles themselves
 
+            // ---- 1. Have we done this exact boundary before? Then use the tiles on disk. ----
             // Try manifest first (works both when download=false and download=true) to avoid traversal when valid
             ManifestData manifestData;
             Message = "Verifying manifest...";
@@ -307,7 +332,7 @@ namespace Heron
                 
                 // VALIDATE CACHE EXPIRATION
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
-                ValidateCachedTiles(api, manifestPath, info);
+                int expired = ValidateCachedTiles(api, manifestPath, info, download);
                 
                 var manifestTilePaths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
                 bool allExist = manifestTilePaths.All(File.Exists);
@@ -324,9 +349,9 @@ namespace Heron
                 }
                 else if (!download)
                 {
-                    info.Add("All cached tiles present. Loading from cache (Download=false).");
-                    
-                    // Wrap loading in try-catch to handle CacheExpiredException
+                    info.Add("All cached tiles present. Loading from cache (Download=false).  No API calls made.");
+
+                    // CacheExpiredException is not thrown by anything at the moment; the catch is kept as a safety net.
                     try
                     {
                         LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution);
@@ -339,6 +364,11 @@ namespace Heron
                         SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), attribution);
                         return;
                     }
+                }
+                else if (expired > 0)
+                {
+                    // Continue below as for a new boundary. Only the expired tiles are downloaded; the others are on disk.
+                    info.Add("Refreshing expired tiles.");
                 }
                 else
                 {
@@ -358,13 +388,20 @@ namespace Heron
 
             try
             {
+                // ---- 2. Ask Google: root tileset, then plan which tiles are needed ----
                 // Download mode (or manifest invalid)
                 Message = "Connecting to API...";
                 Grasshopper.Instances.RedrawCanvas();
 
                 var api = new GoogleTilesApi(apiKey, cacheFolder);
                 var root = api.GetRootTileset();
-                info.Add("Fetched root tileset.");
+
+
+                // Indicate billing status in Info output for transparency
+                info.Add(api.LastRootFromCache
+                    ? "Root tileset reused from memory (no billable root request)."
+                    : "Root tileset fetched from Google (billable root request).");
+                info.Add("Root tileset network fetches this Rhino session: " + GoogleTilesApi.RootNetworkFetchCount);
 
                 try
                 {
@@ -386,9 +423,12 @@ namespace Heron
                     return;
                 }
 
+                walker.ConcurrentChildFetches = 4; // child tilesets fetched in parallel (same plan)
                 var plan = walker.PlanDownloads(root);
                 foreach (var line in walker.Stats.ToInfoLines()) info.Add(line);
+                info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1}", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork));
 
+                // ---- 3. Download them (tiles already in the cache folder are not downloaded again) ----
                 long capBytes = (long)(maxSizeGbOption * 1024 * 1024 * 1024);
                 List<TileDownloadResult> tileResults = new List<TileDownloadResult>();
                 long totalBytes = 0;
@@ -404,10 +444,14 @@ namespace Heron
                     double totalMB = totalBytes / (1024.0 * 1024.0);
                     Message = $"Downloaded {downloadedTiles}/{totalTiles} ({totalMB:F1} MB)"; Grasshopper.Instances.RedrawCanvas();
                     info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, tileResults.Count, totalBytes));
+                    int tilesFromDisk = tileResults.Count(r => r.FromCache);
+                    info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", tilesFromDisk, tileResults.Count - tilesFromDisk));
+                    if (api.ExpiredTilesKept > 0) info.Add(string.Format("Expired tiles that could not be downloaded again (old copies used): {0}", api.ExpiredTilesKept));
                     if (skippedForCap > 0) info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skippedForCap, maxSizeGbOption));
                 }
                 else info.Add("No tiles planned (even after any relaxed attempt).");
 
+                // ---- 4. Turn the files into meshes and materials ----
                 // Extract file paths for use
                 var localGlbs = tileResults.Select(r => r.FilePath).ToList();
                 usedFiles.AddRange(localGlbs);
@@ -420,7 +464,7 @@ namespace Heron
 
                 if (localGlbs.Count > 0)
                 {
-                    var importMeshes = TileImporter.ImportMeshesOriented(localGlbs, out mats, out var importNotes, out glbCopyrights);
+                    var importMeshes = TileImporter.ImportMeshesFast(localGlbs, out mats, out var importNotes, out glbCopyrights, maxLod);
                     meshes = importMeshes ?? new List<Mesh>();
                     info.AddRange(importNotes);
                     
@@ -449,6 +493,7 @@ namespace Heron
                 else { Message = "Complete: No meshes"; info.Add("Complete: No meshes imported."); }
                 System.Threading.Thread.Sleep(100); Grasshopper.Instances.RedrawCanvas();
 
+                // ---- 5. Write the manifest, so step 1 works next time ----
                 if (tileResults.Count > 0)
                 {
                     try
@@ -491,6 +536,7 @@ namespace Heron
             }
         }
 
+        /// <summary>Outputs tiles that are already in the cache folder, without contacting Google.</summary>
         private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "")
         {
             Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
@@ -498,7 +544,7 @@ namespace Heron
             info.Add("Tile files: " + tilePaths.Count);
             List<Grasshopper.Kernel.Types.GH_Material> mats;
             HashSet<string> glbCopyrights;
-            var meshes = TileImporter.ImportMeshesOriented(tilePaths, out mats, out var importNotes, out glbCopyrights) ?? new List<Mesh>();
+            var meshes = TileImporter.ImportMeshesFast(tilePaths, out mats, out var importNotes, out glbCopyrights, -1) ?? new List<Mesh>();
             info.AddRange(importNotes);
             
             // If attribution from manifest is empty and we have GLB copyrights, use those
@@ -513,10 +559,15 @@ namespace Heron
             SetOutputs(da, info, tilePaths, meshes, mats.Cast<object>().ToList(), attribution);
         }
 
-        private void ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info)
+        /// <summary>
+        /// Reports tiles listed in the manifest that are missing or older than Google allows, and returns the
+        /// number of expired ones. With Run on (download) they are then downloaded again; with Run off they are used as they are.
+        /// </summary>
+        private int ValidateCachedTiles(GoogleTilesApi api, string manifestPath, List<string> info, bool download)
         {
-            if (!File.Exists(manifestPath)) return;
+            if (!File.Exists(manifestPath)) return 0;
 
+            int expiredCount = 0;
             try
             {
                 // Read manifest
@@ -524,10 +575,9 @@ namespace Heron
                 if (!TryLoadManifest(manifestPath, out manifestData) || manifestData.Tiles == null)
                 {
                     info.Add("Cache validation skipped: manifest invalid or no tiles");
-                    return;
+                    return 0;
                 }
 
-                int expiredCount = 0;
                 int missingCount = 0;
                 List<string> expiredTiles = new List<string>();
 
@@ -543,15 +593,18 @@ namespace Heron
                         continue;
                     }
 
-                    // Check if tile has expired using cache metadata from manifest
-                    if (GoogleTilesApi.IsTileExpired(tile.CacheMetadata))
+                    if (GoogleTilesApi.IsCachedTileExpired(tilePath, tile.CacheMetadata))
                     {
                         expiredCount++;
                         expiredTiles.Add(tile.File);
                     }
                 }
 
-                if (expiredCount > 0)
+                if (expiredCount > 0 && download)
+                {
+                    info.Add($"{expiredCount} cached tiles have expired and will be downloaded again.");
+                }
+                else if (expiredCount > 0)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning,
                         $"{expiredCount} cached tiles have EXPIRED based on HTTP Cache-Control headers. " +
@@ -591,10 +644,15 @@ namespace Heron
                     $"Could not validate cache: {ex.Message}");
                 info.Add($"Cache validation skipped: {ex.Message}");
             }
+            return expiredCount;
         }
 
         private long SafeFileSize(string path) { try { return new FileInfo(path).Length; } catch { return 0; } }
 
+        /// <summary>
+        /// Short fingerprint of the boundary and LOD, used in the manifest's file name. A hash turns any text into
+        /// a fixed-length code: same input, same code. Rounding keeps tiny differences from changing it.
+        /// </summary>
         private string ComputeBoundaryHash(Curve c, int lod)
         {
             Polyline pl; if (!c.TryGetPolyline(out pl)) { pl = c.ToPolyline(0, 0, 0.1, 0.1).ToPolyline(); }
@@ -605,24 +663,27 @@ namespace Heron
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Same idea using longitude/latitude, so moving the EarthAnchorPoint also counts as a change.</summary>
         private string ComputeWgsVertexHash(Polyline pl)
         {
             if (pl == null || pl.Count == 0) return string.Empty;
             var sb = new StringBuilder();
             for (int i = 0; i < pl.Count; i++)
             {
-                var w = Heron.Convert.XYZToWGS(pl[i]); // X=Lon, Y=Lat assumed
+                var w = Heron.Convert.XYZToWGS(pl[i]); // X = longitude, Y = latitude
                 sb.Append(Math.Round(w.X, 6)).Append(',').Append(Math.Round(w.Y, 6)).Append(';');
             }
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 
+        /// <summary>Reads a manifest file. False if it is missing or damaged.</summary>
         private bool TryLoadManifest(string path, out ManifestData data)
         {
             data = null; if (!File.Exists(path)) return false; try { data = JsonConvert.DeserializeObject<ManifestData>(File.ReadAllText(path)); if (data == null) return false; if (data.Min == null || data.Max == null || data.Tiles == null) return false; return true; } catch { return false; }
         }
 
-        // New validation including geodetic info. Falls back to legacy model-space only if Version < 2
+        // True if a manifest was made for this boundary, location and LOD, i.e. its tiles can be used again.
+        // Manifests from before version 2 have no location or LOD, so only their model coordinates are compared.
         private bool NewBoundaryMatches(ManifestData data, BoundingBox modelCurrent, double modelTol, double minLon, double minLat, double maxLon, double maxLat, double degTol, string wgsHash, int lod)
         {
             if (data.Version >= 2)
@@ -632,21 +693,65 @@ namespace Heron
                 bool hashOk = string.Equals(data.WgsHash, wgsHash, StringComparison.OrdinalIgnoreCase);
                 if (!wgsOk || !hashOk) return false;
             }
-            // Always verify model bbox (legacy compatibility)
+            // Always compare the model coordinates too
             bool minOk = Math.Abs(data.Min[0] - modelCurrent.Min.X) <= modelTol && Math.Abs(data.Min[1] - modelCurrent.Min.Y) <= modelTol;
             bool maxOk = Math.Abs(data.Max[0] - modelCurrent.Max.X) <= modelTol && Math.Abs(data.Max[1] - modelCurrent.Max.Y) <= modelTol;
             return minOk && maxOk;
         }
 
+
+        // ---- Textured preview and bake (meshes with their own materials; replaces the red default preview) ----
+        private readonly TilePreviewData _preview = new TilePreviewData();
+
+        public override void ClearData()
+        {
+            base.ClearData();
+            _preview.Clear();
+        }
+
+        public override BoundingBox ClippingBox
+        {
+            get
+            {
+                var box = base.ClippingBox;
+                if (!_preview.IsEmpty) box.Union(_preview.Box);
+                return box;
+            }
+        }
+
+        public override void DrawViewportMeshes(IGH_PreviewArgs args)
+        {
+            // No base call: the Meshes output would otherwise be drawn again as red ghosted meshes.
+            if (Hidden || Locked) return;
+            _preview.Draw(args);
+        }
+
+        public override void DrawViewportWires(IGH_PreviewArgs args)
+        {
+            if (Hidden || Locked) return;
+            _preview.DrawWires(args, Attributes != null && Attributes.Selected);
+        }
+
+        public bool IsBakeCapable => !_preview.IsEmpty;
+
+        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+
+        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        {
+            if (doc == null || obj_ids == null) return;
+            _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);
+        }
+
+        /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         { 
+            _preview.Set(meshes, mats);
             da.SetDataList(0, info); 
             da.SetDataList(1, files); 
             da.SetDataList(2, meshes); 
             da.SetDataList(3, mats); 
             da.SetData(4, attribution);
             
-            // Create a simple Google Maps logo placeholder
             // TODO: Replace with actual Google Maps logo from resources once added
             // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
             var logo = CreateGoogleMapsLogoPlaceholder();
@@ -655,7 +760,7 @@ namespace Heron
         
         private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()
         {
-            // Create a simple placeholder with "Google Maps Logo Required" text
+            // Create a simple placeholder with the text "Google Maps"
             // Users should add the actual Google Maps logo per Google's requirements
             var bmp = new System.Drawing.Bitmap(200, 40);
             using (var g = System.Drawing.Graphics.FromImage(bmp))
@@ -682,7 +787,8 @@ namespace Heron
             return bmp;
         }
 
-        // Manifest classes
+        // The manifest: a small JSON file per boundary + LOD in the cache folder, listing the tiles that were used.
+        // With it, the same boundary can be loaded again without walking the tile tree.
         private class ManifestData
         {
             public int Version { get; set; }

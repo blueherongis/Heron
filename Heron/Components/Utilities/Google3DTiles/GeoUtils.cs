@@ -49,7 +49,7 @@ namespace Heron.Utilities.Google3DTiles
 
             var geoidgridsLocation = Path.Combine(HeronLocation.GetHeronFolder(), "gdal", "share", "egm08_25.gtx");
             _wgsGeoidSrs = new SpatialReference("");
-            _wgsGeoidSrs.SetFromUserInput("+proj=longlat +datum=WGS84 +no_defs +geoidgrids=" + geoidgridsLocation);
+            _wgsGeoidSrs.SetFromUserInput("+proj=longlat +datum=WGS84 +no_defs +geoidgrids=\"" + geoidgridsLocation + "\"");
 
             ///Set transform from input spatial reference to Heron spatial reference
             _heronSrs = new OSGeo.OSR.SpatialReference("");
@@ -136,7 +136,7 @@ namespace Heron.Utilities.Google3DTiles
             {
                 try
                 {
-                    var ecef = ModelToEcefPoint(modelPoint); // lon, lat, h
+                    var ecef = ModelToEcefPoint(modelPoint); // X, Y, Z in meters
                     ecefPoints.Add(ecef);
                 }
                 catch (Exception ex)
@@ -198,13 +198,10 @@ namespace Heron.Utilities.Google3DTiles
         /// </returns>
         public static (double lonDeg, double latDeg, double h) EcefToWgs84Gdal(Point3d ecef)
         {
-            //if (_ecefToLatLonHeightTransform == null) SetSpatialReferences();
-
             double[] point = new double[] { ecef.X, ecef.Y, ecef.Z };
             _ecefToLatLonHeightTransform.TransformPoint(point);
 
-            // Note: GDAL typically returns coordinates in the order defined by the SRS authority
-            // for EPSG:4979 this is Latitude, then Longitude, then Height.
+            // The result comes back as longitude, latitude, height.
             double lat = point[1]; // Latitude in degrees
             double lon = point[0]; // Longitude in degrees
             double height = point[2]; // Height in meters
@@ -217,12 +214,8 @@ namespace Heron.Utilities.Google3DTiles
         /// </summary>
         public static Point3d Wgs84ToEcefGdal(double lonDeg, double latDeg, double hMeters)
         {
-            //if (_latLonHeightToEcefTransform == null) SetSpatialReferences();
-
             double[] point = new double[] { lonDeg, latDeg, hMeters };
             _latLonHeightToEcefTransform.TransformPoint(point);
-            // Note: GDAL typically expects coordinates in the order defined by the SRS authority
-            // for EPSG:4979 this is Latitude, then Longitude, then Height.
             double x = point[0]; // X in meters
             double y = point[1]; // Y in meters
             double z = point[2]; // Z in meters
@@ -232,8 +225,6 @@ namespace Heron.Utilities.Google3DTiles
 
         public static Point3d EcefToModelPoint(Point3d ecef)
         {
-            //if (_ecefToGeoidTransform == null || _geoidToHeronSrsTransform == null) SetSpatialReferences();
-
             double[] wgsPoint = new double[] { ecef.X, ecef.Y, ecef.Z };
             _ecefToGeoidTransform.TransformPoint(wgsPoint);
             _geoidToHeronSrsTransform.TransformPoint(wgsPoint);
@@ -246,8 +237,6 @@ namespace Heron.Utilities.Google3DTiles
 
         public static Point3d ModelToEcefPoint(Point3d modelPoint)
         {
-            //if (_heronSrsToEcefTransform == null || _modelToHeronSrsTransform == null) SetSpatialReferences();
-
             var wgsPoint = new Point3d(modelPoint.X, modelPoint.Y, modelPoint.Z);
             wgsPoint.Transform(_modelToHeronSrsTransform);
 

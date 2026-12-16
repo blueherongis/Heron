@@ -1,4 +1,15 @@
-﻿using Rhino;
+﻿// Google 3D Tiles, step 3: decides WHICH tiles are needed; it does not download any meshes.
+// (See TilesetModels.cs for how the files fit together.)
+//
+// Starting at the root, it looks at one tile at a time ("walks" the tree):
+//   - outside the boundary?           skip it and everything below it
+//   - detailed enough?                add it to the plan (the list of tiles to download)
+//   - otherwise                       look at its children
+// "Detailed enough" means the requested LOD is reached or, for the POI components, that the tile is far
+// enough from the points of interest that extra detail would not be noticed.
+// All overlap tests are done in ECEF (meters from the center of the Earth), as Google's tiles use it.
+
+using Rhino;
 using Rhino.Geometry;
 using Rhino.Geometry.Intersect;
 using System;
@@ -14,7 +25,7 @@ using OSR = OSGeo.OSR;
 namespace Heron.Utilities.Google3DTiles
 {
     /// <summary>
-    /// Stats describing a tileset traversal.
+    /// Counts of what happened during a walk, shown in the Info output.
     /// </summary>
     public class TilesetTraversalStats
     {
@@ -31,6 +42,8 @@ namespace Heron.Utilities.Google3DTiles
         public bool EmptyPlan;
         public string EmptyPlanReason;
         public double RelaxAoiMeters;
+        public int ChildFetchFailures;      // child tilesets that could not be fetched (their subtree is missing from the plan)
+        public string FirstChildFetchError;
         public bool RelaxedMode => RelaxAoiMeters > 0;
 
         public IEnumerable<string> ToInfoLines()
@@ -40,6 +53,10 @@ namespace Heron.Utilities.Google3DTiles
             if (HitTilePlanBudget || HitJsonFetchBudget || HitNodeVisitBudget)
             {
                 yield return string.Format("Budgets hit: plan={0}, json={1}, visits={2}", HitTilePlanBudget, HitJsonFetchBudget, HitNodeVisitBudget);
+            }
+            if (ChildFetchFailures > 0)
+            {
+                yield return string.Format("Child tileset fetches FAILED: {0} (those areas are missing). First error: {1}", ChildFetchFailures, FirstChildFetchError);
             }
             if (RelaxedMode)
             {
@@ -53,11 +70,13 @@ namespace Heron.Utilities.Google3DTiles
     }
 
     /// <summary>
-    /// Area-pruned, max-LOD traversal with spatial + size heuristics and accurate ECEF pruning.
+    /// Walks the tile tree and returns the tiles needed for a boundary (and points of interest).
+    /// "Pruning" = skipping a tile and everything below it.
     /// </summary>
     public class TilesetWalker
     {
         private readonly GoogleTilesApi _api;
+        // AOI = area of interest: the boundary's bounding rectangle.
         private readonly List<Point3d> _aoiEcef;
         private readonly Point3d _aoiEcefMin, _aoiEcefMax, _aoiEcefCenter;
         private readonly double _aoiEcefRadius;
@@ -67,13 +86,14 @@ namespace Heron.Utilities.Google3DTiles
         private readonly double _aoiEcefRadiusExpanded;
         private readonly Box _aoiEcefBox;
 
-        //
+        // POI = points of interest (POI components only)
         private readonly List<Point3d> _pois;
         private readonly PointCloud _poisEcefCloud = new PointCloud();
         private readonly double _maxSSE;
         private readonly double _k;
 
         // Traversal budgets
+        // Safety limits, so a huge boundary with a high LOD cannot run forever. The Info output says if one was hit.
         private const int TilePlanBudget = 20000;
         private const int JsonFetchBudget = 4000;
         private const int NodeVisitBudget = 80000;
@@ -93,25 +113,34 @@ namespace Heron.Utilities.Google3DTiles
         /// <summary>
         /// Sets up a tileset walker for the given AOI and max LOD. Optionally relaxes AOI for culling.
         /// Set relaxAoiMeters > 0 to expand AOI by that many meters in all directions for culling purposes.
-        /// 
+        /// Create it on the UI thread: it reads the Rhino document. PlanDownloads can then run on a background thread.
         /// </summary>
-        /// <param name="api"></param>
-        /// <param name="aoiModel"></param>
-        /// <param name="maxLod"></param>
-        /// <param name="relaxAoiMeters"></param>
-        /// <param name="pois"></param>
-        /// <param name="maxSSE"></param>
-        /// <param name="k"></param>
-        /// <exception cref="InvalidOperationException"></exception>
+        /// <param name="api">Used to fetch child tilesets.</param>
+        /// <param name="aoiModel">Boundary rectangle in model coordinates; the first four points are its corners.</param>
+        /// <param name="maxLod">Deepest level of the tree to use.</param>
+        /// <param name="relaxAoiMeters">Extra margin around the boundary (0 = none).</param>
+        /// <param name="pois">Points of interest in model coordinates (POI components only).</param>
+        /// <param name="maxSSE">Largest acceptable screen space error, in pixels (POI components only).</param>
+        /// <param name="k">Pixels per meter seen from 1 meter away (POI components only).</param>
+        /// <exception cref="InvalidOperationException">The boundary or a POI could not be converted to ECEF.</exception>
         public TilesetWalker(GoogleTilesApi api, Polyline aoiModel, int maxLod, double relaxAoiMeters = 0.0, 
             List<Point3d> pois = null, double maxSSE = 16.0, double k = 600.0)
         {
             _api = api;
             _maxLod = Math.Max(0, maxLod);
+            // Private copies of the SRS definitions: the traversal may run on a background thread, while
+            // GeoUtils' static GDAL objects are replaced by every solve on the UI thread (and are not thread-safe).
+            try
+            {
+                _llhSrs = GeoUtils._wgsLatLonHeightSrs?.Clone();
+                _ecefSrs = GeoUtils._wgsEcefSrs?.Clone();
+            }
+            catch { _llhSrs = null; _ecefSrs = null; }
             _relaxAoiMeters = relaxAoiMeters < 0 ? 0 : relaxAoiMeters;
             _pois = pois;
 
-            // Maxium Screen Space Error.
+            // Maximum Screen Space Error.
+            // Screen space error = how many pixels wrong a tile would look from a POI. Lower = more detail.
             // Standard = 16, High Fidelity = 8, Cinematic = 1 to 2, Mobile Default = 32, Max Performance = 64
             _maxSSE = Math.Max(1.0, maxSSE);
 
@@ -160,8 +189,7 @@ namespace Heron.Utilities.Google3DTiles
             // Translate the AOI to an ECEF oriented box for disjoint test
             _aoiEcefBox = GetAoiEcefBox(_aoiEcefCenter, _aoiEcefMinExpanded, _aoiEcefMaxExpanded);
 
-            ///Is this necessary?
-            // Approximate AOI size in meters for size heuristics
+            // Approximate AOI size in meters. Only used for tiles with a "region" bounding volume (see PlanDownloadsCore).
             var diagonal = _aoiEcefMax - _aoiEcefMin;
             _aoiWidthMeters = Math.Max(diagonal.X, diagonal.Y); // Rough approximation
             _aoiHeightMeters = Math.Max(diagonal.X, diagonal.Y);
@@ -190,8 +218,85 @@ namespace Heron.Utilities.Google3DTiles
 
         }
 
+        // ---- Optional streaming hooks (used by the async component; null/default = previous behaviour) ----
+
+        /// <summary>Called on the walking thread each time a GLB tile is added to the plan.</summary>
+        public Action<PlannedTile> TilePlanned { get; set; }
+
+        /// <summary>When cancelled, the traversal stops early and returns what it has planned so far.</summary>
+        public System.Threading.CancellationToken Cancellation { get; set; }
+
+        /// <summary>
+        /// Child tilesets fetched at the same time. 1 (default) = the original one-at-a-time traversal.
+        /// Above 1, fetches run on background tasks while the traversal itself stays on this thread
+        /// (stats, budgets and plan lists are only touched here); the planned set is the same, only the order differs.
+        /// </summary>
+        public int ConcurrentChildFetches { get; set; } = 1;
+
+        /// <summary>
+        /// Coarse-to-fine support (off when below 0). A REPLACE node with GLB content at this depth that the
+        /// traversal descends through is reported via CoarsePlanned (it is NOT added to the plan); planned tiles
+        /// below it carry its ContentUri as CoarseKey, and CoarseGroupPlanned(key) fires once its subtree is walked.
+        /// </summary>
+        public int CoarseDepth { get; set; } = -1;
+        public Action<PlannedTile> CoarsePlanned { get; set; }
+        public Action<string> CoarseGroupPlanned { get; set; }
+
+        // This walker's own lat/lon/height -> ECEF transform, for "region" bounding volumes during PlanDownloads.
+        private readonly OSR.SpatialReference _llhSrs, _ecefSrs;
+        private OSR.CoordinateTransformation _llhToEcef;      // created/used/disposed on the traversal thread
+
+        private Point3d Wgs84ToEcef(double lonDeg, double latDeg, double h)
+        {
+            if (_llhToEcef == null) return GeoUtils.Wgs84ToEcefGdal(lonDeg, latDeg, h); // outside PlanDownloads (UI thread)
+            var p = new double[] { lonDeg, latDeg, h };
+            _llhToEcef.TransformPoint(p);
+            return new Point3d(p[0], p[1], p[2]);
+        }
+
+        private int _liveJsonFetches;
+        private int _livePlanned;
+        /// <summary>Child tileset lookups so far in the current traversal (readable from other threads).</summary>
+        public int LiveJsonFetches => System.Threading.Volatile.Read(ref _liveJsonFetches);
+        /// <summary>GLB tiles planned so far in the current traversal (readable from other threads).</summary>
+        public int LivePlanned => System.Threading.Volatile.Read(ref _livePlanned);
+
+        private static void NoteFetchFailure(TilesetTraversalStats stats, Exception ex)
+        {
+            if (System.Threading.Interlocked.Increment(ref stats.ChildFetchFailures) == 1)
+                stats.FirstChildFetchError = ex.GetBaseException().Message;
+        }
+
+        private void NotifyPlanned(PlannedTile tile)
+        {
+            var cb = TilePlanned;
+            if (cb == null) return;
+            try { cb(tile); } catch { /* a listener must not break the traversal */ }
+        }
+
+        /// <summary>
+        /// Walks the tree from root and returns the tiles to download. usePoi = true lowers the detail with
+        /// distance from the points of interest. Creates the GDAL transform on the thread it runs on, because
+        /// GDAL objects must not be shared between threads.
+        /// </summary>
         public List<PlannedTile> PlanDownloads(Tileset root, bool usePoi = false)
         {
+            if (_llhSrs != null && _ecefSrs != null)
+            {
+                try { _llhToEcef = new OSR.CoordinateTransformation(_llhSrs, _ecefSrs); } catch { _llhToEcef = null; }
+            }
+            try { return PlanDownloadsCore(root, usePoi); }
+            finally
+            {
+                var t = _llhToEcef; _llhToEcef = null;
+                try { t?.Dispose(); } catch { }
+            }
+        }
+
+        private List<PlannedTile> PlanDownloadsCore(Tileset root, bool usePoi)
+        {
+            System.Threading.Volatile.Write(ref _liveJsonFetches, 0);
+            System.Threading.Volatile.Write(ref _livePlanned, 0);
             var stats = new TilesetTraversalStats();
             stats.RelaxAoiMeters = _relaxAoiMeters;
             Stats = stats; // reset
@@ -204,14 +309,29 @@ namespace Heron.Utilities.Google3DTiles
             }
 
             var planned = new List<PlannedTile>();
+            // Links already handled, so no tileset or tile is taken twice.
             var visitedJson = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
             var seenGlb = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase); // prevent duplicate GLB entries
             int jsonFetches = 0;
             int nodeVisits = 0;
-            var stack = new Stack<System.Tuple<TileNode, int, string>>();
-            stack.Push(System.Tuple.Create(root.Root, 0, root.Refine));
+            // Stack items: node, depth, parent refine, coarse group key (null when not under a coarse tile)
+            // The stack is the to-do list of tiles still to look at.
+            var stack = new Stack<System.Tuple<TileNode, int, string, string>>();
+            stack.Push(System.Tuple.Create(root.Root, 0, root.Refine, (string)null));
 
-            // Inside PlanDownloads, before the while loop, add instrumentation locals:
+            // Coarse groups: outstanding = stack items + in-flight fetches (+1 while the coarse node itself is processed)
+            var outstanding = new Dictionary<string, int>(System.StringComparer.OrdinalIgnoreCase);
+            var seenCoarse = new HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
+            string popGroup = null;
+            System.Action<string> inc = g => { if (g != null) outstanding[g] = outstanding.TryGetValue(g, out var c) ? c + 1 : 1; };
+            System.Action<string> release = g =>
+            {
+                if (g == null || !outstanding.TryGetValue(g, out var c)) return;
+                outstanding[g] = --c;
+                if (c == 0) { try { CoarseGroupPlanned?.Invoke(g); } catch { } }
+            };
+
+            // Timing, for the Info output
             var fetchStopwatch = new Stopwatch();
             long totalFetchMs = 0;
             int fetchCount = 0;
@@ -219,8 +339,67 @@ namespace Heron.Utilities.Google3DTiles
             long totalIntersectMs = 0;
             int intersectCount = 0;
 
-            while (stack.Count > 0)
+            // Concurrent child-tileset fetches (ConcurrentChildFetches > 1): results come back through this queue.
+            int maxConcurrent = Math.Max(1, ConcurrentChildFetches);
+            var fetched = new System.Collections.Concurrent.BlockingCollection<System.Tuple<TileNode, int, string, string>>();
+            var fetchGate = new System.Threading.SemaphoreSlim(maxConcurrent);
+            int fetchesInFlight = 0;
+            // Fetches a child tileset and puts its root tile on the to-do list. With one fetch at a time it
+            // waits for the answer; otherwise it starts a background task and the answer arrives through "fetched".
+            System.Action<string, string, int, string, string> fetchChild = (jsonUri, key, d, refine, group) =>
             {
+                if (maxConcurrent <= 1)
+                {
+                    Tileset ts = null;
+                    try { ts = _api.GetChildTileset(jsonUri, key); }
+                    catch (Exception ex) { NoteFetchFailure(stats, ex); }
+                    if (ts?.Root != null) { stack.Push(System.Tuple.Create(ts.Root, d, ts.Refine ?? refine, group)); inc(group); }
+                    return;
+                }
+                fetchesInFlight++;
+                inc(group); // counted while in flight; the result's stack item takes the count over
+                System.Threading.Tasks.Task.Run(() =>
+                {
+                    Tileset ts = null;
+                    fetchGate.Wait();
+                    try
+                    {
+                        for (int attempt = 0; attempt < 2 && ts == null && !Cancellation.IsCancellationRequested; attempt++)
+                        {
+                            try { ts = _api.GetChildTileset(jsonUri, key); }
+                            catch (Exception ex)
+                            {
+                                if (attempt == 1) NoteFetchFailure(stats, ex);
+                                else System.Threading.Thread.Sleep(300); // one retry (e.g. a transient HTTP error)
+                            }
+                        }
+                    }
+                    finally { fetchGate.Release(); }
+                    // Always return an item (node may be null) so the group count is released when it is popped.
+                    fetched.Add(System.Tuple.Create(ts?.Root, d, ts?.Refine ?? refine, group));
+                });
+            };
+
+            // ---- Main loop: one tile per round, until nothing is left to look at ----
+            while (stack.Count > 0 || fetchesInFlight > 0)
+            {
+                release(popGroup); popGroup = null; // the previous node is finished
+                if (Cancellation.IsCancellationRequested) break;
+                // Take finished fetches; wait for one only when there is nothing else to do.
+                if (fetchesInFlight > 0)
+                {
+                    System.Tuple<TileNode, int, string, string> done;
+                    if (stack.Count == 0)
+                    {
+                        if (!fetched.TryTake(out done, 100)) continue; // re-checks cancellation
+                        fetchesInFlight--;
+                        if (done != null) stack.Push(done);
+                    }
+                    while (fetched.TryTake(out done)) { fetchesInFlight--; if (done != null) stack.Push(done); }
+                    if (stack.Count == 0) continue;
+                }
+                System.Threading.Volatile.Write(ref _liveJsonFetches, jsonFetches);
+                System.Threading.Volatile.Write(ref _livePlanned, planned.Count);
                 if (planned.Count >= TilePlanBudget) { stats.HitTilePlanBudget = true; break; }
                 if (jsonFetches >= JsonFetchBudget) { stats.HitJsonFetchBudget = true; break; }
                 if (nodeVisits >= NodeVisitBudget) { stats.HitNodeVisitBudget = true; break; }
@@ -229,25 +408,27 @@ namespace Heron.Utilities.Google3DTiles
                 var node = current.Item1;
                 int depth = current.Item2;
                 string parentRefine = current.Item3;
+                string group = current.Item4;
+                popGroup = group;
                 if (node == null) continue;
                 nodeVisits++;
                 if (depth > stats.MaxDepthSeen) stats.MaxDepthSeen = depth;
 
-                // SSE-based pruning if using POI
+                // POI mode: is this tile detailed enough for its distance to the nearest POI?
                 double distance = 1.0;
                 double sse = 1.0;
                 bool withinMaxSse = false;
                 if (usePoi && _poisEcefCloud.IsValid && node.BoundingVolume != null)
                 {
-                    //PointCloud pc = new PointCloud();
                     var bboxCenter = GetEcefBox(node.BoundingVolume.Box).Center;
                     var cp = _poisEcefCloud.ClosestPoint(bboxCenter);
                     distance = _poisEcefCloud[cp].Location.DistanceTo(bboxCenter);
+                    // The same error looks smaller from farther away, so far tiles pass with less detail.
                     sse = (_k * node.GeometricError) / Math.Max(distance, 1.0); // prevent div by zero
                     if (sse > _maxSSE)
                     {
                         stats.PrunedByAoi++;
-                        //continue;
+                        // Too coarse here: keep going to its children. (Only counted as pruned, not actually skipped.)
                     }
                     else withinMaxSse = true;
                 }
@@ -272,8 +453,8 @@ namespace Heron.Utilities.Google3DTiles
                 bool treatAsLeaf = (!hasChildren) || (reachedLod && isGlbContent) || (withinMaxSse && isGlbContent);
                 
                 
-                ///IS THIS NECESSARY?
-                // Region size heuristic to early-stop descent (avoid if only JSON available)
+                // Stop early when the tile is already about as small as a tile at the requested LOD would be.
+                // Only applies to tiles whose bounding volume is a "region".
                 if (!treatAsLeaf && TryRegionSizeMeters(node.BoundingVolume, out double regionWidthM, out double regionHeightM))
                 {
                     if (regionWidthM <= _targetLeafWidthMeters * LeafSizeRelaxFactor &&
@@ -284,6 +465,18 @@ namespace Heron.Utilities.Google3DTiles
                         stats.LeafHeuristicStops++;
                     }
                 }              
+
+                // Coarse tile: shown first by the caller, replaced by the planned tiles found below it.
+                string childGroup = group;
+                if (!treatAsLeaf && CoarseDepth >= 0 && depth == CoarseDepth && group == null && isGlbContent &&
+                    !nodeRefine.Equals("ADD", System.StringComparison.OrdinalIgnoreCase) && seenCoarse.Add(uri))
+                {
+                    childGroup = uri;
+                    outstanding[uri] = 1;   // held by this node until it is finished
+                    popGroup = uri;
+                    var coarse = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = uri, IsCoarse = true };
+                    try { CoarsePlanned?.Invoke(coarse); } catch { }
+                }
 
                 if (treatAsLeaf)
                 {
@@ -297,23 +490,16 @@ namespace Heron.Utilities.Google3DTiles
                                 visitedJson.Add(uri);
                                 jsonFetches++;
                                 stats.ExpandedJsonAtMaxDepth++;
-                                Tileset subTs = null;
-                                try 
-                                { 
-                                    subTs = _api.GetChildTileset(uri);
-                                }
-                                catch { }
-                                if (subTs?.Root != null)
-                                {
-                                    stack.Push(System.Tuple.Create(subTs.Root, depth, subTs.Refine ?? nodeRefine));
-                                }
+                                fetchChild(uri, TileIdentity.ComputeStableKey(node, nodeRefine), depth, nodeRefine, group);
                             }
                         }
                         else if (isGlbContent)
                         {
                             if (seenGlb.Add(uri))
                             {
-                                planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                                var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = group };
+                                planned.Add(plannedTile);
+                                NotifyPlanned(plannedTile);
                             }
                         }
                     }
@@ -333,21 +519,20 @@ namespace Heron.Utilities.Google3DTiles
                             // Fetch child tileset (JSON wrapper) without depth increment (JSON depth ignored)
                             if (jsonFetches < JsonFetchBudget && !visitedJson.Contains(childUri))
                             {
-                                // When fetching child tileset (inside JSON handling)
-                                // Example: wrap SafeFetchChildTileset
-                                // (replace calls)
+                                // With parallel fetches this only times starting the fetch, not the fetch itself.
                                 fetchStopwatch.Restart();
-                                var subTs = SafeFetchChildTileset(childUri, visitedJson, ref jsonFetches);
+                                visitedJson.Add(childUri);
+                                jsonFetches++;
+                                fetchChild(childUri, TileIdentity.ComputeStableKey(child, child.Refine ?? nodeRefine), depth, nodeRefine, childGroup);
                                 fetchStopwatch.Stop();
                                 totalFetchMs += fetchStopwatch.ElapsedMilliseconds;
                                 if (fetchStopwatch.ElapsedMilliseconds > 0) fetchCount++;
-                                if (subTs?.Root != null)
-                                    stack.Push(System.Tuple.Create(subTs.Root, depth, subTs.Refine ?? nodeRefine));
                             }
                             continue;
                         }
                         // Non-JSON child: normal depth increment
-                        stack.Push(System.Tuple.Create(child, depth + 1, nodeRefine));
+                        stack.Push(System.Tuple.Create(child, depth + 1, nodeRefine, childGroup));
+                        inc(childGroup);
                     }
                 }
 
@@ -356,12 +541,15 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     if (seenGlb.Add(uri))
                     {
-                        planned.Add(new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine });
+                        var plannedTile = new PlannedTile { ContentUri = uri, Depth = depth, BV = node.BoundingVolume, Refine = nodeRefine, StableKey = TileIdentity.ComputeStableKey(node, nodeRefine), CoarseKey = group };
+                        planned.Add(plannedTile);
+                        NotifyPlanned(plannedTile);
                     }
                 }
             }
+            if (!Cancellation.IsCancellationRequested) release(popGroup);
 
-            // After traversal finishes, before return:
+            // Timing summary
             if (fetchCount > 0)
                 stats.EmptyPlanReason += $"Child-tileset fetches: {fetchCount}, totalFetchMs={totalFetchMs}ms, avg={(double)totalFetchMs / fetchCount:F1}ms";
             if (intersectCount > 0)
@@ -369,6 +557,8 @@ namespace Heron.Utilities.Google3DTiles
 
             stats.PlannedGlbs = planned.Count;
             stats.JsonFetches = jsonFetches;
+            System.Threading.Volatile.Write(ref _liveJsonFetches, jsonFetches);
+            System.Threading.Volatile.Write(ref _livePlanned, planned.Count);
             stats.NodeVisits = nodeVisits;
             if (planned.Count == 0)
             {
@@ -388,13 +578,14 @@ namespace Heron.Utilities.Google3DTiles
             return planned;
         }
 
-        private Tileset SafeFetchChildTileset(string jsonUri, HashSet<string> visitedJson, ref int jsonFetches)
+        /// <summary>Not used any more; fetchChild in PlanDownloadsCore does this now.</summary>
+        private Tileset SafeFetchChildTileset(string jsonUri, string stableKey, HashSet<string> visitedJson, ref int jsonFetches)
         {
             try
             {
                 visitedJson.Add(jsonUri);
                 jsonFetches++;
-                var childTileset = _api.GetChildTileset(jsonUri);
+                var childTileset = _api.GetChildTileset(jsonUri, stableKey);
                 
                 return childTileset;
             }
@@ -403,6 +594,7 @@ namespace Heron.Utilities.Google3DTiles
 
         #region ECEF-First Intersection Tests
         
+        /// <summary>True if a tile touches the boundary. When unsure it answers true: an extra tile is better than a hole.</summary>
         private bool IntersectsAoi(BoundingVolume bv)
         {
             if (bv == null) return false;
@@ -425,6 +617,10 @@ namespace Heron.Utilities.Google3DTiles
             return true; // Conservative fallback
         }
 
+        /// <summary>
+        /// Rhino Box from a 3D Tiles box: 12 numbers, the center followed by three arrows from the center to the
+        /// middle of a side (so their lengths are half the box size).
+        /// </summary>
         private Box GetEcefBox(double[] box)
         {
             Point3d center = new Point3d(box[0], box[1], box[2]);
@@ -443,6 +639,7 @@ namespace Heron.Utilities.Google3DTiles
             return bbox;
         }
 
+        /// <summary>The boundary as a box in ECEF, made very tall so that terrain and buildings at any height count as inside.</summary>
         private Box GetAoiEcefBox(Point3d aoiEcefCenter, Point3d aoiEcefMin, Point3d aoiEcefMax)
         {
             var latLonHeightCenter = GeoUtils.EcefToWgs84Gdal(aoiEcefCenter);
@@ -454,17 +651,20 @@ namespace Heron.Utilities.Google3DTiles
             
             var ecefBox = new Box(ecefPlane, new List<Point3d>() { _aoiEcefMinExpanded, _aoiEcefMaxExpanded } );
 
-            // Inflate increments in model units. 
-            // Set Z to 10,000 meters. Mt. Everest is 8,849 meters.
-            var activeDoc = RhinoDoc.ActiveDoc;
-            if (activeDoc == null)
-                throw new Exception("Active Rhino document required for EarthAnchorPoint conversion.");
-            double unitScaleModelToMeters = Rhino.RhinoMath.UnitScale(activeDoc.ModelUnitSystem, UnitSystem.Meters);
+            // Make the box 10,000 meters taller, up and down (Mt. Everest is 8,849 meters).
+            // ECEF is always in meters, so this does not depend on the model units.
+            // The box is flat but the Earth is round: for very large boundaries the ground in the middle bulges
+            // above the box by about radius^2 / (2 x Earth radius), so add that (4 cm at 700 m, 8 km at 320 km).
+            const double earthRadiusMeters = 6371000;
+            double bulge = _aoiEcefRadiusExpanded * _aoiEcefRadiusExpanded / (2 * earthRadiusMeters);
+            ecefBox.Inflate(0, 0, 10000 + bulge);
 
-            ecefBox.Inflate(0,0,10000 / unitScaleModelToMeters); 
-            
             return ecefBox;
         }
+        /// <summary>
+        /// True if two rotated boxes overlap, using the "separating axis" test: if the boxes can be seen apart
+        /// from each other when looking along some direction, they do not touch.
+        /// </summary>
         private bool IntersectsObbAoiEcefBox(Box obbBox)
         {
             // 1. Get the 3 primary axes for both boxes
@@ -487,7 +687,7 @@ namespace Heron.Utilities.Google3DTiles
                 if (IsSeparatingAxis(cornersA, cornersB, axis)) return false;
             }
 
-            // Note: A full 3D SAT implementation for boxes also requires checking
+            // Note: A full 3D SAT (separating axis test) implementation for boxes also requires checking
             // 9 cross-product axes for edge-edge collisions, but the above 6
             // are often sufficient for simple checks or as a quick-exit broad-phase test.
 
@@ -554,6 +754,7 @@ namespace Heron.Utilities.Google3DTiles
             return maxA < minB || maxB < minA;
         }
 
+        /// <summary>Sphere against a sphere around the boundary: they touch if the centers are closer than the two radii together.</summary>
         private bool IntersectsSphereEcef(double[] sphere)
         {
             if (sphere.Length < 4) return false;
@@ -563,6 +764,7 @@ namespace Heron.Utilities.Google3DTiles
             return dist <= _aoiEcefRadiusExpanded + sphereRadius;
         }
 
+        /// <summary>Region = a west/south/east/north rectangle (in radians) with a height range, converted to a box first.</summary>
         private bool IntersectsRegionEcef(double[] region)
         {
             if (region.Length < 6) return false;
@@ -574,15 +776,15 @@ namespace Heron.Utilities.Google3DTiles
             double maxHeight = region[5];
 
             // Create an ECEF Box from west, south, east, north, minHeight and maxHeight
-            var minPoint = GeoUtils.Wgs84ToEcefGdal(west, south, minHeight);
-            var maxPoint = GeoUtils.Wgs84ToEcefGdal(east, north, maxHeight);
+            var minPoint = Wgs84ToEcef(west, south, minHeight);
+            var maxPoint = Wgs84ToEcef(east, north, maxHeight);
             var regionEcefCenter = new Point3d(
                 (minPoint.X + maxPoint.X) / 2,
                 (minPoint.Y + maxPoint.Y) / 2,
                 (minPoint.Z + maxPoint.Z) / 2);
             var regionEcefPlane = new Plane(regionEcefCenter,
-                GeoUtils.Wgs84ToEcefGdal(west, south + 1, minHeight),
-                GeoUtils.Wgs84ToEcefGdal(west + 1, south, minHeight));
+                Wgs84ToEcef(west, south + 1, minHeight),
+                Wgs84ToEcef(west + 1, south, minHeight));
             var regionEcefBox = new Box(regionEcefPlane,
                 new Interval(-Math.Abs(maxPoint.X - minPoint.X) / 2, Math.Abs(maxPoint.X - minPoint.X) / 2),
                 new Interval(-Math.Abs(maxPoint.Y - minPoint.Y) / 2, Math.Abs(maxPoint.Y - minPoint.Y) / 2),
@@ -606,6 +808,7 @@ namespace Heron.Utilities.Google3DTiles
         }
         private static string StripQuery(string uri) { int q = uri.IndexOf('?'); return q >= 0 ? uri.Substring(0, q) : uri; }
 
+        /// <summary>Approximate width and height of a "region" in meters. False for other bounding volumes.</summary>
         private bool TryRegionSizeMeters(BoundingVolume bv, out double widthM, out double heightM)
         {
             widthM = heightM = 0;
@@ -615,6 +818,7 @@ namespace Heron.Utilities.Google3DTiles
             double east = RhinoMath.ToDegrees(bv.Region[2]);
             double north = RhinoMath.ToDegrees(bv.Region[3]);
             double midLatRad = RhinoMath.ToRadians((south + north) * 0.5);
+            // One degree of latitude is ~111 km everywhere; a degree of longitude shrinks toward the poles (hence the cosine).
             const double metersPerDegLat = 111320.0;
             double metersPerDegLon = metersPerDegLat * Math.Cos(midLatRad);
             double dLon = Math.Max(0, east - west);
