@@ -71,7 +71,7 @@ namespace Heron
             }
 
             p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).", GH_ParamAccess.item);
-            p.AddIntegerParameter("Zoom", "lod", "0 to 20 20 = max Level of Detail.", GH_ParamAccess.item, 4);
+            p.AddIntegerParameter("Level of Detail", "LOD", "Maximum Level of Detail (LOD). 0 to 20, 20 = max.", GH_ParamAccess.item, 4);
             p.AddTextParameter("Cache Folder", "Fp", "Folder path to store tile cache (.glb files).", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
@@ -153,7 +153,7 @@ namespace Heron
             string apiKey = null;
             bool download = false;
 
-            // Inputs: 0 Boundary, 1 Zoom (LOD), 2 Cache Folder, 3 API Key, 4 Run ("download" in the code)
+            // Inputs: 0 Boundary, 1 Level of Detail, 2 Cache Folder, 3 API Key, 4 Run ("download" in the code)
             if (!da.GetData(0, ref boundary) || boundary == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
