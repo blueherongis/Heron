@@ -85,11 +85,15 @@ namespace Heron
 
                     // There is no AddDllDirectory on the Mac, so tell .NET where the GDAL wrappers are.
                     // The other libraries are found by the wrappers themselves since they are all in the same folder.
-                    NativeLibrary.SetDllImportResolver(typeof(Gdal).Assembly, (name, assembly, searchPath) =>
+                    DllImportResolver findWrapper = (name, assembly, searchPath) =>
                     {
                         string library = Path.Combine(nativePath, "lib" + name + ".dylib");
                         return File.Exists(library) ? NativeLibrary.Load(library) : IntPtr.Zero;
-                    });
+                    };
+                    NativeLibrary.SetDllImportResolver(typeof(Gdal).Assembly, findWrapper);
+                    NativeLibrary.SetDllImportResolver(typeof(Ogr).Assembly, findWrapper);
+                    NativeLibrary.SetDllImportResolver(typeof(OSGeo.OSR.Osr).Assembly, findWrapper);
+                    NativeLibrary.SetDllImportResolver(typeof(OSGeo.GDAL.GdalConst).Assembly, findWrapper);
 
                     // Set the additional GDAL environment variables.
                     // TODO: Look into wrapping paths in quotes in case there are spaces in the path.
@@ -97,7 +101,7 @@ namespace Heron
                     Environment.SetEnvironmentVariable("GDAL_DATA", gdalDataMac);
                     Gdal.SetConfigOption("GDAL_DATA", gdalDataMac);
 
-                    string driverPathMac = Path.Combine(nativePath);//, "plugins");
+                    string driverPathMac = Path.Combine(nativePath, "plugins");
                     Environment.SetEnvironmentVariable("GDAL_DRIVER_PATH", driverPathMac);
                     Gdal.SetConfigOption("GDAL_DRIVER_PATH", driverPathMac);
 

@@ -263,3 +263,6 @@ __pycache__/
 # Exclude the local conda environment folder
 /gdal_arm64/
 /conda_env/
+
+# Mac GDAL libraries, downloaded by the build
+/mac_gdal/
