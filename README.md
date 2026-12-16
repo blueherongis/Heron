@@ -58,3 +58,8 @@ Non-GIS components
 - **Color to Hex**: Convert an RGBA color to hexidecimal format.
 - **Hex to Color**: Convert a hexidecimal color to RGBA format.
 - **Visual Center**: Find the visual center of closed planar curves. The resulting point will lie within the boundary of the curve and multiple curves on a branch will be treated as a surface with holes.
+#
+### Building
+Every build makes both the Windows version (`Heron/bin/<Configuration>/win`) and the Mac version (`Heron/bin/<Configuration>/mac`), on either operating system. A Release build also makes a Yak package in each folder if Rhino 8 is installed.
+
+To debug on a Mac, open the repository folder in VS Code with the C# extension and run **Rhino 8 - netcore**. It builds Heron, then starts Rhino 8 and Grasshopper with the Debug Mac version loaded.

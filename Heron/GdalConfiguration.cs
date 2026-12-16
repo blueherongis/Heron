@@ -75,22 +75,21 @@ namespace Heron
                     string osxPlatform = "";
                     var arch = RuntimeInformation.ProcessArchitecture;
                     var isOSX = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-                    if (arch == Architecture.X64 && isOSX == true) { osxPlatform = "osx-64"; }
+                    if (arch == Architecture.X64 && isOSX == true) { osxPlatform = "osx-x64"; }
                     if (arch == Architecture.Arm64 && isOSX == true) { osxPlatform = "osx-arm64"; }
-                    // modify search place and order
-                    //SetDefaultDllDirectories(DllSearchFlags);
 
                     gdalPath = Path.Combine(executingDirectory, "gdal");
                     nativePath = Path.Combine(gdalPath, osxPlatform);
                     if (!Directory.Exists(nativePath))
                         throw new DirectoryNotFoundException($"GDAL native directory not found at '{nativePath}'");
-                    //if (!File.Exists(Path.Combine(nativePath, "gdal_wrap.dll")))
-                    //    throw new FileNotFoundException(
-                    //        $"GDAL native wrapper file not found at '{Path.Combine(nativePath, "gdal_wrap.dll")}'");
 
-                    // Add directories.  Everything is thrown in the same folder for mac, so we don't need to add the plugins folder separately
-                    //AddDllDirectory(nativePath);
-                    //AddDllDirectory(Path.Combine(nativePath, "plugins"));
+                    // There is no AddDllDirectory on the Mac, so tell .NET where the GDAL wrappers are.
+                    // The other libraries are found by the wrappers themselves since they are all in the same folder.
+                    NativeLibrary.SetDllImportResolver(typeof(Gdal).Assembly, (name, assembly, searchPath) =>
+                    {
+                        string library = Path.Combine(nativePath, "lib" + name + ".dylib");
+                        return File.Exists(library) ? NativeLibrary.Load(library) : IntPtr.Zero;
+                    });
 
                     // Set the additional GDAL environment variables.
                     // TODO: Look into wrapping paths in quotes in case there are spaces in the path.
@@ -110,7 +109,7 @@ namespace Heron
                     Gdal.SetConfigOption("PROJ_LIB", projSharePathMac);
                     OSGeo.OSR.Osr.SetPROJSearchPaths(new[] { projSharePathMac });
 
-                    string certificateFileMac = Path.Combine(gdalPath, "curl-ca-bundle.crt");
+                    string certificateFileMac = "/etc/ssl/cert.pem"; // comes with macOS
                     Gdal.SetConfigOption("GDAL_CURL_CA_BUNDLE", certificateFileMac);
 
                     ///Custom configuration options

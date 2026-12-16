@@ -31,6 +31,7 @@ namespace Heron
             {
                 ///Put your secrets in the following AppData UserSecret folder
                 ///Use appsetttings.json as a template for secrets.json
+                ///On Windows this is under %APPDATA%, on Mac it is under ~/Library/Application Support
                 var executingDirectory = HeronLocation.GetHeronFolder();
                 string appDataFolder = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
                 string userSecretsFilePath = Path.Combine(appDataFolder,"Microsoft","UserSecrets","6aefc65d-9849-4d4f-b9a7-16d77517db86","secrets.json");
@@ -48,13 +49,14 @@ namespace Heron
                 ///appsettings.json is included in GitHub to be used as a template
                 Stream jsonStream = DecryptAppSettings(appsettingsEncrypted);
 
-                var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+                var builder = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
                     .SetBasePath(executingDirectory)
                     .AddJsonFile("appsettings.json", true, true)
                     .AddEnvironmentVariables()
-                    .AddUserSecrets("6aefc65d-9849-4d4f-b9a7-16d77517db86")
-                    .AddJsonStream(jsonStream)
-                    .Build();
+                    .AddUserSecrets("6aefc65d-9849-4d4f-b9a7-16d77517db86");
+                ///HeronAppSettings.json is missing from a build made without secrets.json.  Carry on without the keys in that case.
+                if (jsonStream != null) builder.AddJsonStream(jsonStream);
+                var configuration = builder.Build();
                 var services = new ServiceCollection();
 
                 // Try to bind configuration using the fully-qualified type name first (matches appsettings.json "Heron.HeronConfiguration").

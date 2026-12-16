@@ -8,8 +8,8 @@
         Rhino 8 Mac: net7.0, net7.0-macos, net7.0-macos12.0, etc BW: remove net48 if this doesn't work
     -->
 		<TargetFrameworks>net8.0-windows;net8.0</TargetFrameworks>
-		<!-- Both targets share the same obj and bin folders, so build them one after the other -->
-		<BuildInParallel>false</BuildInParallel>
+		<!-- net8.0-windows is the Windows release (bin\<Configuration>\win) and net8.0 is the Mac release (bin\<Configuration>\mac).
+		     Both are built on either operating system, so a build in Visual Studio on Windows also makes the Mac version. -->
 		<EnableDynamicLoading>true</EnableDynamicLoading>
 		<TargetExt>.gha</TargetExt>
 		<NoWarn>NU1701;NETSDK1086</NoWarn>
@@ -47,12 +47,13 @@
 		<!-- Disables the persistent compiler server that locks files -->
 		<UseSharedCompilation>false</UseSharedCompilation>
 		
-		<!-- Set a default or base folder suffix -->
-		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('Windows'))">win</PlatformFolder>
-		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('OSX'))">mac</PlatformFolder>
+		<!-- Each target has its own folder. The platform comes from the target being built, not from the computer doing the build -->
+		<PlatformFolder Condition="$(TargetFramework.Contains('-windows'))">win</PlatformFolder>
+		<PlatformFolder Condition="'$(TargetFramework)' != '' and '$(PlatformFolder)' == ''">mac</PlatformFolder>
 
 		<!-- Anchor to the project folder. ProjectDir is still empty here, which made the path relative to the current directory -->
 		<OutputPath>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'bin', '$(Configuration)', '$(PlatformFolder)'))</OutputPath>
+		<IntermediateOutputPath>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'obj', '$(Configuration)', '$(PlatformFolder)'))</IntermediateOutputPath>
 		<!-- <OutputPath>$(ProjectDir)bin\$(Configuration)\$(PlatformFolder)\</OutputPath> -->
 
 		<!-- Clean up the path (optional but recommended) -->
@@ -70,32 +71,44 @@
 		<StartProgram Condition="$([MSBuild]::IsOSPlatform('OSX'))">/Applications/Rhino 8.app/Contents/MacOS/Rhinoceros</StartProgram>
 	</PropertyGroup>
 
+	<!-- Make one Yak package for Windows and one for Mac on every Release build -->
 	<Target Name="BuildYakPackage" AfterTargets="DispatchToInnerBuilds" Condition="'$(Configuration)' == 'Release'">
 		<PropertyGroup>
-			<YakExecutable Condition="$(YakExecutable) == '' and $([MSBuild]::IsOSPlatform(windows)) and Exists('C:\Program Files\Rhino 8\System\Yak.exe')">C:\Program Files\Rhino 8\System\Yak.exe</YakExecutable>
-			<YakExecutable Condition="$(YakExecutable) == '' and $([MSBuild]::IsOSPlatform(macos)) and Exists('/Applications/Rhino 8.app/Contents/Resources/bin/yak')">/Applications/Rhino 8.app/Contents/Resources/bin/yak</YakExecutable>
-
-			<BuildYakPackage Condition="$(BuildYakPackage) == '' and $(YakExecutable) != '' and Exists($(YakExecutable))">True</BuildYakPackage>
+			<YakExecutable Condition="'$(YakExecutable)' == '' and $([MSBuild]::IsOSPlatform('Windows'))">C:\Program Files\Rhino 8\System\Yak.exe</YakExecutable>
+			<YakExecutable Condition="'$(YakExecutable)' == '' and $([MSBuild]::IsOSPlatform('OSX'))">/Applications/Rhino 8.app/Contents/Resources/bin/yak</YakExecutable>
+			<BuildYakPackage Condition="'$(BuildYakPackage)' == '' and Exists('$(YakExecutable)')">True</BuildYakPackage>
+			<ReleaseFolder>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'bin', '$(Configuration)'))</ReleaseFolder>
 		</PropertyGroup>
 
-		<Warning Text="Could not find Yak executable" Condition="$(YakExecutable) == ''" />
-
 		<ItemGroup>
-			<YakPackagesToDelete Include="$(OutputPath)\*.yak;$(OutputPath)\**\manifest.yml" />
+			<YakPlatform Include="win;mac" />
+			<YakFilesToDelete Include="$(ReleaseFolder)win\*.yak;$(ReleaseFolder)win\manifest.yml;$(ReleaseFolder)mac\*.yak;$(ReleaseFolder)mac\manifest.yml" />
 		</ItemGroup>
 
-		<Delete Files="@(YakPackagesToDelete)" />
+		<Warning Text="Could not find the Yak executable at '$(YakExecutable)', so no packages were made" Condition="!Exists('$(YakExecutable)')" />
+		<Warning Text="HeronAppSettings.json was not found for the %(YakPlatform.Identity) package, so it ships without the OpenTopography key" Condition="!Exists('$(ReleaseFolder)%(YakPlatform.Identity)/HeronAppSettings.json')" />
 
-		<Exec Command="&quot;$(YakExecutable)&quot; spec" WorkingDirectory="$(OutputPath)" Condition="$(BuildYakPackage) == 'True'" />
-		<Exec Command="&quot;$(YakExecutable)&quot; build --platform $(PlatformFolder)" WorkingDirectory="$(OutputPath)" Condition="$(BuildYakPackage) == 'True'" />
+		<Delete Files="@(YakFilesToDelete)" />
+		<Exec Command="&quot;$(YakExecutable)&quot; spec" WorkingDirectory="$(ReleaseFolder)%(YakPlatform.Identity)" Condition="'$(BuildYakPackage)' == 'True'" />
+		<Exec Command="&quot;$(YakExecutable)&quot; build --platform %(YakPlatform.Identity)" WorkingDirectory="$(ReleaseFolder)%(YakPlatform.Identity)" Condition="'$(BuildYakPackage)' == 'True'" />
+	</Target>
 
+	<!-- HeronAppSettings.json is only written when Heron runs, next to the copy of Heron that ran. A version built on the other
+	     operating system never runs here, so give it the most recently built copy there is. -->
+	<Target Name="CopyHeronAppSettings" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+		<PropertyGroup>
+			<HeronBinFolder>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'bin'))</HeronBinFolder>
+			<HostFolder>win</HostFolder>
+			<HostFolder Condition="$([MSBuild]::IsOSPlatform('OSX'))">mac</HostFolder>
+			<AppSettingsSource Condition="Exists('$(HeronBinFolder)Debug/$(HostFolder)/HeronAppSettings.json')">$(HeronBinFolder)Debug/$(HostFolder)/HeronAppSettings.json</AppSettingsSource>
+			<AppSettingsSource Condition="Exists('$(HeronBinFolder)Release/$(HostFolder)/HeronAppSettings.json')">$(HeronBinFolder)Release/$(HostFolder)/HeronAppSettings.json</AppSettingsSource>
+			<NeedsAppSettings Condition="'$(PlatformFolder)' != '$(HostFolder)' or !Exists('$(OutputPath)HeronAppSettings.json')">True</NeedsAppSettings>
+		</PropertyGroup>
+		<Copy SourceFiles="$(AppSettingsSource)" DestinationFolder="$(OutputPath)" SkipUnchangedFiles="true" Condition="'$(NeedsAppSettings)' == 'True' and '$(AppSettingsSource)' != ''" />
 	</Target>
 
 	<!-- Nuget Packages-->
 	<ItemGroup>
-		<PackageReference Include="GDAL.Applications" Version="3.12.1" />
-		<PackageReference Include="GDAL.Native" Version="3.12.1" />
-		<PackageReference Include="GDAL.Plugins" Version="3.12.1" />
 		<PackageReference Include="Grasshopper" Version="8.12.24282.7001" ExcludeAssets="runtime" />
 		<PackageReference Include="Microsoft.Extensions.Configuration.UserSecrets" Version="10.0.1" />
 		<PackageReference Include="Microsoft.Extensions.Configuration" Version="10.0.1" />
@@ -109,6 +122,18 @@
 		<PackageReference Include="OsmSharp" Version="6.2.0" />
 		<PackageReference Include="System.Resources.Extensions" Version="10.0.1" />
 		<PackageReference Include="Unofficial.laszip.netstandard" Version="5.5.11" />
+	</ItemGroup>
+	<!-- GDAL for Windows -->
+	<ItemGroup Condition="'$(PlatformFolder)' == 'win'">
+		<PackageReference Include="GDAL.Applications" Version="3.12.1" />
+		<PackageReference Include="GDAL.Native" Version="3.12.1" />
+		<PackageReference Include="GDAL.Plugins" Version="3.12.1" />
+	</ItemGroup>
+	<!-- GDAL for Mac, same GDAL version as Windows. The native files are copied by CopyMacGdal below -->
+	<ItemGroup Condition="'$(PlatformFolder)' == 'mac'">
+		<PackageReference Include="MaxRev.Gdal.Core" Version="3.12.1.470" ExcludeAssets="native;build" GeneratePathProperty="true" />
+		<PackageReference Include="MaxRev.Gdal.MacosRuntime.Minimal.arm64" Version="3.12.1.470" ExcludeAssets="all" GeneratePathProperty="true" />
+		<PackageReference Include="MaxRev.Gdal.MacosRuntime.Minimal.x64" Version="3.12.1.470" ExcludeAssets="all" GeneratePathProperty="true" />
 	</ItemGroup>
 	<!-- End Nuget Packages-->
 
@@ -214,8 +239,27 @@
   </Target>
   -->
 
+	<!-- Put the Mac GDAL files in the same gdal folder layout as Windows: gdal/data, gdal/share and one native folder per processor type -->
+	<Target Name="CopyMacGdal" AfterTargets="Build" Condition="'$(PlatformFolder)' == 'mac'">
+		<PropertyGroup>
+			<MacArm64Native>$(PkgMaxRev_Gdal_MacosRuntime_Minimal_arm64)/runtimes/osx-arm64/native/</MacArm64Native>
+			<MacX64Native>$(PkgMaxRev_Gdal_MacosRuntime_Minimal_x64)/runtimes/osx-x64/native/</MacX64Native>
+		</PropertyGroup>
+		<ItemGroup>
+			<!-- libgdal.38.dylib is a second copy of libgdal.38.3.12.1.dylib that nothing links to -->
+			<MacGdalArm64 Include="$(MacArm64Native)*.dylib" Exclude="$(MacArm64Native)libgdal.38.dylib" />
+			<MacGdalX64 Include="$(MacX64Native)*.dylib" Exclude="$(MacX64Native)libgdal.38.dylib" />
+			<MacGdalData Include="$(PkgMaxRev_Gdal_Core)/runtimes/any/native/gdal-data/**/*" />
+		</ItemGroup>
+		<Error Text="The Mac GDAL files were not found in the NuGet packages" Condition="'@(MacGdalArm64)' == '' or '@(MacGdalX64)' == '' or '@(MacGdalData)' == ''" />
+		<Copy SourceFiles="@(MacGdalArm64)" DestinationFolder="$(OutputPath)gdal/osx-arm64" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="@(MacGdalX64)" DestinationFolder="$(OutputPath)gdal/osx-x64" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="@(MacGdalData)" DestinationFiles="@(MacGdalData->'$(OutputPath)gdal/data/%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(MacArm64Native)maxrev.gdal.core.libshared/proj.db" DestinationFolder="$(OutputPath)gdal/share" SkipUnchangedFiles="true" />
+	</Target>
+
 	<!-- Ensure availability of Geoid file-->
-	<Target Name="DownloadGeoidFile" AfterTargets="Build">
+	<Target Name="DownloadGeoidFile" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
 		<!-- Define the source URL as a property. This avoids large gtx files being checked into source control -->
 		<PropertyGroup>
 			<GeoidUrl>https://github.com/OSGeo/proj-datumgrid/raw/refs/heads/master/world/egm08_25.gtx</GeoidUrl>
@@ -225,7 +269,7 @@
 		<MakeDir Directories="$(OutputPath)gdal\share" Condition="!Exists('$(OutputPath)gdal\share')" />
 		<!-- Use a condition to check for file existence -->
 		<Exec Command="powershell -Command &quot;Invoke-WebRequest -Uri '$(GeoidUrl)' -OutFile '$(TargetGtxPath)'&quot;" Condition="!Exists('$(TargetGtxPath)') And '$(OS)' == 'Windows_NT'" />
-		<Exec Command="curl -LJo $(TargetGtxPath) $(GeoidUrl)" Condition="!Exists('$(TargetGtxPath)') And '$(OS)' != 'Windows_NT'" />
+		<Exec Command="curl -fL -o &quot;$(TargetGtxPath)&quot; &quot;$(GeoidUrl)&quot;" Condition="!Exists('$(TargetGtxPath)') And '$(OS)' != 'Windows_NT'" />
 	</Target>
 	<!-- End ensure availability of Geoid file-->
 

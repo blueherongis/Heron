@@ -15,15 +15,18 @@
               "program": "/Applications/Rhino 8.app/Contents/MacOS/Rhinoceros",
               "args": [
                 "-runscript=_Grasshopper"
-              ]
+              ],
+              "env": {
+                "RHINO_PACKAGE_DIRS": "${workspaceFolder}/Heron/bin/Debug/mac"
+              }
             },
             "windows": {
               "program": "C:\\Program Files\\Rhino 8\\System\\Rhino.exe",
               "targetArchitecture": "x86_64",
-              "args": "/netcore /runscript=\"_Grasshopper\""
-            },
-            "env": {
-              "RHINO_PACKAGE_DIRS": "${workspaceFolder}/bin/Debug/mac"
+              "args": "/netcore /runscript=\"_Grasshopper\"",
+              "env": {
+                "RHINO_PACKAGE_DIRS": "${workspaceFolder}\\Heron\\bin\\Debug\\win"
+              }
             },
             "cwd": "${workspaceFolder}",
             "stopAtEntry": false,
