@@ -8,6 +8,8 @@
         Rhino 8 Mac: net7.0, net7.0-macos, net7.0-macos12.0, etc BW: remove net48 if this doesn't work
     -->
 		<TargetFrameworks>net8.0-windows;net8.0</TargetFrameworks>
+		<!-- Both targets share the same obj and bin folders, so build them one after the other -->
+		<BuildInParallel>false</BuildInParallel>
 		<EnableDynamicLoading>true</EnableDynamicLoading>
 		<TargetExt>.gha</TargetExt>
 		<NoWarn>NU1701;NETSDK1086</NoWarn>
@@ -49,8 +51,8 @@
 		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('Windows'))">win</PlatformFolder>
 		<PlatformFolder Condition="$([MSBuild]::IsOSPlatform('OSX'))">mac</PlatformFolder>
 
-		<!-- Append the folder to the existing OutputPath -->
-		<OutputPath>$([MSBuild]::NormalizeDirectory('$([System.IO.Path]::Combine('$(ProjectDir)', 'Heron', 'bin', '$(Configuration)', '$(PlatformFolder)'))'))</OutputPath>
+		<!-- Anchor to the project folder. ProjectDir is still empty here, which made the path relative to the current directory -->
+		<OutputPath>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', 'bin', '$(Configuration)', '$(PlatformFolder)'))</OutputPath>
 		<!-- <OutputPath>$(ProjectDir)bin\$(Configuration)\$(PlatformFolder)\</OutputPath> -->
 
 		<!-- Clean up the path (optional but recommended) -->
@@ -131,7 +133,6 @@
 		<None Include="Components\GIS Tools\GdalConcaveHull.cs" />
 		<None Include="Components\GIS Tools\GdalPoligonize.cs" />
 		<None Include="Components\Utilities\DecimateTopoFromPoint.cs" />
-		<None Include="packages.config" />
 		<None Include="Resources\HeronServiceEndpoints.json" />
 		<None Include="Resources\Icon.png" />
 	</ItemGroup>
@@ -201,23 +202,6 @@
 	</ItemGroup>
 	<!-- End Resources-->
 
-	<Target Name="EnsureNuGetPackageBuildImports" BeforeTargets="PrepareForBuild">
-		<PropertyGroup>
-			<ErrorText>This project references NuGet package(s) that are missing on this computer. Use NuGet Package Restore to download them.  For more information, see http://go.microsoft.com/fwlink/?LinkID=322105. The missing file is {0}.</ErrorText>
-		</PropertyGroup>
-		<Error Condition="!Exists('..\packages\GDAL.Native.3.7.2\build\netstandard2.0\GDAL.Native.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\GDAL.Native.3.7.2\build\netstandard2.0\GDAL.Native.targets'))" />
-		<Error Condition="!Exists('..\packages\GDAL.Plugins.3.7.2\build\netstandard2.0\GDAL.Plugins.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\GDAL.Plugins.3.7.2\build\netstandard2.0\GDAL.Plugins.targets'))" />
-		<Error Condition="!Exists('..\packages\RhinoCommon.8.12.24282.7001\build\net48\RhinoCommon.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\RhinoCommon.8.12.24282.7001\build\net48\RhinoCommon.targets'))" />
-		<Error Condition="!Exists('..\packages\Grasshopper.8.12.24282.7001\build\net48\Grasshopper.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Grasshopper.8.12.24282.7001\build\net48\Grasshopper.targets'))" />
-		<Error Condition="!Exists('..\packages\Microsoft.NETFramework.ReferenceAssemblies.net48.1.0.3\build\Microsoft.NETFramework.ReferenceAssemblies.net48.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\Microsoft.NETFramework.ReferenceAssemblies.net48.1.0.3\build\Microsoft.NETFramework.ReferenceAssemblies.net48.targets'))" />
-		<Error Condition="!Exists('..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')" Text="$([System.String]::Format('$(ErrorText)', '..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets'))" />
-	</Target>
-	<Import Project="..\packages\GDAL.Native.3.7.2\build\netstandard2.0\GDAL.Native.targets" Condition="Exists('..\packages\GDAL.Native.3.7.2\build\netstandard2.0\GDAL.Native.targets')" />
-	<Import Project="..\packages\GDAL.Plugins.3.7.2\build\netstandard2.0\GDAL.Plugins.targets" Condition="Exists('..\packages\GDAL.Plugins.3.7.2\build\netstandard2.0\GDAL.Plugins.targets')" />
-	<Import Project="..\packages\RhinoCommon.8.12.24282.7001\build\net48\RhinoCommon.targets" Condition="Exists('..\packages\RhinoCommon.8.12.24282.7001\build\net48\RhinoCommon.targets')" />
-	<Import Project="..\packages\Grasshopper.8.12.24282.7001\build\net48\Grasshopper.targets" Condition="Exists('..\packages\Grasshopper.8.12.24282.7001\build\net48\Grasshopper.targets')" />
-	<Import Project="..\packages\Microsoft.NETFramework.ReferenceAssemblies.net48.1.0.3\build\Microsoft.NETFramework.ReferenceAssemblies.net48.targets" Condition="Exists('..\packages\Microsoft.NETFramework.ReferenceAssemblies.net48.1.0.3\build\Microsoft.NETFramework.ReferenceAssemblies.net48.targets')" />
-	<Import Project="..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets" Condition="Exists('..\packages\System.ValueTuple.4.6.1\build\net471\System.ValueTuple.targets')" />
 
 	<!-- To modify your build process, add your task inside one of the targets below and uncomment it. 
        Other similar extension points exist, see Microsoft.Common.targets.
