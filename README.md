@@ -60,7 +60,7 @@ Non-GIS components
 - **Visual Center**: Find the visual center of closed planar curves. The resulting point will lie within the boundary of the curve and multiple curves on a branch will be treated as a surface with holes.
 #
 ### Building
-Every build makes both the Windows version (`Heron/bin/<Configuration>/win`) and the Mac version (`Heron/bin/<Configuration>/mac`), on either operating system. A Release build also makes a Yak package in each folder if Rhino 8 is installed.
+Every build makes both the Windows version (`Heron/bin/<Configuration>/win`) and the Mac version (`Heron/bin/<Configuration>/mac`), on either operating system. A Release build also makes a Yak package in each folder if Rhino 8 is installed. The package uses the manifest and icon in `Heron/Yak`. Its version is taken from `AssemblyFileVer` in `Heron/HeronConfiguration.cs`, so update that and the release notes in `Heron/Yak/manifest.yml` before each release.
 
 To debug on a Mac, open the repository folder in VS Code with the C# extension and run **Rhino 8 - netcore**. It builds Heron, then starts Rhino 8 and Grasshopper with the Debug Mac version loaded.
 

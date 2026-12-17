@@ -1,0 +1,62 @@
+---
+name: Heron
+version: 0.5.1
+authors:
+- Brian Washburn; featuring K.Zhu, A.Heumann, C.Connock, N.Azel
+description: >
+  Heron is an add-on which enables the import of GIS data from various sources into the Rhino/Grasshopper environment, located, scaled and cropped based on an Earth Anchor Point and a clipping polygon. It is an open source project at https://github.com/blueherongis/Heron
+  
+  
+  Heron v0.5.1 Release Notes
+  
+  
+  Heron is now compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
+  
+
+  Added components
+  
+  -None 
+
+  
+  Updated components
+  
+  -Upgraded to GDAL 3.12.1 from 3.7.3
+  
+  
+  Fixed bugs
+  
+  -Allow spaces in the file path for egm08_25.gtx used in the custom vertical datum with Google 3D Tile components.
+
+  -Update RESTTopo to use HeronLocation method instead of AssemblyLocation to avoid issues finding HeronAppSetting.json. 
+
+url: blueheronGIS@gmail.com
+icon: heron-icon.png
+keywords:
+- heron
+- Heron
+- GIS
+- gis
+- topography
+- terrain
+- gdal
+- GDAL
+- ogr
+- OGR
+- OSM
+- Mapbox
+- mapbox
+- Google
+- 3D-tiles
+- satellite
+- slippy
+- cubemap
+- isovist
+- visual-center
+- DEM
+- DTM
+- LAZ
+- LAS
+- SHP
+- Shapefile
+- GeoJson
+- guid:94830583-1656-43fb-8415-6fd290548dd1

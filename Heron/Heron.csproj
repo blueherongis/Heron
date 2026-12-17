@@ -85,11 +85,23 @@
 			<YakFilesToDelete Include="$(ReleaseFolder)win\*.yak;$(ReleaseFolder)win\manifest.yml;$(ReleaseFolder)mac\*.yak;$(ReleaseFolder)mac\manifest.yml" />
 		</ItemGroup>
 
+		<!-- The manifest and icon are kept by hand in the Yak folder. Edit Yak/manifest.yml for each release.
+		     Its version line is replaced with AssemblyFileVer from HeronConfiguration.cs, so the package always matches the code -->
+		<PropertyGroup>
+			<HeronVersionCode>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/HeronConfiguration.cs'))</HeronVersionCode>
+			<HeronPackageVersion>$([System.Text.RegularExpressions.Regex]::Match($(HeronVersionCode), '(?&lt;=AssemblyFileVer\s*=\s*")[^"]+'))</HeronPackageVersion>
+			<YakManifestText>$([System.IO.File]::ReadAllText('$(MSBuildProjectDirectory)/Yak/manifest.yml'))</YakManifestText>
+			<YakManifestText>$([System.Text.RegularExpressions.Regex]::Replace($(YakManifestText), '(?m)^version:[^\r\n]*', 'version: $(HeronPackageVersion)'))</YakManifestText>
+		</PropertyGroup>
+
 		<Warning Text="Could not find the Yak executable at '$(YakExecutable)', so no packages were made" Condition="!Exists('$(YakExecutable)')" />
 		<Warning Text="HeronAppSettings.json was not found for the %(YakPlatform.Identity) package, so it ships without the OpenTopography key" Condition="!Exists('$(ReleaseFolder)%(YakPlatform.Identity)/HeronAppSettings.json')" />
 
 		<Delete Files="@(YakFilesToDelete)" />
-		<Exec Command="&quot;$(YakExecutable)&quot; spec" WorkingDirectory="$(ReleaseFolder)%(YakPlatform.Identity)" Condition="'$(BuildYakPackage)' == 'True'" />
+		<Error Text="Could not find AssemblyFileVer in HeronConfiguration.cs, so the Yak package has no version" Condition="'$(BuildYakPackage)' == 'True' and '$(HeronPackageVersion)' == ''" />
+		<Message Importance="high" Text="Making Yak packages for Heron $(HeronPackageVersion)" Condition="'$(BuildYakPackage)' == 'True'" />
+		<WriteLinesToFile File="$(ReleaseFolder)%(YakPlatform.Identity)/manifest.yml" Lines="$([MSBuild]::Escape($(YakManifestText)))" Overwrite="true" Condition="'$(BuildYakPackage)' == 'True'" />
+		<Copy SourceFiles="$(MSBuildProjectDirectory)/Yak/heron-icon.png" DestinationFolder="$(ReleaseFolder)%(YakPlatform.Identity)" Condition="'$(BuildYakPackage)' == 'True'" />
 		<Exec Command="&quot;$(YakExecutable)&quot; build --platform %(YakPlatform.Identity)" WorkingDirectory="$(ReleaseFolder)%(YakPlatform.Identity)" Condition="'$(BuildYakPackage)' == 'True'" />
 	</Target>
 
