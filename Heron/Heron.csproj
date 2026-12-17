@@ -81,8 +81,7 @@
 		</PropertyGroup>
 
 		<ItemGroup>
-			<YakPlatform Include="win" />
-			<YakPlatform Include="mac" Condition="Exists('$(ReleaseFolder)mac/gdal/MAC-LIBRARIES.txt')" />
+			<YakPlatform Include="win;mac" />
 			<YakFilesToDelete Include="$(ReleaseFolder)win\*.yak;$(ReleaseFolder)win\manifest.yml;$(ReleaseFolder)mac\*.yak;$(ReleaseFolder)mac\manifest.yml" />
 		</ItemGroup>
 
@@ -124,26 +123,20 @@
 		<PackageReference Include="System.Resources.Extensions" Version="10.0.1" />
 		<PackageReference Include="Unofficial.laszip.netstandard" Version="5.5.11" />
 	</ItemGroup>
-	<!-- GDAL. Windows and Mac use the same gdal_csharp, ogr_csharp and osr_csharp dlls from GDAL.Native -->
-	<ItemGroup>
-		<PackageReference Include="GDAL.Native" Version="3.12.1" />
-	</ItemGroup>
+	<!-- GDAL for Windows -->
 	<ItemGroup Condition="'$(PlatformFolder)' == 'win'">
 		<PackageReference Include="GDAL.Applications" Version="3.12.1" />
+		<PackageReference Include="GDAL.Native" Version="3.12.1" />
 		<PackageReference Include="GDAL.Plugins" Version="3.12.1" />
 	</ItemGroup>
-	<PropertyGroup Condition="'$(PlatformFolder)' == 'mac'">
-		<!-- Leave the Windows libraries of GDAL.Native out of the Mac version. UnpackMacGdal below puts in the Mac ones -->
-		<CopyGDALInteropFiles>false</CopyGDALInteropFiles>
-	</PropertyGroup>
-	<!-- The Mac libraries. Must be the same GDAL version as above. See tools/mac-gdal/README.md to update them -->
-	<PropertyGroup>
-		<MacGdalVersion>3.12.1</MacGdalVersion>
-		<MacGdalHash>dcc87720938fb97deb036ed9acf0c32a769cb4230d4d6e6b2c6ca4580fbfedb6</MacGdalHash>
-		<MacGdalFolder>$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'mac_gdal'))</MacGdalFolder>
-		<MacGdalFile>gdal-$(MacGdalVersion)-mac.zip</MacGdalFile>
-		<MacGdalUrl>https://github.com/blueherongis/Heron/releases/download/mac-gdal-$(MacGdalVersion)/$(MacGdalFile)</MacGdalUrl>
-	</PropertyGroup>
+	<!-- GDAL for Mac, same GDAL version as Windows. The native files are copied by CopyMacGdal below -->
+	<ItemGroup Condition="'$(PlatformFolder)' == 'mac'">
+		<!-- Only for the PROJ support files, which MaxRev does not have -->
+		<PackageReference Include="GDAL.Native" Version="3.12.1" ExcludeAssets="all" GeneratePathProperty="true" />
+		<PackageReference Include="MaxRev.Gdal.Core" Version="3.12.1.470" ExcludeAssets="native;build" GeneratePathProperty="true" />
+		<PackageReference Include="MaxRev.Gdal.MacosRuntime.Minimal.arm64" Version="3.12.1.470" ExcludeAssets="all" GeneratePathProperty="true" />
+		<PackageReference Include="MaxRev.Gdal.MacosRuntime.Minimal.x64" Version="3.12.1.470" ExcludeAssets="all" GeneratePathProperty="true" />
+	</ItemGroup>
 	<!-- End Nuget Packages-->
 
 	<!-- Components to specify build action different from default Compile Include-->
@@ -248,20 +241,26 @@
   </Target>
   -->
 
-	<!-- Download the Mac GDAL libraries once. They are too large to keep in source control -->
-	<Target Name="DownloadMacGdal" Condition="'$(PlatformFolder)' == 'mac' and !Exists('$(MacGdalFolder)$(MacGdalFile)')">
-		<DownloadFile SourceUrl="$(MacGdalUrl)" DestinationFolder="$(MacGdalFolder)" DestinationFileName="$(MacGdalFile)" Retries="2" ContinueOnError="true" />
-		<Warning Text="The Mac version of Heron has no GDAL libraries because $(MacGdalFile) could not be downloaded. The Windows version is not affected. See tools/mac-gdal/README.md" Condition="!Exists('$(MacGdalFolder)$(MacGdalFile)')" />
-	</Target>
-
-	<!-- Same gdal folder layout as Windows: gdal/data, gdal/share and one folder of libraries per processor type -->
-	<Target Name="UnpackMacGdal" AfterTargets="Build" DependsOnTargets="DownloadMacGdal" Condition="'$(PlatformFolder)' == 'mac'"
-			Inputs="$(MacGdalFolder)$(MacGdalFile)" Outputs="$(OutputPath)gdal/MAC-LIBRARIES.txt">
-		<VerifyFileHash File="$(MacGdalFolder)$(MacGdalFile)" Hash="$(MacGdalHash)" Algorithm="SHA256" Condition="Exists('$(MacGdalFolder)$(MacGdalFile)')" />
-		<RemoveDir Directories="$(OutputPath)gdal/osx-arm64;$(OutputPath)gdal/osx-x64" />
-		<Unzip SourceFiles="$(MacGdalFolder)$(MacGdalFile)" DestinationFolder="$(OutputPath)gdal" OverwriteReadOnlyFiles="true" Condition="Exists('$(MacGdalFolder)$(MacGdalFile)')" />
-		<!-- The date of this file tells the next build that there is nothing to do -->
-		<Touch Files="$(OutputPath)gdal/MAC-LIBRARIES.txt" Condition="Exists('$(OutputPath)gdal/MAC-LIBRARIES.txt')" />
+	<!-- Put the Mac GDAL files in the same gdal folder layout as Windows: gdal/data, gdal/share and one native folder per processor type -->
+	<Target Name="CopyMacGdal" AfterTargets="Build" Condition="'$(PlatformFolder)' == 'mac'">
+		<PropertyGroup>
+			<MacArm64Native>$(PkgMaxRev_Gdal_MacosRuntime_Minimal_arm64)/runtimes/osx-arm64/native/</MacArm64Native>
+			<MacX64Native>$(PkgMaxRev_Gdal_MacosRuntime_Minimal_x64)/runtimes/osx-x64/native/</MacX64Native>
+		</PropertyGroup>
+		<ItemGroup>
+			<!-- libgdal.38.dylib is a second copy of libgdal.38.3.12.1.dylib that nothing links to -->
+			<MacGdalArm64 Include="$(MacArm64Native)*.dylib" Exclude="$(MacArm64Native)libgdal.38.dylib" />
+			<MacGdalX64 Include="$(MacX64Native)*.dylib" Exclude="$(MacX64Native)libgdal.38.dylib" />
+			<MacGdalData Include="$(PkgMaxRev_Gdal_Core)/runtimes/any/native/gdal-data/**/*" />
+			<!-- proj.ini and the others. Without them some transforms fail, such as EPSG:4326 to EPSG:6360 -->
+			<MacProjSupport Include="$(PkgGDAL_Native)/build/gdal/share/*" Exclude="$(PkgGDAL_Native)/build/gdal/share/proj.db" />
+		</ItemGroup>
+		<Error Text="The Mac GDAL files were not found in the NuGet packages" Condition="'@(MacGdalArm64)' == '' or '@(MacGdalX64)' == '' or '@(MacGdalData)' == '' or '@(MacProjSupport)' == ''" />
+		<Copy SourceFiles="@(MacGdalArm64)" DestinationFolder="$(OutputPath)gdal/osx-arm64" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="@(MacGdalX64)" DestinationFolder="$(OutputPath)gdal/osx-x64" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="@(MacGdalData)" DestinationFiles="@(MacGdalData->'$(OutputPath)gdal/data/%(RecursiveDir)%(Filename)%(Extension)')" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="$(MacArm64Native)maxrev.gdal.core.libshared/proj.db" DestinationFolder="$(OutputPath)gdal/share" SkipUnchangedFiles="true" />
+		<Copy SourceFiles="@(MacProjSupport)" DestinationFolder="$(OutputPath)gdal/share" SkipUnchangedFiles="true" />
 	</Target>
 
 	<!-- Ensure availability of Geoid file-->

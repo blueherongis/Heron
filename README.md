@@ -63,3 +63,5 @@ Non-GIS components
 Every build makes both the Windows version (`Heron/bin/<Configuration>/win`) and the Mac version (`Heron/bin/<Configuration>/mac`), on either operating system. A Release build also makes a Yak package in each folder if Rhino 8 is installed.
 
 To debug on a Mac, open the repository folder in VS Code with the C# extension and run **Rhino 8 - netcore**. It builds Heron, then starts Rhino 8 and Grasshopper with the Debug Mac version loaded.
+
+To upgrade GDAL, change the versions of the `GDAL.*` packages (Windows) and the `MaxRev.Gdal.*` packages (Mac) in `Heron/Heron.csproj` to the same GDAL release, then test on both.
