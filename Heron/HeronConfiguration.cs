@@ -222,6 +222,10 @@ namespace Heron
             var asseblyFolders = Grasshopper.Folders.AssemblyFolders.Where(x => x.ToString().IndexOf("Heron", StringComparison.OrdinalIgnoreCase) >= 0);    
             foreach (var folder in asseblyFolders)
             {
+                // Skip library folders that no longer exist, such as a renamed Debug folder in GrasshopperDeveloperSettings
+                if (!Directory.Exists(folder.Folder))
+                    continue;
+
                 var ghas = Directory.GetFiles(folder.Folder, "*.gha", SearchOption.AllDirectories);
                 foreach (var gha in ghas)
                 {
