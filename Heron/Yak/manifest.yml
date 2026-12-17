@@ -1,33 +1,55 @@
 ---
 name: Heron
-version: 0.5.1
+version: 0.5.3
 authors:
 - Brian Washburn; featuring K.Zhu, A.Heumann, C.Connock, N.Azel
 description: >
   Heron is an add-on which enables the import of GIS data from various sources into the Rhino/Grasshopper environment, located, scaled and cropped based on an Earth Anchor Point and a clipping polygon. It is an open source project at https://github.com/blueherongis/Heron
   
   
-  Heron v0.5.1 Release Notes
+  Heron v0.5.3 Release Notes
   
   
-  Heron is now compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
+  Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
+  
+  This release brings Heron to the Mac again: one Yak package for Windows and one for Mac (Apple silicon and Intel), both with GDAL 3.12.1.
   
 
   Added components
   
-  -None 
+  -Google 3D Tiles AOI Async: loads Google Photorealistic 3D Tiles in the background so Grasshopper stays responsive.  Tiles appear coarse-to-fine as they download, stay on screen while the AOI moves, and are re-used from memory when the AOI changes.  Includes a textured preview and bake with materials.
 
   
   Updated components
   
-  -Upgraded to GDAL 3.12.1 from 3.7.3
+  -Google 3D Tiles POI Async: rebuilt on the same engine as AOI Async, and "(Experimental)" removed from its name.
+
+  -Google 3D Tiles AOI, POI, AOI Async and POI Async:
+    -Tiles are imported with SharpGLTF and share one memory cache across all four components.
+    -Textured preview and bake with materials.
+    -Child tilesets and GLB tiles are downloaded in parallel, and downloads start while the tileset is still being walked.
+    -The root tileset is cached for each Rhino session to cut billable root requests, and child tilesets are cached on disk within a session.
+    -Downloaded tiles are cached on disk across sessions and follow Google's Cache-Control expiry.  With Run on, expired tiles are downloaded again; if that fails, the cached copy is used and Info says so.
+    -Info reports how many child tilesets failed to download.
+
+  -Google 3D Tiles AOI and AOI Async: the "Zoom" input is renamed "Level of Detail" to match the POI components.  Input order is unchanged, so existing definitions keep working.
+
+  -Mac: GDAL 3.12.1 now comes from the MaxRev.Gdal NuGet packages, with PROJ's support files included so coordinate transforms (e.g. EPSG:4326 to EPSG:6360) work.  Uses the macOS certificate store for GDAL web requests.
   
   
   Fixed bugs
   
-  -Allow spaces in the file path for egm08_25.gtx used in the custom vertical datum with Google 3D Tile components.
+  -"USGS Shaded Relief Only" pointed at the retired USGS Imagery Topo service and returned nothing.  It now uses the USGS Shaded Relief Only service.  Thanks to B.Craft.
 
-  -Update RESTTopo to use HeronLocation method instead of AssemblyLocation to avoid issues finding HeronAppSetting.json. 
+  -Google 3D Tiles: the vertical search range used to find tiles is converted to model units, so models in kilometers or miles no longer miss tiles.
+
+  -Google 3D Tiles: GDAL objects are no longer shared across download threads, which could crash Rhino with an ExecutionEngineException.
+
+  -Google 3D Tiles: tiles are imported in batch mode first to avoid re-entrant UI updates during a solve.
+
+  -Mac: fixed the GDAL folder name on Intel Macs (osx-x64).
+
+  -Windows: stale GDAL 3.7.2 libraries are no longer copied into the package.
 
 url: blueheronGIS@gmail.com
 icon: heron-icon.png
