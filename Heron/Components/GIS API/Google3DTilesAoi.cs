@@ -28,7 +28,6 @@ namespace Heron
     public class Google3DTilesAoi : HeronComponent, IGH_BakeAwareObject
     {
         // Progress tracking
-        private bool isDownloading = false;
         private int totalTiles = 0;
         private int downloadedTiles = 0;
         private long downloadedBytes = 0;
@@ -436,7 +435,7 @@ namespace Heron
 
                 if (plan.Count > 0)
                 {
-                    totalTiles = plan.Count; downloadedTiles = 0; downloadedBytes = 0; isDownloading = true;
+                    totalTiles = plan.Count; downloadedTiles = 0; downloadedBytes = 0;
                     Message = $"Downloading (0/{totalTiles})"; Grasshopper.Instances.RedrawCanvas();
                     var downloader = new TileDownloader(api, capBytes);
                     tileResults = downloader.Ensure(plan, download, out totalBytes, out skippedForCap);
@@ -483,7 +482,6 @@ namespace Heron
                     }
                 }
 
-                isDownloading = false;
                 if (meshes.Count > 0)
                 {
                     double totalMB = downloadedBytes / (1024.0 * 1024.0);
@@ -526,12 +524,12 @@ namespace Heron
             }
             catch (InvalidOperationException ex) when (ex.Message.Contains("EarthAnchor") || ex.Message.Contains("ActiveDoc"))
             {
-                isDownloading = false; Message = "Error: " + ex.Message; Grasshopper.Instances.RedrawCanvas(); AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                Message = "Error: " + ex.Message; Grasshopper.Instances.RedrawCanvas(); AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
                 SetOutputs(da, info.Concat(new[] { "Error: " + ex.Message }).ToList(), new List<string>(), new List<Mesh>(), new List<object>(), attribution);
             }
             catch (Exception ex)
             {
-                isDownloading = false; Message = "Error: " + ex.Message; Grasshopper.Instances.RedrawCanvas(); AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
+                Message = "Error: " + ex.Message; Grasshopper.Instances.RedrawCanvas(); AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
                 SetOutputs(da, info.Concat(new[] { ex.ToString() }).ToList(), new List<string>(), new List<Mesh>(), new List<object>(), attribution);
             }
         }
@@ -732,11 +730,11 @@ namespace Heron
             _preview.DrawWires(args, Attributes != null && Attributes.Selected);
         }
 
-        public bool IsBakeCapable => !_preview.IsEmpty;
+        public override bool IsBakeCapable => !_preview.IsEmpty;
 
-        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+        public override void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
 
-        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        public override void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
         {
             if (doc == null || obj_ids == null) return;
             _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);

@@ -46,7 +46,7 @@ namespace Heron
             DA.GetData<string>(0, ref view);
             viewportName = view;
             ///Get viewport boundary
-            Rhino.Display.RhinoView[] rvList = Rhino.RhinoDoc.ActiveDoc.Views.GetViewList(true, false);
+            Rhino.Display.RhinoView[] rvList = Rhino.RhinoDoc.ActiveDoc.Views.GetViewList(Rhino.Display.ViewTypeFilter.ModelStyleViews);
             Rhino.Display.RhinoView rv = Rhino.RhinoDoc.ActiveDoc.Views.Find(view, true);
 
             if (!rvList.Contains(rv))

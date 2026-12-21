@@ -976,9 +976,9 @@ namespace Heron
                     string URI = "https://raw.githubusercontent.com/blueherongis/Heron/master/HeronServiceEndpoints.json";
                     jsonString = wc.DownloadString(URI);
                 }
-                catch (System.Net.WebException e)
+                catch (System.Net.WebException)
                 {
-                    //throw e;
+                    //throw;
                 }
             }
 
@@ -1115,7 +1115,7 @@ namespace Heron
             //add tile range meta data to image comments
             //doesn't work for png, need to find a common ID between jpg and png
             //https://stackoverflow.com/questions/18820525/how-to-get-and-set-propertyitems-for-an-image/25162782#25162782
-            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
+            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
             newItem.Id = 40092;
             newItem.Type = 1;
             newItem.Value = Encoding.Unicode.GetBytes(comment);
@@ -1136,7 +1136,7 @@ namespace Heron
             //add tile range meta data to image comments
             //ID:40094 doesn't seem to work for png and 40092 only works for JPG
             //https://stackoverflow.com/questions/18820525/how-to-get-and-set-propertyitems-for-an-image/25162782#25162782
-            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
+            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
             newItem.Id = 40094;
             newItem.Type = 1;
             newItem.Value = Encoding.Unicode.GetBytes(comment);

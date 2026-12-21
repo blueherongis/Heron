@@ -163,7 +163,7 @@ namespace Heron.Utilities.Google3DTiles
                     var name = "G3DTile-" + Path.GetFileNameWithoutExtension(tex);
                     var m = new Material { Name = name, DiffuseColor = System.Drawing.Color.White };
                     m.SetBitmapTexture(tex);
-                    var rmat = Rhino.Render.RenderMaterial.CreateBasicMaterial(m);
+                    var rmat = Rhino.Render.RenderMaterial.CreateBasicMaterial(m, null);
                     if (rmat != null)
                     {
                         rmat.Name = name;
