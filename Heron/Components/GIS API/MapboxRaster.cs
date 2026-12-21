@@ -5,7 +5,7 @@ using System.Drawing;
 using System.Collections.Generic;
 using System.Windows.Forms;
 using System.Drawing.Imaging;
-using System.Net;
+using System.Net.Http;
 
 using Grasshopper;
 using Grasshopper.Kernel;
@@ -380,21 +380,19 @@ namespace Heron
 
                                 Bitmap tmpImage = new Bitmap(512, 512);
 
-                                System.Net.WebClient client = new System.Net.WebClient();
                                 if (run == true)
                                 {
                                     try
                                     {
-                                        client.DownloadFile(urlAuth, tileCacheLoc);
+                                        HeronHttp.DownloadTile(urlAuth, tileCacheLoc);
                                         tmpImage = new Bitmap(Image.FromFile(tileCacheLoc));
                                     }
-                                    catch (WebException e)
+                                    catch (HttpRequestException e)
                                     {
                                         using (Graphics tmp = Graphics.FromImage(tmpImage)) { tmp.Clear(Color.White); }
                                         AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, e.Message);
                                     }
                                 }
-                                client.Dispose();
 
 
                                 ///add tmp image to final

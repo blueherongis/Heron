@@ -282,10 +282,8 @@ namespace Heron
                                 {
                                     tileList.Add(new List<int> { zoom, y, x });
                                     string urlAuth = Convert.GetZoomURL(x, y, zoom, mbURLauth);
-                                    System.Net.WebClient client = new System.Net.WebClient();
-                                    client.DownloadFile(urlAuth, tileCahceLoc);
+                                    HeronHttp.DownloadTile(urlAuth, tileCahceLoc);
                                     Bitmap tmpImage = new Bitmap(Image.FromFile(tileCahceLoc));
-                                    client.Dispose();
 
                                     //add tmp image to final
                                     g.DrawImage(tmpImage, imgPosW * 512, imgPosH * 512);

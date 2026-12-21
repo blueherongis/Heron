@@ -227,9 +227,7 @@ namespace Heron
                         else
                         {
                             string urlAuth = Heron.Convert.GetZoomURL(x, y, zoom, mbURLauth);
-                            System.Net.WebClient client = new System.Net.WebClient();
-                            client.DownloadFile(urlAuth, tileCacheLoc);
-                            client.Dispose();
+                            HeronHttp.DownloadTile(urlAuth, tileCacheLoc);
 
                             ///https://gdal.org/development/rfc/rfc59.1_utilities_as_a_library.html
                             ///http://osgeo-org.1560.x6.nabble.com/gdal-dev-How-to-convert-shapefile-to-geojson-using-c-bindings-td5390953.html#a5391028
