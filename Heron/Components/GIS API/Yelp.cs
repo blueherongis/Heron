@@ -3,7 +3,6 @@ using GH_IO.Serialization;
 using Rhino.Geometry;
 using System;
 using System.IO;
-using System.Net;
 using System.Collections.Generic;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -307,19 +306,10 @@ namespace Heron
 
                 string limitedUrl = url + "&limit=" + limit + "&offset=" + offset;
 
-                var httpRequest = (HttpWebRequest)WebRequest.Create(limitedUrl);
-
-                httpRequest.Accept = "application/json";
-                httpRequest.Headers["Authorization"] = "Bearer " + ApiKey;
-
-                var httpResponse = (HttpWebResponse)httpRequest.GetResponse();
-                using (var streamReader = new StreamReader(httpResponse.GetResponseStream()))
-                {
-                    //Json = streamReader.ReadToEnd();
-                    ///Combine each json return into one
-                    JObject o2 = JObject.Parse(streamReader.ReadToEnd());
-                    o1.Merge(o2);
-                }
+                string json = HeronHttp.GetString(limitedUrl, null, ("Accept", "application/json"), ("Authorization", "Bearer " + ApiKey));
+                ///Combine each json return into one
+                JObject o2 = JObject.Parse(json);
+                o1.Merge(o2);
 
                 returns = returns - 50;
                 offset = offset + 50;

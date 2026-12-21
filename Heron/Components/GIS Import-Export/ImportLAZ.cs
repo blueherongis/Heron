@@ -7,7 +7,6 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
-using System.Net;
 using System.Text;
 
 namespace Heron
@@ -94,14 +93,10 @@ namespace Heron
 
             if (webSource)
             {
-                using (var webClient = new WebClient())
-                {
-                    string tempFile = Path.Combine(tempPath, Path.GetFileName(filename));
-                    if (File.Exists(tempFile)) File.Delete(tempFile);
-                    webClient.DownloadFile(new Uri(filename), tempFile);
-                    webClient.Dispose();
-                    lazReader.open_reader(tempFile, out compressed);
-                }
+                string tempFile = Path.Combine(tempPath, Path.GetFileName(filename));
+                if (File.Exists(tempFile)) File.Delete(tempFile);
+                HeronHttp.DownloadFile(filename, tempFile);
+                lazReader.open_reader(tempFile, out compressed);
             }
 
             else

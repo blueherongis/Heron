@@ -63,15 +63,7 @@ namespace Heron
             //get json from rest service
             string restquery = URL + "?f=pjson";
 
-            System.Net.HttpWebRequest req = System.Net.WebRequest.Create(restquery) as System.Net.HttpWebRequest;
-            string result = null;
-
-            using (System.Net.HttpWebResponse resp = req.GetResponse() as System.Net.HttpWebResponse)
-            {
-                System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream());
-                result = reader.ReadToEnd();
-                reader.Close();
-            }
+            string result = HeronHttp.GetString(restquery);
 
             //parse json into a description and list of layer values
             JObject j = JObject.Parse(result);

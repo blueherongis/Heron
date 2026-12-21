@@ -20,14 +20,15 @@ namespace Heron
 
         /// <summary>Text of a web page or service.</summary>
         /// <param name="timeoutSeconds">Time limit for the whole answer. Without it only the server's first response is limited, to 100 seconds.</param>
-        public static string GetString(string url, int? timeoutSeconds = null)
+        /// <param name="headers">Extra headers to send, for example an API key.</param>
+        public static string GetString(string url, int? timeoutSeconds = null, params (string Name, string Value)[] headers)
         {
             using (var cancel = new CancellationTokenSource())
             {
                 if (timeoutSeconds.HasValue) cancel.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds.Value));
                 var wait = timeoutSeconds.HasValue ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead;
 
-                using (var response = Send(url, wait, cancel.Token))
+                using (var response = Send(url, wait, cancel.Token, headers))
                 using (var reader = new StreamReader(response.Content.ReadAsStream()))
                     return reader.ReadToEnd();
             }
@@ -39,7 +40,18 @@ namespace Heron
             using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None))
             using (var stream = response.Content.ReadAsStream())
             using (var file = File.Create(filename))
-                stream.CopyTo(file);
+            {
+                try
+                {
+                    stream.CopyTo(file);
+                }
+                catch
+                {
+                    file.Dispose();
+                    File.Delete(filename); // do not leave part of a file behind
+                    throw;
+                }
+            }
         }
 
         /// <summary>
@@ -58,7 +70,7 @@ namespace Heron
                     return;
                 }
 
-                using (var response = Send(url, HttpCompletionOption.ResponseContentRead, CancellationToken.None, userAgent))
+                using (var response = Send(url, HttpCompletionOption.ResponseContentRead, CancellationToken.None, ("User-Agent", userAgent)))
                 using (var stream = response.Content.ReadAsStream())
                 using (var file = File.Create(filename))
                     stream.CopyTo(file);
@@ -69,11 +81,13 @@ namespace Heron
             }
         }
 
-        private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, string userAgent = null)
+        private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, params (string Name, string Value)[] headers)
         {
             using (var request = new HttpRequestMessage(HttpMethod.Get, url))
             {
-                if (!string.IsNullOrEmpty(userAgent)) request.Headers.TryAddWithoutValidation("User-Agent", userAgent);
+                foreach (var header in headers)
+                    if (!string.IsNullOrEmpty(header.Value)) request.Headers.TryAddWithoutValidation(header.Name, header.Value);
+
                 var response = _http.Send(request, wait, cancel);
                 try
                 {

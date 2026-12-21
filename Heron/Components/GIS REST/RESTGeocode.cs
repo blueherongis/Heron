@@ -112,22 +112,14 @@ namespace Heron
 
         public static string GetData(string qst)
         {
-            System.Net.HttpWebRequest req = System.Net.WebRequest.Create(qst) as System.Net.HttpWebRequest;
-            string result = null;
             try
             {
-                using (System.Net.HttpWebResponse resp = req.GetResponse() as System.Net.HttpWebResponse)
-                {
-                    System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream());
-                    result = reader.ReadToEnd();
-                    reader.Close();
-                }
+                return HeronHttp.GetString(qst);
             }
             catch
             {
                 return "Something went wrong getting data from the Service";
             }
-            return result;
         }
 
 
