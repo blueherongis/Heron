@@ -2,6 +2,7 @@ using System;
 using System.IO;
 using System.Net.Http;
 using System.Threading;
+using System.Threading.Tasks;
 
 namespace Heron
 {
@@ -12,11 +13,18 @@ namespace Heron
     {
         // One HttpClient for everything: it is made to be shared between threads and re-uses connections.
         // No cookies, so that one request cannot affect another.  The time limit is the default of 100 seconds.
-        private static readonly HttpClient _http = new HttpClient(new SocketsHttpHandler
+        private static readonly SocketsHttpHandler _handler = new SocketsHttpHandler
         {
             UseCookies = false,
             PooledConnectionLifetime = TimeSpan.FromMinutes(5)
-        });
+        };
+        private static readonly HttpClient _http = new HttpClient(_handler, false);
+
+        // For background downloads: no time limit, because large OSM searches can take minutes to start.
+        private static readonly HttpClient _httpNoLimit = new HttpClient(_handler, false) { Timeout = Timeout.InfiniteTimeSpan };
+
+        /// <summary>The name Heron gives to servers that ask for one.</summary>
+        public const string UserAgent = "heron (blueherongis@gmail.com)";
 
         /// <summary>Text of a web page or service.</summary>
         /// <param name="timeoutSeconds">Time limit for the whole answer. Without it only the server's first response is limited, to 100 seconds.</param>
@@ -78,6 +86,51 @@ namespace Heron
             catch (Exception e) when (!(e is HttpRequestException))
             {
                 throw new HttpRequestException(e.Message, e);
+            }
+        }
+
+        /// <summary>
+        /// Saves a web file to disk without making the caller wait, and without a time limit.
+        /// The file only appears, or replaces an older one, once all of it has arrived.
+        /// </summary>
+        /// <param name="progress">Called a few times a second, not on the UI thread, with the bytes so far and the total if the server gave it.</param>
+        public static async Task DownloadFileAsync(Uri url, string filename, Action<long, long?> progress, CancellationToken cancel)
+        {
+            string partFile = filename + "." + Guid.NewGuid().ToString("N") + ".part";
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                {
+                    request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+                    using (var response = await _httpNoLimit.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
+                    {
+                        response.EnsureSuccessStatusCode();
+                        long? total = response.Content.Headers.ContentLength;
+                        using (var stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false))
+                        using (var file = File.Create(partFile))
+                        {
+                            var buffer = new byte[81920];
+                            long received = 0;
+                            var sinceReport = System.Diagnostics.Stopwatch.StartNew();
+                            int read;
+                            while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cancel).ConfigureAwait(false)) > 0)
+                            {
+                                file.Write(buffer, 0, read);
+                                received += read;
+                                if (sinceReport.ElapsedMilliseconds < 250) continue;
+                                progress(received, total);
+                                sinceReport.Restart();
+                            }
+                            progress(received, total);
+                        }
+                    }
+                }
+                cancel.ThrowIfCancellationRequested();
+                File.Move(partFile, filename, true);
+            }
+            finally
+            {
+                if (File.Exists(partFile)) File.Delete(partFile);
             }
         }
 
