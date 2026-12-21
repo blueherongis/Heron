@@ -40,3 +40,8 @@ using System.Runtime.InteropServices;
 // [assembly: AssemblyVersion("1.0.*")]
 [assembly: AssemblyVersion(Heron.HeronVersion.AssemblyVer)]
 [assembly: AssemblyFileVersion(Heron.HeronVersion.AssemblyFileVer)]
+
+// GenerateAssemblyInfo is off, so .NET does not add this itself. Without it every Windows call gets warning CA1416.
+#if WINDOWS
+[assembly: System.Runtime.Versioning.SupportedOSPlatform("windows7.0")]
+#endif

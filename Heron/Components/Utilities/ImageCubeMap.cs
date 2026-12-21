@@ -190,8 +190,8 @@ namespace Heron
 
 
 
-        static camera saveCam;
-        struct camera
+        static CameraState saveCam;
+        struct CameraState
         {
             public Point3d location;
             public Point3d target;
@@ -202,9 +202,9 @@ namespace Heron
             public DisplayModeDescription displayMode;
         }
 
-        camera camFromVP(Rhino.Display.RhinoViewport vp)
+        CameraState camFromVP(Rhino.Display.RhinoViewport vp)
         {
-            camera c = new camera();
+            CameraState c = new CameraState();
             c.location = vp.CameraLocation;
             c.target = vp.CameraTarget;
             c.up = vp.CameraUp;
@@ -215,7 +215,7 @@ namespace Heron
             return c;
         }
 
-        void setCamera(camera c, Rhino.Display.RhinoViewport vp)
+        void setCamera(CameraState c, Rhino.Display.RhinoViewport vp)
         {
             if (c.parallel)
             {

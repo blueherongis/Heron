@@ -5,10 +5,8 @@ using Grasshopper.Kernel.Types;
 using Newtonsoft.Json.Linq;
 using Rhino.Geometry;
 using System;
-using System.ComponentModel;
 using System.Drawing;
 using System.IO;
-using System.Net;
 using System.Windows.Forms;
 
 namespace Heron
@@ -24,6 +22,7 @@ namespace Heron
                 "Use a search term to filter results and increase speed. ",
                "GIS REST")
         {
+            downloads = new BackgroundDownloads(this, ShowProgress, DownloadsFinished);
         }
 
         /// <summary>
@@ -182,69 +181,54 @@ namespace Heron
             }
 
 
-            if (run && !done)
+            string osmFile = Path.Combine(folderPath, prefix + ".osm");
+
+            if (run && !downloads.Done)
             {
                 Message = "Connecting with server...";
-                ///Allow async download of OSM files
-                ///https://docs.microsoft.com/en-us/dotnet/api/system.net.webclient.downloadfilecompleted?view=net-6.0
-                using (var webClient = new WebClient())
-                {
-                    webClient.Headers.Add("User-Agent", "heron (blueherongis@gmail.com)");
-                    webClient.DownloadFileCompleted += new AsyncCompletedEventHandler(DownloadCompleted);
-                    webClient.DownloadProgressChanged += new DownloadProgressChangedEventHandler(ProgressChanged);
-                    webClient.DownloadFileAsync(new Uri(oQ), Path.Combine(folderPath, prefix + ".osm"));
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, webClient.Headers.ToString());
-                    if (webClient.IsBusy)
-                    {
-                        //Message = "Busy";
-                    }
-                }
+                downloads.Start(oQ, osmFile);
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "User-Agent: " + HeronHttp.UserAgent);
             }
-
-            osmList.Append(new GH_String(Path.Combine(folderPath, prefix + ".osm")));
 
             ///Populate outputs
-            if (done)
+            if (downloads.Done && downloads.IsSaved(osmFile))
             {
-                DA.SetDataTree(0, osmList);
+                osmList.Append(new GH_String(osmFile));
             }
-            else { DA.SetDataTree(0, new GH_Structure<GH_String>()); }
-            done = false;
+            DA.SetDataTree(0, osmList);
         }
 
 
-        private bool done = false;
+        private readonly BackgroundDownloads downloads;
         private string lastSize = String.Empty;
-        private void ProgressChanged(object sender, DownloadProgressChangedEventArgs e)
+
+        protected override void BeforeSolveInstance()
         {
-            string s = ConvertSize.ToSize(e.BytesReceived, ConvertSize.SizeUnits.MB);
+            base.BeforeSolveInstance();
+            downloads.BeforeSolution();
+        }
+
+        protected override void AfterSolveInstance()
+        {
+            downloads.AfterSolution();
+            base.AfterSolveInstance();
+        }
+
+        private void ShowProgress(long received, long? total)
+        {
+            string s = ConvertSize.ToSize(received, ConvertSize.SizeUnits.MB);
             if (lastSize != s)
             {
                 Message = "Downloading file (" + s + " MB)";
-                //Grasshopper.Instances.RedrawCanvas();
+                Grasshopper.Instances.RedrawCanvas();
                 lastSize = s;
             }
         }
 
-        public void DownloadCompleted(object sender, AsyncCompletedEventArgs e)
+        private void DownloadsFinished()
         {
-            if (e.Cancelled)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "File download cancelled.");
-            }
-
-            if (e.Error != null)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Error.ToString());
-            }
-
-            Message = "Downloaded " + lastSize + " MB OSM file";
-            done = true;
-            lastSize = String.Empty;
-            System.Threading.Thread.Sleep(100);
-            Grasshopper.Instances.RedrawCanvas();
-            ExpireSolution(true);
             Message = OSMSource;
+            lastSize = String.Empty;
         }
 
         ////////////////////////////

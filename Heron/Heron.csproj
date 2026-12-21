@@ -32,6 +32,11 @@
 		<UseWindowsForms>true</UseWindowsForms>
 	</PropertyGroup>
 
+	<!-- System.Drawing is marked as Windows only, but Rhino for Mac has its own version of it -->
+	<PropertyGroup Condition="'$(TargetFramework)' == 'net8.0'">
+		<NoWarn>$(NoWarn);CA1416</NoWarn>
+	</PropertyGroup>
+
 	<!-- Reference WinForms for .NET 7.0 on macOS -->
 	<ItemGroup Condition="!($(TargetFramework.Contains('-windows')) or $(TargetFramework.StartsWith('net4')))">
 		<!-- Rhino 8.11 and later you can use this -->

@@ -767,49 +767,15 @@ namespace Heron
 
         public static string HttpToJson(string URL)
         {
-            //need to update for https issues
-            //GH forum issue: https://www.grasshopper3d.com/group/heron/forum/topics/discover-rest-data-sources?commentId=2985220%3AComment%3A1945956&xg_source=msg_com_gr_forum
-            //solution found here: https://stackoverflow.com/questions/2859790/the-request-was-aborted-could-not-create-ssl-tls-secure-channel
-            //add these two lines of code
-            System.Net.ServicePointManager.Expect100Continue = true;
-            System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
-
-            //get json from rest service
-            System.Net.HttpWebRequest req = System.Net.WebRequest.Create(URL) as System.Net.HttpWebRequest;
-            string result = null;
-
-            using (System.Net.HttpWebResponse resp = req.GetResponse() as System.Net.HttpWebResponse)
-            {
-                System.IO.StreamReader reader = new System.IO.StreamReader(resp.GetResponseStream());
-                result = reader.ReadToEnd();
-                reader.Close();
-            }
-
-            return result;
+            return HeronHttp.GetString(URL);
         }
 
+        ///Returns an empty string if the download worked, otherwise the reason it did not
         public static string DownloadHttpImage(string URL, string filename)
         {
-            System.Net.ServicePointManager.Expect100Continue = true;
-            System.Net.ServicePointManager.SecurityProtocol = System.Net.SecurityProtocolType.Tls12;
-
-            System.Net.HttpWebRequest request = null;
-            System.Net.HttpWebResponse response = null;
-            request = (System.Net.HttpWebRequest)System.Net.HttpWebRequest.Create(URL);
-            //request.Timeout = 30000;
             try
             {
-                response = (System.Net.HttpWebResponse)request.GetResponse();
-
-                using (var file = File.OpenWrite(filename))
-                using (Stream stream = response.GetResponseStream())
-                {
-                    if (stream == null)
-                    {
-                        return "No response from the server.";
-                    }
-                    else { stream.CopyTo(file); }
-                }
+                HeronHttp.DownloadFile(URL, filename);
             }
             catch (Exception e)
             {
@@ -947,42 +913,34 @@ namespace Heron
         }
 
 
-        ///Override WebClient to allow timeout
-        ///https://www.arclab.com/en/kb/csharp/download-file-from-internet-to-string-or-file.html
-        public class WebClientWithTimeout : WebClient
-        {
-            protected override WebRequest GetWebRequest(Uri address)
-            {
-                WebRequest wr = base.GetWebRequest(address);
-                wr.Timeout = 5000; // timeout in milliseconds (ms)
-                return wr;
-            }
-        }
+        private static readonly object _endpointsLock = new object();
+        private static string _endpoints;
+        private static DateTime _nextEndpointsTry = DateTime.MinValue;
 
         ///Get list of mapping service Endpoints
+        ///Every map and REST component asks for this several times when it is created, so it is only downloaded once per Rhino session
         public static string GetEnpoints()
         {
-            //string jsonString = string.Empty;
-            ///Get embeded endpoints if there are issues loading from the web
-            string jsonString = System.Text.Encoding.Default.GetString(Properties.Resources.HeronServiceEndpoints);
-
-            using (WebClient wc = new WebClientWithTimeout())
+            lock (_endpointsLock)
             {
-                try
+                if (_endpoints == null && DateTime.UtcNow >= _nextEndpointsTry)
                 {
-                    ///https://www.aspsnippets.com/Articles/Net-WebClient-Could-not-create-SSLTLS-secure-channel.aspx
-                    ServicePointManager.Expect100Continue = true;
-                    ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12;
-                    string URI = "https://raw.githubusercontent.com/blueherongis/Heron/master/HeronServiceEndpoints.json";
-                    jsonString = wc.DownloadString(URI);
+                    try
+                    {
+                        string json = HeronHttp.GetString("https://raw.githubusercontent.com/blueherongis/Heron/master/HeronServiceEndpoints.json", 5);
+                        Newtonsoft.Json.Linq.JObject.Parse(json); ///Only keep it if it is readable, a sign-in page for example is not
+                        _endpoints = json;
+                    }
+                    catch (Exception)
+                    {
+                        ///Wait a minute before trying again, otherwise every new component would be slow when there is no internet
+                        _nextEndpointsTry = DateTime.UtcNow.AddMinutes(1);
+                    }
                 }
-                catch (System.Net.WebException e)
-                {
-                    //throw e;
-                }
-            }
 
-            return jsonString;
+                ///Use the embedded endpoints if there are issues loading from the web
+                return _endpoints ?? System.Text.Encoding.Default.GetString(Properties.Resources.HeronServiceEndpoints);
+            }
         }
 
 
@@ -1115,7 +1073,7 @@ namespace Heron
             //add tile range meta data to image comments
             //doesn't work for png, need to find a common ID between jpg and png
             //https://stackoverflow.com/questions/18820525/how-to-get-and-set-propertyitems-for-an-image/25162782#25162782
-            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
+            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
             newItem.Id = 40092;
             newItem.Type = 1;
             newItem.Value = Encoding.Unicode.GetBytes(comment);
@@ -1136,7 +1094,7 @@ namespace Heron
             //add tile range meta data to image comments
             //ID:40094 doesn't seem to work for png and 40092 only works for JPG
             //https://stackoverflow.com/questions/18820525/how-to-get-and-set-propertyitems-for-an-image/25162782#25162782
-            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.Serialization.FormatterServices.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
+            var newItem = (System.Drawing.Imaging.PropertyItem)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(System.Drawing.Imaging.PropertyItem));
             newItem.Id = 40094;
             newItem.Type = 1;
             newItem.Value = Encoding.Unicode.GetBytes(comment);

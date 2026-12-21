@@ -12,7 +12,6 @@ using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
-using og = OSGeo.OSR;
 
 namespace Heron.Utilities.Google3DTiles
 {

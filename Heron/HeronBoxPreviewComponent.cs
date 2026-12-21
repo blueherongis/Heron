@@ -22,7 +22,6 @@ namespace Heron
     public abstract class HeronBoxPreviewComponent : HeronComponent
     {
         private List<HeronBoxPreviewItem> _previewItems;
-        private BoundingBox _box;
 
         public HeronBoxPreviewComponent(string name, string nickName, string description, string subCategory) : base(name, nickName, description, subCategory)
         {

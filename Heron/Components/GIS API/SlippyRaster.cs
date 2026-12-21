@@ -3,7 +3,7 @@ using System.IO;
 using System.Linq;
 using System.Drawing;
 using System.Collections.Generic;
-using System.Net;
+using System.Net.Http;
 using System.Windows.Forms;
 
 using Grasshopper.Kernel;
@@ -313,24 +313,19 @@ namespace Heron
                                 string urlAuth = Convert.GetZoomURL(x, y, zoom, slippyURL);
 
                                 Bitmap tmpImage = new Bitmap(256, 256);
-                                System.Net.WebClient client = new System.Net.WebClient();
-
-                                ///Insert header if required
-                                client.Headers.Add("user-agent", userAgent);
                                 if (run == true)
                                 {
                                     try
                                     {
-                                        client.DownloadFile(urlAuth, tileCacheLoc);
+                                        HeronHttp.DownloadTile(urlAuth, tileCacheLoc, userAgent);
                                         tmpImage = new Bitmap(Image.FromFile(tileCacheLoc));
                                     }
-                                    catch (WebException e)
+                                    catch (HttpRequestException e)
                                     {
                                         using (Graphics tmp = Graphics.FromImage(tmpImage)) { tmp.Clear(Color.White); }
                                         AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, e.Message);
                                     }
                                 }
-                                client.Dispose();
 
                                 ///Add tmp image to final
                                 g.DrawImage(tmpImage, imgPosW * 256, imgPosH * 256);

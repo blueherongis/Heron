@@ -1149,11 +1149,11 @@ namespace Heron
             _preview.DrawWires(args, Attributes != null && Attributes.Selected);
         }
 
-        public bool IsBakeCapable => !_preview.IsEmpty;
+        public override bool IsBakeCapable => !_preview.IsEmpty;
 
-        public void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
+        public override void BakeGeometry(RhinoDoc doc, List<Guid> obj_ids) => BakeGeometry(doc, null, obj_ids);
 
-        public void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
+        public override void BakeGeometry(RhinoDoc doc, ObjectAttributes att, List<Guid> obj_ids)
         {
             if (doc == null || obj_ids == null) return;
             _preview.Bake(doc, att ?? doc.CreateDefaultAttributes(), obj_ids);

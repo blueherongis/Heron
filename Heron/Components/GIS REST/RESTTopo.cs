@@ -13,8 +13,6 @@ using Rhino.Geometry;
 
 using Newtonsoft.Json.Linq;
 using System.Threading.Tasks;
-using System.ComponentModel;
-using System.Net;
 using System.Net.Http;
 
 using OSGeo.OSR;
@@ -39,6 +37,7 @@ namespace Heron
                 "and North American coverage from the U.S. Geological Survey 3D Elevation Program (USGS 3DEP). Sources are opentopography.org, gmrt.org and elevation.nationalmap.gov.",
                "GIS REST")
         {
+            downloads = new BackgroundDownloads(this, ShowProgress, DownloadsFinished);
         }
 
         /// <summary>
@@ -196,63 +195,58 @@ namespace Heron
                     demQuery.Append(new GH_String(tQ), path);
                 }
 
-                demList.Append(new GH_String(Path.Combine(folderPath, prefix + "_" + i + ".tif")), path);
+                string demFile = Path.Combine(folderPath, prefix + "_" + i + ".tif");
 
-                if (run && !done)
+                if (run && !downloads.Done)
                 {
                     Message = "Connecting with server...";
-                    ///Allow async download of topo files
-                    ///https://docs.microsoft.com/en-us/dotnet/api/system.net.webclient.downloadfilecompleted?view=net-6.0
-                    using (var webClient = new WebClient())
-                    {
-                        webClient.Headers.Add("User-Agent", "heron (blueherongis@gmail.com)");
-                        webClient.DownloadFileCompleted += new AsyncCompletedEventHandler(DownloadCompleted);
-                        webClient.DownloadProgressChanged += new DownloadProgressChangedEventHandler(ProgressChanged);
-                        webClient.DownloadFileAsync(new Uri(tQ), Path.Combine(folderPath, prefix + "_" + i + ".tif"));
-                        webClient.Dispose();
-                    }
+                    downloads.Start(tQ, demFile);
+                }
+
+                if (downloads.Done && downloads.IsSaved(demFile))
+                {
+                    demList.Append(new GH_String(demFile), path);
                 }
             }
             
             ///Populate outputs
-            if (done) 
-            { 
-                DA.SetDataTree(0, demList); 
-            }
-            else { DA.SetDataTree(0, new GH_Structure<GH_String>()); }
+            DA.SetDataTree(0, demList);
             DA.SetDataTree(1, demQuery);
-            done = false;
         }
 
-        public bool done = false;
+        private readonly BackgroundDownloads downloads;
+        private string lastProgress = String.Empty;
         public bool custom = false; 
-        private void ProgressChanged(object sender, DownloadProgressChangedEventArgs e)
+
+        protected override void BeforeSolveInstance()
         {
-            if (e.ProgressPercentage.ToString().EndsWith("0"))
+            base.BeforeSolveInstance();
+            downloads.BeforeSolution();
+        }
+
+        protected override void AfterSolveInstance()
+        {
+            downloads.AfterSolution();
+            base.AfterSolveInstance();
+        }
+
+        private void ShowProgress(long received, long? total)
+        {
+            ///Steps of 10%, if the server says how large the file is
+            string s = "Downloading file...";
+            if (total > 0) { s = s + (received * 10 / total.Value * 10) + "%"; }
+            if (lastProgress != s)
             {
-                Message = "Downloading file..." + e.ProgressPercentage.ToString() + "%";
-                Grasshopper.Instances.RedrawCanvas();            
+                Message = s;
+                Grasshopper.Instances.RedrawCanvas();
+                lastProgress = s;
             }
         }
 
-        public void DownloadCompleted(object sender, AsyncCompletedEventArgs e)
+        private void DownloadsFinished()
         {
-            if (e.Cancelled)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "File download cancelled.");
-            }
-
-            if (e.Error != null)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Error.ToString());
-            }
-
-            Message = "Downloaded";
-            done = true;
-            System.Threading.Thread.Sleep(100);
             Message = topoSource;
-            Grasshopper.Instances.RedrawCanvas();
-            ExpireSolution(true);
+            lastProgress = String.Empty;
         }
 
         ////////////////////////////
