@@ -107,7 +107,7 @@ namespace Heron
             //AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, HeronConfig.OpenTopographyAPIKey);
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             ///Set transform from input spatial reference to Heron spatial reference
             ///TODO: verify the userSRS is valid

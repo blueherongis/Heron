@@ -106,7 +106,7 @@ namespace Heron
             DA.GetData<bool>("Export", ref export);
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.SetConfigOption("OGR_SKIP", "KML");
 
             string driverType = drvType;

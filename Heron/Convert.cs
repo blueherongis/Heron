@@ -78,7 +78,7 @@ namespace Heron
             ///TODO: translate or scale GCS (decimal degrees) to something like a Projectected Coordinate System.  Need to go dd to xy
 
             ///Gdal setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
 
             ///transform rhino EAP from rhinoSRS to userSRS
             double eapLat = EarthAnchorPoint.EarthBasepointLatitude;
@@ -161,7 +161,7 @@ namespace Heron
         public static Transform GetUserSRSToHeronSRSTransform(OSGeo.OSR.SpatialReference userSRS)
         {
             ///Gdal setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
 
             ///transform rhino EAP from rhinoSRS to userSRS
             Plane eapPlane = EarthAnchorPoint.GetEarthAnchorPlane(out Vector3d eapNorth);

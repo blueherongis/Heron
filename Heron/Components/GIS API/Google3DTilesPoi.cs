@@ -160,7 +160,7 @@ namespace Heron
             double modelTol = doc != null ? doc.ModelAbsoluteTolerance : 0.01;
 
             // Set up GDAL/OGR
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.

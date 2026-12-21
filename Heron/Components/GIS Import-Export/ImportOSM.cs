@@ -79,8 +79,7 @@ namespace Heron
             Transform xformFromMetric = new Transform(scaleFromMetric);
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             ///Set transform from input spatial reference to Heron spatial reference
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");

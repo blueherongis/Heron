@@ -81,7 +81,7 @@ namespace Heron
                 if (!string.IsNullOrEmpty(address) && (address.StartsWith("EPSG:", StringComparison.OrdinalIgnoreCase) || address.StartsWith("epsg:", StringComparison.OrdinalIgnoreCase)))
                 {
                     // GDAL setup
-                    Heron.GdalConfiguration.ConfigureOgr();
+                    if (!Heron.GdalConfiguration.Configure(this)) return;
 
                     // Parse EPSG code from Point of Interest input
                     string[] parts = address.Split(':');

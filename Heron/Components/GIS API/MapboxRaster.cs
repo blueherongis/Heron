@@ -136,8 +136,7 @@ namespace Heron
             /*
             ///Save for later development of warping
             ///Setup for warping
-            Heron.GdalConfiguration.ConfigureGdal();
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             OSGeo.OSR.SpatialReference userSRS = new OSGeo.OSR.SpatialReference("");
             userSRS.SetFromUserInput("WGS84");

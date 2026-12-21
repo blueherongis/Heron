@@ -272,7 +272,7 @@ namespace Heron
             }
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
             OSGeo.OGR.Ogr.RegisterAll();
 
             ///Set transform from input spatial reference to Rhino spatial reference

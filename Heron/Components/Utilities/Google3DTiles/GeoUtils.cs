@@ -33,7 +33,7 @@ namespace Heron.Utilities.Google3DTiles
         public static bool SetSpatialReferences()
         {
             // Ensure GDAL is configured
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
 
             _wgsEcefSrs = new SpatialReference("");
             _wgsEcefSrs.ImportFromEPSG(4978); // WGS 84 ECEF

@@ -98,7 +98,7 @@ namespace Heron.Components.GIS_Import_Export
             if (!string.IsNullOrEmpty(pcSRS))
             {
                 ///GDAL setup
-                Heron.GdalConfiguration.ConfigureOgr();
+                if (!Heron.GdalConfiguration.Configure(this)) return;
                 // Validate SRS string if necessary
                 if (string.Equals(pcSRS, "HeronSRS", StringComparison.OrdinalIgnoreCase)) pcSRS = HeronSRS.Instance.SRS;
                 OSGeo.OSR.SpatialReference sourceSRS = new OSGeo.OSR.SpatialReference("");

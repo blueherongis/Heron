@@ -60,9 +60,8 @@ namespace Heron.Components.GIS_Tools
 
             ///GDAL setup
             //Heron.GdalConfiguration.ConfigureOgr();
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.OGR.Ogr.RegisterAll();
-            Heron.GdalConfiguration.ConfigureGdal();
             OSGeo.GDAL.Gdal.AllRegister();
 
             ///Use WGS84 spatial reference

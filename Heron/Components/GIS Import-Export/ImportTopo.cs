@@ -42,7 +42,7 @@ namespace Heron
             List<string> IMG_files = new List<string>();
             DA.GetDataList<string>(1, IMG_files);
 
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
             /// Allow stitching of multiple topo raster files to avoid gaps between

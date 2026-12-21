@@ -28,11 +28,14 @@
  *****************************************************************************/
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Linq;
+using Grasshopper.Kernel;
 using Gdal = OSGeo.GDAL.Gdal;
 using Ogr = OSGeo.OGR.Ogr;
 
@@ -40,146 +43,224 @@ namespace Heron
 {
     public static partial class GdalConfiguration
     {
-        private static volatile bool _configuredOgr;
-        private static volatile bool _configuredGdal;
+        private static volatile bool _configured;
         private static volatile bool _usable;
 
-        [DllImport("kernel32", CharSet = CharSet.Auto, SetLastError = true)]
-        static extern bool SetDefaultDllDirectories(uint directoryFlags);
-        //               LOAD_LIBRARY_SEARCH_DEFAULT_DIRS
-        private const uint DllSearchFlags = 0x00001000;
+        /// <summary>
+        /// The GDAL C# wrappers. Each one imports from its own native library.
+        /// </summary>
+        private static readonly string[] _wrappers = { "gdal_wrap", "gdalconst_wrap", "ogr_wrap", "osr_wrap" };
 
-        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        static extern bool AddDllDirectory(string lpPathName);
-        
+        /// <summary>
+        /// GDAL and the libraries it depends on (Windows), ordered so that a library comes after the ones it needs.
+        /// The C++ runtime is left out on purpose, Rhino has already loaded it.
+        /// </summary>
+        private static readonly string[] _coreLibraries =
+        {
+            "zlib*.dll", "zstd*.dll", "iconv*.dll", "libexpat*.dll", "libcrypto*.dll", "libssl*.dll", "libcurl*.dll",
+            "libpng*.dll", "tiff*.dll", "sqlite3*.dll", "proj*.dll", "geos.dll", "geos_c.dll", "libxml2*.dll",
+            "freexl*.dll", "spatialite*.dll", "pcre*.dll", "openjp2*.dll", "xerces*.dll", "libpq*.dll", "libmysql*.dll", "gdal.dll"
+        };
+
         /// <summary>
         /// Construction of Gdal/Ogr
         /// </summary>
         static GdalConfiguration()
         {
-            string executingDirectory = null, gdalPath = null, nativePath = null;
+            string executingDirectory = null;
 
             try
             {
                 executingDirectory = HeronLocation.GetHeronFolder();
-
-                if (!IsWindows)
-                {
-                    //const string notSet = "_Not_set_";
-                    //string tmp = Gdal.GetConfigOption("GDAL_DATA", notSet);
-
-                    if (string.IsNullOrEmpty(executingDirectory))
-                        throw new InvalidOperationException("cannot get executing directory");
-
-                    string osxPlatform = "";
-                    var arch = RuntimeInformation.ProcessArchitecture;
-                    var isOSX = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-                    if (arch == Architecture.X64 && isOSX == true) { osxPlatform = "osx-x64"; }
-                    if (arch == Architecture.Arm64 && isOSX == true) { osxPlatform = "osx-arm64"; }
-
-                    gdalPath = Path.Combine(executingDirectory, "gdal");
-                    nativePath = Path.Combine(gdalPath, osxPlatform);
-                    if (!Directory.Exists(nativePath))
-                        throw new DirectoryNotFoundException($"GDAL native directory not found at '{nativePath}'");
-
-                    // There is no AddDllDirectory on the Mac, so tell .NET where the GDAL wrappers are.
-                    // The other libraries are found by the wrappers themselves since they are all in the same folder.
-                    NativeLibrary.SetDllImportResolver(typeof(Gdal).Assembly, (name, assembly, searchPath) =>
-                    {
-                        string library = Path.Combine(nativePath, "lib" + name + ".dylib");
-                        return File.Exists(library) ? NativeLibrary.Load(library) : IntPtr.Zero;
-                    });
-
-                    // Set the additional GDAL environment variables.
-                    // TODO: Look into wrapping paths in quotes in case there are spaces in the path.
-                    string gdalDataMac = Path.Combine(gdalPath, "data");
-                    Environment.SetEnvironmentVariable("GDAL_DATA", gdalDataMac);
-                    Gdal.SetConfigOption("GDAL_DATA", gdalDataMac);
-
-                    string driverPathMac = Path.Combine(nativePath);//, "plugins");
-                    Environment.SetEnvironmentVariable("GDAL_DRIVER_PATH", driverPathMac);
-                    Gdal.SetConfigOption("GDAL_DRIVER_PATH", driverPathMac);
-
-                    Environment.SetEnvironmentVariable("GEOTIFF_CSV", gdalDataMac);
-                    Gdal.SetConfigOption("GEOTIFF_CSV", gdalDataMac);
-
-                    string projSharePathMac = Path.Combine(gdalPath, "share");
-                    Environment.SetEnvironmentVariable("PROJ_LIB", projSharePathMac);
-                    Gdal.SetConfigOption("PROJ_LIB", projSharePathMac);
-                    OSGeo.OSR.Osr.SetPROJSearchPaths(new[] { projSharePathMac });
-
-                    string certificateFileMac = "/etc/ssl/cert.pem"; // comes with macOS
-                    Gdal.SetConfigOption("GDAL_CURL_CA_BUNDLE", certificateFileMac);
-
-                    ///Custom configuration options
-                    OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
-                    ///To be backwards compatible with the way Heron uses coordinate order
-                    OSGeo.GDAL.Gdal.SetConfigOption("OSR_DEFAULT_AXIS_MAPPING_STRATEGY", "TRADITIONAL_GIS_ORDER"); //or use AUTHORITY_COMPLIANT
-                    OSGeo.GDAL.Gdal.SetConfigOption("SHAPE_RESTORE_SHX", "YES");
-
-                    _usable = true;// tmp != notSet;
-                    return;
-                }
-
-                if (string.IsNullOrEmpty(executingDirectory))
-                    throw new InvalidOperationException("cannot get executing directory");
-
-
-                // modify search place and order
-                SetDefaultDllDirectories(DllSearchFlags);
-
-                gdalPath = Path.Combine(executingDirectory, "gdal");
-                nativePath = Path.Combine(gdalPath, GetPlatform());
-                if (!Directory.Exists(nativePath))
-                    throw new DirectoryNotFoundException($"GDAL native directory not found at '{nativePath}'");
-                if (!File.Exists(Path.Combine(nativePath, "gdal_wrap.dll")))
-                    throw new FileNotFoundException(
-                        $"GDAL native wrapper file not found at '{Path.Combine(nativePath, "gdal_wrap.dll")}'");
-
-                // Add directories
-                AddDllDirectory(nativePath);
-                AddDllDirectory(Path.Combine(nativePath, "plugins"));
-
-                // Set the additional GDAL environment variables.
-                string gdalData = Path.Combine(gdalPath, "data");
-                Environment.SetEnvironmentVariable("GDAL_DATA", gdalData);
-                Gdal.SetConfigOption("GDAL_DATA", gdalData);
-
-                string driverPath = Path.Combine(nativePath, "plugins");
-                Environment.SetEnvironmentVariable("GDAL_DRIVER_PATH", driverPath);
-                Gdal.SetConfigOption("GDAL_DRIVER_PATH", driverPath);
-
-                Environment.SetEnvironmentVariable("GEOTIFF_CSV", gdalData);
-                Gdal.SetConfigOption("GEOTIFF_CSV", gdalData);
-
-                string projSharePath = Path.Combine(gdalPath, "share");
-                Environment.SetEnvironmentVariable("PROJ_LIB", projSharePath);
-                Gdal.SetConfigOption("PROJ_LIB", projSharePath);
-                OSGeo.OSR.Osr.SetPROJSearchPaths(new[] { projSharePath });
-				
-				string certificateFile = Path.Combine(gdalPath, "curl-ca-bundle.crt");
-                Gdal.SetConfigOption("GDAL_CURL_CA_BUNDLE", certificateFile);
-
-                ///Custom configuration options
-                OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
-                ///To be backwards compatible with the way Heron uses coordinate order
-                OSGeo.GDAL.Gdal.SetConfigOption("OSR_DEFAULT_AXIS_MAPPING_STRATEGY", "TRADITIONAL_GIS_ORDER"); //or use AUTHORITY_COMPLIANT
-                OSGeo.GDAL.Gdal.SetConfigOption("SHAPE_RESTORE_SHX", "YES");
-
+                Setup(executingDirectory);
                 _usable = true;
             }
             catch (Exception e)
             {
-                _usable = false;
+                // A TypeInitializationException says nothing useful, the cause is inside it
+                SetupError = "GDAL setup failed: " + e.GetBaseException().Message;
+                string conflict = e.GetBaseException() is DllNotFoundException ? FindConflictingLibrary(executingDirectory) : null;
+                if (conflict != null)
+                    SetupError += $" Another plugin has already loaded its own copy of {Path.GetFileName(conflict)} from '{conflict}'."
+                        + " Restart Rhino and run a Heron component before that plugin.";
                 Trace.WriteLine(e, "error");
                 Trace.WriteLine($"Executing directory: {executingDirectory}", "error");
-                Trace.WriteLine($"gdal directory: {gdalPath}", "error");
-                Trace.WriteLine($"native directory: {nativePath}", "error");
-
-                //throw;
             }
         }
+
+        /// <summary>
+        /// Loads the native libraries and sets the GDAL options.  Throws with a readable message if something is missing.
+        /// </summary>
+        /// <remarks>
+        /// Nothing may call into Gdal/Ogr/Osr until the native libraries have loaded.  If the first call fails,
+        /// .NET reports "The type initializer for 'OSGeo.GDAL.GdalPINVOKE' threw an exception" until Rhino is restarted.
+        /// This is not part of the static constructor so that a missing GDAL C# assembly is caught there too.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void Setup(string heronFolder)
+        {
+            if (string.IsNullOrEmpty(heronFolder))
+                throw new InvalidOperationException("the folder Heron is installed in was not found.");
+
+            string gdalPath = Path.Combine(heronFolder, "gdal");
+            string nativePath = Path.Combine(gdalPath, GetNativeFolderName());
+            if (!Directory.Exists(nativePath))
+                throw new DirectoryNotFoundException($"native library folder not found at '{nativePath}'.");
+
+            foreach (string wrapper in _wrappers)
+            {
+                string wrapperPath = GetWrapperPath(nativePath, wrapper);
+                if (!File.Exists(wrapperPath))
+                    throw new FileNotFoundException($"{Path.GetFileName(wrapperPath)} not found at '{wrapperPath}'.");
+            }
+
+            string pluginsPath = Path.Combine(nativePath, "plugins");
+            if (IsWindows) PreloadWindowsLibraries(nativePath, pluginsPath);
+
+            // Load the wrappers here rather than on first use, to get the real error if one of their dependencies is missing.
+            // On the Mac the wrappers find the other libraries themselves since they are all in the same folder.
+            foreach (string wrapper in _wrappers)
+                NativeLibrary.Load(GetWrapperPath(nativePath, wrapper));
+
+            // Windows has four GDAL C# assemblies, the Mac has one
+            var assemblies = new[] { typeof(Gdal).Assembly, typeof(OSGeo.GDAL.GdalConst).Assembly, typeof(Ogr).Assembly, typeof(OSGeo.OSR.Osr).Assembly };
+            foreach (Assembly gdalAssembly in assemblies.Distinct())
+                NativeLibrary.SetDllImportResolver(gdalAssembly, (name, assembly, searchPath) =>
+                    _wrappers.Contains(name) ? NativeLibrary.Load(GetWrapperPath(nativePath, name)) : IntPtr.Zero);
+
+            // Set these as GDAL options only. As environment variables they would also reach the GDAL and PROJ of other plugins,
+            // such as Gismo, and point them at data files for a different version.
+            string gdalData = Path.Combine(gdalPath, "data");
+            Gdal.SetConfigOption("GDAL_DATA", gdalData);
+            Gdal.SetConfigOption("GDAL_DRIVER_PATH", IsWindows ? pluginsPath : nativePath);
+            Gdal.SetConfigOption("GEOTIFF_CSV", gdalData);
+
+            string projSharePath = Path.Combine(gdalPath, "share");
+            Gdal.SetConfigOption("PROJ_LIB", projSharePath);
+            OSGeo.OSR.Osr.SetPROJSearchPaths(new[] { projSharePath });
+
+            // cert.pem comes with macOS
+            Gdal.SetConfigOption("GDAL_CURL_CA_BUNDLE", IsWindows ? Path.Combine(gdalPath, "curl-ca-bundle.crt") : "/etc/ssl/cert.pem");
+
+            ///Custom configuration options
+            Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
+            ///To be backwards compatible with the way Heron uses coordinate order
+            Gdal.SetConfigOption("OSR_DEFAULT_AXIS_MAPPING_STRATEGY", "TRADITIONAL_GIS_ORDER"); //or use AUTHORITY_COMPLIANT
+            Gdal.SetConfigOption("SHAPE_RESTORE_SHX", "YES");
+        }
+
+        /// <summary>
+        /// Loads GDAL and its dependencies by full path, so that Heron's copies are used rather than ones found on the search path.
+        /// This leaves the DLL search order of the Rhino process alone, since changing it affects every other plugin.
+        /// </summary>
+        /// <remarks>
+        /// Windows matches a dependency to a library already in memory by file name only.  If another plugin has loaded
+        /// a library with the same file name before this runs, GDAL may still get that copy.  GDAL Details shows which were loaded.
+        /// </remarks>
+        private static void PreloadWindowsLibraries(string nativePath, string pluginsPath)
+        {
+            foreach (string pattern in _coreLibraries)
+                foreach (string library in Directory.GetFiles(nativePath, pattern))
+                    NativeLibrary.Load(library);
+
+            // GDAL loads its driver plugins (gdal_*.dll and ogr_*.dll) itself, but Windows does not look in the
+            // plugins folder for the libraries they need, so those have to be in memory already.
+            // Failing here only costs the driver that needs the library.
+            if (!Directory.Exists(pluginsPath)) return;
+            foreach (string library in Directory.GetFiles(pluginsPath, "*.dll"))
+            {
+                string name = Path.GetFileName(library);
+                bool isDriver = name.StartsWith("gdal_", StringComparison.OrdinalIgnoreCase) || name.StartsWith("ogr_", StringComparison.OrdinalIgnoreCase);
+                if (isDriver || File.Exists(Path.Combine(nativePath, name))) continue;
+                if (!NativeLibrary.TryLoad(library, out _))
+                    Trace.WriteLine($"Could not load '{library}'", "error");
+            }
+        }
+
+        /// <summary>
+        /// Full path of one of the native GDAL C# wrappers, such as gdal_wrap.dll or libgdal_wrap.dylib.
+        /// </summary>
+        private static string GetWrapperPath(string nativePath, string wrapper)
+        {
+            return Path.Combine(nativePath, IsWindows ? wrapper + ".dll" : "lib" + wrapper + ".dylib");
+        }
+
+        /// <summary>
+        /// The folder inside the gdal folder with the native libraries for this computer.
+        /// </summary>
+        private static string GetNativeFolderName()
+        {
+            if (IsWindows) return GetPlatform();
+            return RuntimeInformation.ProcessArchitecture == Architecture.Arm64 ? "osx-arm64" : "osx-x64";
+        }
+
+        /// <summary>
+        /// Path of a library another plugin loaded that has the same file name as one of Heron's, or null if there is none.
+        /// </summary>
+        private static string FindConflictingLibrary(string heronFolder)
+        {
+            if (!IsWindows || string.IsNullOrEmpty(heronFolder)) return null;
+            string nativePath = Path.Combine(heronFolder, "gdal", GetNativeFolderName());
+            return GetLoadedLibraries().FirstOrDefault(path => !path.StartsWith(nativePath, StringComparison.OrdinalIgnoreCase)
+                && File.Exists(Path.Combine(nativePath, Path.GetFileName(path))));
+        }
+
+        /// <summary>
+        /// Why GDAL could not be set up, or null if it was.
+        /// </summary>
+        public static string SetupError { get; private set; }
+
+        /// <summary>
+        /// Gets GDAL and OGR ready for a component.  If GDAL could not be set up, adds the reason to the component as an error and returns false.
+        /// </summary>
+        /// <remarks>Call this before using Gdal/Ogr/Osr in a component: if (!Heron.GdalConfiguration.Configure(this)) return;</remarks>
+        public static bool Configure(GH_Component component)
+        {
+            if (!_usable)
+            {
+                component.AddRuntimeMessage(GH_RuntimeMessageLevel.Error, SetupError);
+                return false;
+            }
+
+            Configure();
+            return true;
+        }
+
+        /// <summary>
+        /// Full paths of the GDAL, PROJ, SQLite, curl and GEOS libraries in the Rhino process, including any from other plugins.
+        /// </summary>
+        public static List<string> GetLoadedLibraries()
+        {
+            string[] names = { "gdal", "ogr", "osr", "proj", "sqlite", "curl", "geos" };
+            var paths = new List<string>();
+
+            if (IsWindows)
+            {
+                using (var process = Process.GetCurrentProcess())
+                    foreach (ProcessModule module in process.Modules)
+                        paths.Add(module.FileName);
+            }
+            else
+            {
+                // Process.Modules does not list the dylibs on the Mac
+                for (uint i = 0; i < _dyld_image_count(); i++)
+                    paths.Add(Marshal.PtrToStringUTF8(_dyld_get_image_name(i)));
+            }
+
+            return paths.Where(path =>
+            {
+                string name = Path.GetFileName(path ?? "");
+                if (name.StartsWith("lib", StringComparison.OrdinalIgnoreCase)) name = name.Substring(3);
+                return names.Any(n => name.StartsWith(n, StringComparison.OrdinalIgnoreCase))
+                    && !name.EndsWith("_csharp.dll", StringComparison.OrdinalIgnoreCase);
+            }).OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).ToList();
+        }
+
+        [DllImport("/usr/lib/libSystem.dylib")]
+        private static extern uint _dyld_image_count();
+
+        [DllImport("/usr/lib/libSystem.dylib")]
+        private static extern IntPtr _dyld_get_image_name(uint index);
 
         /// <summary>
         /// Gets a value indicating if the GDAL package is set up properly.
@@ -190,37 +271,22 @@ namespace Heron
         }
 
         /// <summary>
-        /// Method to ensure the static constructor is being called.
+        /// Gets GDAL and OGR ready for code that has no component to show an error on, such as Heron.Convert.
+        /// If GDAL could not be set up, throws the reason.  Grasshopper shows it on the component that is running.
         /// </summary>
-        /// <remarks>Be sure to call this function before using Gdal/Ogr/Osr</remarks>
-        public static void ConfigureOgr()
+        public static void Configure()
         {
-            if (!_usable) return;
-            if (_configuredOgr) return;
-
-            // Register drivers
-            Ogr.RegisterAll();
-            _configuredOgr = true;
-
-            PrintDriversOgr();
-        }
-
-        /// <summary>
-        /// Method to ensure the static constructor is being called.
-        /// </summary>
-        /// <remarks>Be sure to call this function before using Gdal/Ogr/Osr</remarks>
-        public static void ConfigureGdal()
-        {
-            if (!_usable) return;
-            if (_configuredGdal) return;
+            if (!_usable) throw new InvalidOperationException(SetupError);
+            if (_configured) return;
 
             // Register drivers
             Gdal.AllRegister();
-            _configuredGdal = true;
+            Ogr.RegisterAll();
+            _configured = true;
 
             PrintDriversGdal();
+            PrintDriversOgr();
         }
-
 
         /// <summary>
         /// Function to determine which platform we're on

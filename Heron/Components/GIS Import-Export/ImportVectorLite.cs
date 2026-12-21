@@ -53,7 +53,7 @@ namespace Heron
             DA.GetDataTree<GH_String>("File Path", out shpFilePathTree);
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             ///Declare trees
             GH_Structure<GH_Curve> featureExtents = new GH_Structure<GH_Curve>();
