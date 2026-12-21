@@ -39,6 +39,15 @@ namespace Heron
                 ///The new file starts from a copy of the source header.  Its counts and extents are set from the points written.
                 Check(writer, writer.set_header(reader.header), "copy the header");
 
+                ///The counts and extents are only set again once a point is written, so start them at zero for a clip that keeps nothing
+                var newHeader = writer.header;
+                newHeader.number_of_point_records = 0;
+                newHeader.extended_number_of_point_records = 0;
+                for (int r = 0; r < newHeader.number_of_points_by_return.Length; r++) newHeader.number_of_points_by_return[r] = 0;
+                for (int r = 0; r < newHeader.extended_number_of_points_by_return.Length; r++) newHeader.extended_number_of_points_by_return[r] = 0;
+                newHeader.min_x = newHeader.min_y = newHeader.min_z = 0;
+                newHeader.max_x = newHeader.max_y = newHeader.max_z = 0;
+
                 ///A LAS 1.4 file may keep its coordinate system in an extended VLR, which this library cannot write, so keep it as a VLR
                 if (reader.evlrs != null)
                 {

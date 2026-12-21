@@ -2,6 +2,7 @@
 using System.Collections.Generic;
 using System.IO;
 using Grasshopper.Kernel;
+using Rhino.Geometry;
 
 namespace Heron
 {
@@ -28,6 +29,7 @@ namespace Heron
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
         {
             pManager.AddTextParameter("Info", "info", "The lasinfo report.", GH_ParamAccess.item);
+            pManager.AddBoxParameter("Extents", "extents", "Bounding box of the points, from the file's header, in the file's own coordinates.", GH_ParamAccess.item);
         }
 
         protected override void SolveInstance(IGH_DataAccess DA)
@@ -39,6 +41,10 @@ namespace Heron
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Cannot find " + filename);
                 return;
             }
+
+            ///The extents come straight from the header, which is quick to read and does not wait for lasinfo
+            var extents = ReadExtents(filename);
+            if (extents.IsValid) DA.SetData(1, new Box(extents));
 
             string options = string.Empty;
             DA.GetData(1, ref options);
@@ -56,6 +62,25 @@ namespace Heron
             result.AddMessages(this, "lasinfo");
             ///lasinfo prints its help and version where it prints messages, not with the report
             DA.SetData(0, LasTools.AsksForHelp(arguments) ? result.Errors : result.Output);
+        }
+
+        /// <summary>The bounding box in the file's header, or an invalid box if the file has none.</summary>
+        private static BoundingBox ReadExtents(string filename)
+        {
+            var reader = new LASzip.Net.laszip();
+            try
+            {
+                if (reader.open_reader(filename, out bool _) != 0) return BoundingBox.Unset;
+                var h = reader.header;
+                var box = new BoundingBox(h.min_x, h.min_y, h.min_z, h.max_x, h.max_y, h.max_z);
+                bool empty = LasParallelReader.PointCount(reader) == 0 || (h.min_x == 0 && h.max_x == 0 && h.min_y == 0 && h.max_y == 0);
+                reader.close_reader();
+                return empty ? BoundingBox.Unset : box;
+            }
+            catch (Exception)
+            {
+                return BoundingBox.Unset;
+            }
         }
 
         private readonly LasToolsRuns runs;
