@@ -80,7 +80,7 @@ namespace Heron
             DA.GetData<string>("Image Type", ref imageType);
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             ///TODO: implement SetCRS here.
             ///Option to set CRS here to user-defined.  Needs a SetCRS global variable.

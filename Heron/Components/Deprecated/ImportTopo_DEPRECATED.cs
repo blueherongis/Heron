@@ -80,7 +80,7 @@ namespace Heron
               }
               */
 
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
             //string memFilename = "/vsimem/inmemfile";

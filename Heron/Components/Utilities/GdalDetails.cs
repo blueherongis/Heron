@@ -1,12 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using Gdal = OSGeo.GDAL.Gdal;
 using Ogr = OSGeo.OGR.Ogr;
-using System.Linq;
 
 using Grasshopper;
 using Grasshopper.Kernel;
@@ -59,38 +54,20 @@ namespace Heron
             string executingDirectory = HeronLocation.GetHeronFolder();
             info.Add("Heron Location: " + executingDirectory);
 
+            if (!Heron.GdalConfiguration.Configure(this))
+            {
+                info.Add(Heron.GdalConfiguration.SetupError);
+                AddLoadedLibraries(info);
+                DA.SetDataList(0, info);
+                return;
+            }
+
             try
             {
-                Heron.GdalConfiguration.ConfigureGdal();
-                Heron.GdalConfiguration.ConfigureOgr();
-
                 string gdalVersion = Gdal.VersionInfo("");
                 info.Add("Gdal Version: " + gdalVersion);
 
-                var process = Process.GetCurrentProcess();
-                var modules = process.Modules;
-                foreach (ProcessModule module in modules)
-                {
-                    if (module.ModuleName.StartsWith("gdal") || module.ModuleName.StartsWith("ogr") || module.ModuleName.StartsWith("osr") || module.ModuleName.StartsWith("proj"))
-                    {
-                        //info.Add(module.ModuleName + " : " + module.FileVersionInfo.FileVersion + " : " + module.FileName);
-                    }
-                }
-
-                string osxPlatform = "";
-                var arch = RuntimeInformation.ProcessArchitecture;
-                var isOSX = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
-                if (arch == Architecture.X64 && isOSX == true) { osxPlatform = "osx-64"; }
-                if (arch == Architecture.Arm64 && isOSX == true) { osxPlatform = "osx-Arm64"; }
-
-                string gdalPath = Path.Combine(executingDirectory, "gdal");
-                string nativePath = Path.Combine(gdalPath, osxPlatform);
-
-                //info.Add("Gdal Path: " + gdalPath);
-                //info.Add(nativePath);
-
-                string envGdalDriverPath = Environment.GetEnvironmentVariable("GDAL_DRIVER_PATH");
-                //info.Add("GDAL Driver Path: " + envGdalDriverPath);
+                AddLoadedLibraries(info);
 
                 ///Add Gdal driver info
                 Gdal.AllRegister();
@@ -118,26 +95,24 @@ namespace Heron
                 }
                 odrivers.Sort();
                 info.AddRange(odrivers);
-
-                ///Get Environment Variables for troublshooting
-                var d = Environment.GetEnvironmentVariables();
-                List<string> ks = Environment.GetEnvironmentVariables().Keys.OfType<string>().ToList();
-                ks.Sort();
-                //info.Add("----------");
-                //info.Add("Environment Variables:");
-                foreach (var key in ks)
-                {
-                    string k = key;
-                    string v = (string)d[key];
-                    //info.Add(k + " : " + v);
-                }
             }
             catch (Exception ex)
             {
-                info.Add("Error getting GDAL DLL versions: " + ex.Message);
+                info.Add("Error getting GDAL details: " + ex.Message);
             }
 
             DA.SetDataList(0, info);
+        }
+
+        /// <summary>
+        /// Lists where the native libraries were loaded from, to find conflicts with other plugins.
+        /// </summary>
+        private static void AddLoadedLibraries(List<string> info)
+        {
+            var libraries = Heron.GdalConfiguration.GetLoadedLibraries();
+            info.Add("----------");
+            info.Add("Loaded libraries (" + libraries.Count + "):");
+            info.AddRange(libraries);
         }
 
         /// <summary>

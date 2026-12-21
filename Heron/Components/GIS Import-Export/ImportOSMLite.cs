@@ -76,8 +76,7 @@ namespace Heron
 
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
 
             ///Set transforms between OSM's WGS84 and Web Mercator to get x y units in meters

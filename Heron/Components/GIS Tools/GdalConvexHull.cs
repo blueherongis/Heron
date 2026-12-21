@@ -55,7 +55,7 @@ namespace Heron.Components.GIS_Tools
             GH_Structure<IGH_GeometricGoo> gGooHull = new GH_Structure<IGH_GeometricGoo>();
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
 
             ///Use WGS84 spatial reference
             OSGeo.OSR.SpatialReference dst = new OSGeo.OSR.SpatialReference("");

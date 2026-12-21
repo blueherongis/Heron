@@ -115,9 +115,8 @@ namespace Heron
 
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.OGR.Ogr.RegisterAll();
-            Heron.GdalConfiguration.ConfigureGdal();
 
 
             GH_Curve imgFrame;

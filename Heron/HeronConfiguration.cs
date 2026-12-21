@@ -216,8 +216,15 @@ namespace Heron
 
     public class HeronLocation
     {
+        /// <summary>
+        /// The folder this copy of Heron was loaded from, which also has the gdal folder.
+        /// </summary>
         public static string GetHeronFolder()
         {
+            string loadedFolder = GetLoadedFolder();
+            if (!string.IsNullOrEmpty(loadedFolder) && Directory.Exists(Path.Combine(loadedFolder, "gdal")))
+                return loadedFolder;
+
             string heronFolder = "";
             var asseblyFolders = Grasshopper.Folders.AssemblyFolders.Where(x => x.ToString().IndexOf("Heron", StringComparison.OrdinalIgnoreCase) >= 0);    
             foreach (var folder in asseblyFolders)
@@ -233,7 +240,19 @@ namespace Heron
                         heronFolder = folder.Folder;
                 }
             }
-            return heronFolder;
+            // Return the loaded folder even without a gdal folder, so that the GDAL error names the path that is missing
+            return string.IsNullOrEmpty(heronFolder) ? loadedFolder : heronFolder;
+        }
+
+        /// <summary>
+        /// Grasshopper knows where it loaded Heron from whatever the folder is called.  The assembly itself does not
+        /// when Grasshopper loads it from memory (the COFF option in GrasshopperDeveloperSettings).
+        /// </summary>
+        private static string GetLoadedFolder()
+        {
+            string location = Grasshopper.Instances.ComponentServer?.FindAssembly(new HeronInfo().Id)?.Location;
+            if (string.IsNullOrEmpty(location)) location = typeof(HeronLocation).Assembly.Location;
+            return string.IsNullOrEmpty(location) ? "" : Path.GetDirectoryName(location);
         }
     }
 

@@ -76,7 +76,7 @@ namespace Heron
 
             string datasourceInfoJson = string.Empty;
 
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Look for more information about options at:");

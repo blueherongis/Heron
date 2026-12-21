@@ -43,7 +43,7 @@ namespace Heron
             string IMG_file = string.Empty;
             DA.GetData<string>(0, ref IMG_file);
 
-            Heron.GdalConfiguration.ConfigureGdal();
+            if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
             Dataset datasource = Gdal.Open(IMG_file, Access.GA_ReadOnly);

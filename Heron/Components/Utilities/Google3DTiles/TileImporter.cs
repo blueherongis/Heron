@@ -58,7 +58,7 @@ namespace Heron.Utilities.Google3DTiles
             var outMeshes = new List<Mesh>();
             if (glbFiles == null || glbFiles.Count == 0) { notes.Add("No files to import."); return outMeshes; }
 
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
             if (GeoUtils._heronSrs == null || GeoUtils._wgsEcefSrs == null) GeoUtils.SetSpatialReferences();
             if (TileMemoryCache.EnsureSignature())
                 notes.Add("Memory tile cache cleared: the geolocation (EarthAnchorPoint/units/SRS) changed.");
@@ -173,7 +173,7 @@ namespace Heron.Utilities.Google3DTiles
             var outMeshes = new List<Mesh>();
 
             ///GDAL setup
-            Heron.GdalConfiguration.ConfigureOgr();
+            Heron.GdalConfiguration.Configure();
 
             if (glbFiles == null || glbFiles.Count == 0)
             {
