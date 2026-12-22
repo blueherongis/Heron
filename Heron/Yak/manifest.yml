@@ -7,49 +7,63 @@ description: >
   Heron is an add-on which enables the import of GIS data from various sources into the Rhino/Grasshopper environment, located, scaled and cropped based on an Earth Anchor Point and a clipping polygon. It is an open source project at https://github.com/blueherongis/Heron
   
   
-  Heron v0.5.3 Release Notes
+  Heron vX.Y.Z Release Notes (draft: set the version before release)
   
   
-  Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
+  Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+, including Rhino 9.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
   
-  This release brings Heron to the Mac again: one Yak package for Windows and one for Mac (Apple silicon and Intel), both with GDAL 3.12.1.
+  This release adds Cesium ion components for 3D Tiles, topography and imagery, a Google Raster component, a Point Cloud panel for LAS and LAZ files with LAStools for Windows and Mac, and a Google Street View panorama component.  All of Heron's downloads are now kept in one HeronCache folder.
   
 
   Added components
   
-  -Google 3D Tiles AOI Async: loads Google Photorealistic 3D Tiles in the background so Grasshopper stays responsive.  Tiles appear coarse-to-fine as they download, stay on screen while the AOI moves, and are re-used from memory when the AOI changes.  Includes a textured preview and bake with materials.
-
+  -Point Cloud panel: all point cloud components are now together, in three groups.
   
+  -Import LAZ (new): imports a LAS, LAZ or COPC file, or a URL to one, as point clouds placed with HeronSRS and the EarthAnchorPoint.  Filter by boundary, height range and classes, and split by class.  Points are read on several threads in the background: a 21 million point COPC file takes about 4 s instead of 37 s.  With Keep LAS Data on, every point keeps its LAS data (classification, intensity, returns, GPS time, 16-bit color and more), even after points are removed, baked or saved.  If the EarthAnchorPoint is not set, Run sets it to the center of the file.
+
+  -Import LAZ Lite: the same as Import LAZ, keeping the file's own coordinates.  Needs no EarthAnchorPoint and runs headless.
+
+  -Color Point Cloud: colors a point cloud by elevation, intensity, classification, returns, GPS time and other fields, with a gradient and range.
+
+  -Point Cloud LAS Info: shows the LAS data a point cloud carries, including a baked point cloud referenced back from Rhino.
+
+  -Las Info, Las2Las and Las2Las Clip: run lasinfo and las2las from LAStools 2.0.5 (included for Windows and Mac, LGPL 2.1), and clip a file to a box, Brep or closed curves keeping every point's data.  Las Info also gives the file's extents in the model.
+
+  -Cesium ion Assets: lists the assets your Cesium ion token can use, with their IDs, names and types.  Requires a Cesium ion token (input or the HERONCESIUMTOKEN environment variable).
+
+  -Cesium 3D Tiles AOI and POI: download a Cesium ion 3D Tiles asset, such as Cesium OSM Buildings or a photogrammetry model, as meshes placed with the EarthAnchorPoint.  AOI gives the same detail throughout a boundary; POI gives more detail near Points of Interest.  Feature properties, like each building's OpenStreetMap tags, come out as fields and values and are kept as user text when baked.  Tiles load in the background.
+
+  -Cesium Topography AOI and POI: download quantized-mesh terrain from Cesium ion, such as Cesium World Terrain, as meshes trimmed to the boundary, with optional skirts.  Give an image and its frame (from Cesium Raster, Google Raster or another source) to drape it over the topography.
+
+  -Cesium Raster: downloads a georeferenced image for a boundary from a Cesium ion imagery asset (Bing Maps, Sentinel-2, Google Maps 2D and others), warped into HeronSRS with GDAL.  Outputs the image, its frame and a textured mesh clipped to the boundary.  The message names the imagery service.
+
+  -Google Raster: the same for the Google Map Tiles API (satellite, roadmap or terrain).  Requires a Google Maps Platform API key.
+
+  -Google Street View Panorama: downloads the Street View panorama nearest a point as one 360 degree image, with a textured, adjustable-transparency sphere around the camera for preview and bake.  Step along the street with the neighboring panorama IDs.
+  
+
   Updated components
   
-  -Google 3D Tiles POI Async: rebuilt on the same engine as AOI Async, and "(Experimental)" removed from its name.
+  -Export LAZ: a point cloud imported with Keep LAS Data is written back with all of its LAS data, in the original file's format and coordinate system.  Moved to the Point Cloud panel.
 
-  -Google 3D Tiles AOI, POI, AOI Async and POI Async:
-    -Tiles are imported with SharpGLTF and share one memory cache across all four components.
-    -Textured preview and bake with materials.
-    -Child tilesets and GLB tiles are downloaded in parallel, and downloads start while the tileset is still being walked.
-    -The root tileset is cached for each Rhino session to cut billable root requests, and child tilesets are cached on disk within a session.
-    -Downloaded tiles are cached on disk across sessions and follow Google's Cache-Control expiry.  With Run on, expired tiles are downloaded again; if that fails, the cached copy is used and Info says so.
-    -Info reports how many child tilesets failed to download.
+  -Import LAZ (old): deprecated and hidden.  Existing definitions still open.
 
-  -Google 3D Tiles AOI and AOI Async: the "Zoom" input is renamed "Level of Detail" to match the POI components.  Input order is unchanged, so existing definitions keep working.
+  -Google 3D Tiles AOI Async and POI Async: take a list or tree of boundaries.  One job loads them all, tiles the boundaries share are downloaded once, and each boundary's meshes go to its own branch.  A single boundary works as before.
 
-  -Mac: GDAL 3.12.1 now comes from the MaxRev.Gdal NuGet packages, with PROJ's support files included so coordinate transforms (e.g. EPSG:4326 to EPSG:6360) work.  Uses the macOS certificate store for GDAL web requests.
+  -Cache folders: all of Heron's downloads (tiles, rasters, 3D tiles, Street View images, point clouds) are kept in one HeronCache folder in the system temp folder, with a subfolder for each service.  A folder given as input becomes the parent of those subfolders.
+
+  -Set SRS: with Update on, changing the SRS recomputes the components that use it straight away, including the new Cesium and Google components.
   
-  
+
   Fixed bugs
   
-  -"USGS Shaded Relief Only" pointed at the retired USGS Imagery Topo service and returned nothing.  It now uses the USGS Shaded Relief Only service.  Thanks to B.Craft.
+  -GDAL setup: the gdal folder is found next to Heron.gha wherever Heron is installed, the real setup error is shown on components, and GDAL Details lists the loaded libraries.
 
-  -Google 3D Tiles: the vertical search range used to find tiles is converted to model units, so models in kilometers or miles no longer miss tiles.
+  -Windows: GDAL's libraries are loaded without changing Rhino's DLL search path.  If another plugin has already loaded a conflicting copy, the error names it and suggests loading Heron first.
 
-  -Google 3D Tiles: GDAL objects are no longer shared across download threads, which could crash Rhino with an ExecutionEngineException.
+  -Heron no longer stops when a Grasshopper library folder listed in the developer settings has been removed.
 
-  -Google 3D Tiles: tiles are imported in batch mode first to avoid re-entrant UI updates during a solve.
-
-  -Mac: fixed the GDAL folder name on Intel Macs (osx-x64).
-
-  -Windows: stale GDAL 3.7.2 libraries are no longer copied into the package.
+  -All web requests share one connection pool, and the build is free of compiler warnings.
 
 url: blueheronGIS@gmail.com
 icon: heron-icon.png
