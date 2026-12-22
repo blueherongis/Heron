@@ -156,6 +156,12 @@
 	</ItemGroup>
 	<!-- End Nuget Packages-->
 
+	<!-- LAStools programs (see LAStools/README.md), copied into a LAStools folder next to Heron.gha for each platform -->
+	<ItemGroup Condition="'$(PlatformFolder)' != ''">
+		<None Update="LAStools\$(PlatformFolder)\*" Link="LAStools\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+		<None Update="LAStools\COPYING.txt;LAStools\LICENSE.txt;LAStools\README.md" CopyToOutputDirectory="PreserveNewest" />
+	</ItemGroup>
+
 	<!-- Components to specify build action different from default Compile Include-->
 	<ItemGroup>
 		<Content Include="Resources\GoogleMaps_Logo_WithLightOutline_2x.png" />
