@@ -134,6 +134,38 @@ namespace Heron
             }
         }
 
+        /// <summary>What a server answered: its status, the body, and how long the answer may be kept.</summary>
+        public sealed class Answer
+        {
+            public int Status;
+            public byte[] Body = Array.Empty<byte>();
+            /// <summary>How long the server allows the answer to be kept (Cache-Control max-age), or null if it does not say.</summary>
+            public TimeSpan? MaxAge;
+            public bool Ok => Status >= 200 && Status < 300;
+            public string Text => System.Text.Encoding.UTF8.GetString(Body);
+        }
+
+        /// <summary>
+        /// Sends a GET, or a POST when json is given, without throwing for an error status, so that the caller can read the server's
+        /// own explanation in the body.  Throws only if the server cannot be reached or the request is cancelled.
+        /// </summary>
+        public static async Task<Answer> SendAsync(string url, string json, CancellationToken cancel)
+        {
+            using (var request = new HttpRequestMessage(json == null ? HttpMethod.Get : HttpMethod.Post, url))
+            {
+                if (json != null) request.Content = new StringContent(json, System.Text.Encoding.UTF8, "application/json");
+                using (var response = await _http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancel).ConfigureAwait(false))
+                {
+                    return new Answer
+                    {
+                        Status = (int)response.StatusCode,
+                        Body = await response.Content.ReadAsByteArrayAsync(cancel).ConfigureAwait(false),
+                        MaxAge = response.Headers.CacheControl?.MaxAge
+                    };
+                }
+            }
+        }
+
         private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, params (string Name, string Value)[] headers)
         {
             using (var request = new HttpRequestMessage(HttpMethod.Get, url))
