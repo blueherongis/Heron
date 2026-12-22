@@ -52,6 +52,7 @@ Components for interacting with tile-based services and services requiring a tok
 - **Mapbox Vector**: Get vector data from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Raster**: Get raster imagery from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Topo**: Get mesh topography from a Mapbox service. Requires a Mapbox Token.
+- **Google Street View Panorama**: Download the Google Street View panorama nearest a point as one 360 degree image, with a textured sphere around the camera to view it from inside.  Requires a Google Maps Platform API key with the Map Tiles API enabled.
 #
 ### Utilities
 Non-GIS components 
