@@ -11,7 +11,7 @@ using System.Text;
 
 namespace Heron
 {
-    public class ImportLAZ : HeronBoxPreviewComponent
+    public class ImportLAZ_DEPRECATED20261221_OBSOLETE : HeronBoxPreviewComponent
     {
         ///Based on code from laszip.net
         ///https://github.com/shintadono/laszip.net/blob/master/Examples/TestLasZipCS/Program.cs
@@ -19,11 +19,17 @@ namespace Heron
         /// <summary>
         /// Initializes a new instance of the ImportLAS class.
         /// </summary>
-        public ImportLAZ()
+        public ImportLAZ_DEPRECATED20261221_OBSOLETE()
           : base("Import LAZ", "ImportLAZ",
               "Import LAS & LAZ files.",
               "GIS Import | Export")
         {
+        }
+
+        ///Retiring this component to output native Rhino point clouds that keep the LAS data, with classification filtering and splitting
+        public override Grasshopper.Kernel.GH_Exposure Exposure
+        {
+            get { return GH_Exposure.hidden; }
         }
 
         /// <summary>

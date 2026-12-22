@@ -17,7 +17,7 @@ namespace Heron
         public Las2LasClip()
           : base("Las2Las Clip", "Las2LasClip",
               "Clip a LAS or LAZ file to a box or closed curves, keeping every point's attributes and the file's coordinate system.",
-              "LAStools")
+              "Point Cloud")
         {
             runs = new LasToolsRuns(this);
         }
@@ -44,6 +44,8 @@ namespace Heron
 
         protected override void SolveInstance(IGH_DataAccess DA)
         {
+            ///Steps: 1. the inputs, 2. the boundary, 3. start the clip in the background or pick up its result, 4. the outputs.
+            ///The clip itself is in PointCloud/LasClipCore.cs.
             string filename = string.Empty;
             if (!DA.GetData(0, ref filename)) return;
             if (!File.Exists(filename))
@@ -56,7 +58,7 @@ namespace Heron
             if (!DA.GetDataList(1, boundary)) return;
 
             Interval zRange = Interval.Unset;
-            bool hasZ = DA.GetData(2, ref zRange) && zRange.IsValid;
+            DA.GetData(2, ref zRange);
 
             string output = string.Empty;
             DA.GetData(3, ref output);
@@ -81,61 +83,21 @@ namespace Heron
             bool run = false;
             DA.GetData(4, ref run);
 
-            ///Closed curves become outlines seen from above; anything else adds its bounding box
-            double tolerance = Rhino.RhinoDoc.ActiveDoc?.ModelAbsoluteTolerance ?? 0.01;
-            var rings = new List<double[]>();
-            var bbox = BoundingBox.Empty;
-            bool hasCurves = false, hasBoxes = false;
-            foreach (var goo in boundary)
-            {
-                if (goo == null) continue;
-                if (goo.CastTo(out Curve curve) && curve != null)
-                {
-                    if (!curve.IsClosed)
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Skipped a curve that is not closed.");
-                        continue;
-                    }
-                    var polyline = curve.ToPolyline(tolerance, Rhino.RhinoMath.ToRadians(1), 0, 0);
-                    if (polyline == null || !polyline.TryGetPolyline(out Polyline pl) || pl.Count < 4) continue;
-                    var ring = new double[(pl.Count - 1) * 2];
-                    for (int i = 0; i < pl.Count - 1; i++) { ring[2 * i] = pl[i].X; ring[2 * i + 1] = pl[i].Y; }
-                    rings.Add(ring);
-                    bbox.Union(curve.GetBoundingBox(true));
-                    hasCurves = true;
-                }
-                else
-                {
-                    var gb = goo.Boundingbox;
-                    if (!gb.IsValid) continue;
-                    bbox.Union(gb);
-                    hasBoxes = true;
-                }
-            }
-            if (hasCurves && hasBoxes)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Use either closed curves or boxes and Breps as the boundary, not both.");
-                return;
-            }
-            if (!bbox.IsValid || (hasCurves && rings.Count == 0))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "No usable clipping boundary.  Use a box, a Brep or closed curves.");
-                return;
-            }
-            double minZ = hasZ ? zRange.Min : hasCurves ? double.NegativeInfinity : bbox.Min.Z;
-            double maxZ = hasZ ? zRange.Max : hasCurves ? double.PositiveInfinity : bbox.Max.Z;
-            double minX = bbox.Min.X, minY = bbox.Min.Y, maxX = bbox.Max.X, maxY = bbox.Max.Y;
+            ///Step 2: boxes, Breps and curves become plain numbers (see PointCloud/LasBoundary.cs)
+            var clipBoundary = LasBoundary.FromInputs(this, boundary, zRange);
+            if (clipBoundary == null) return;
 
             ///The key holds everything that changes the result, including the source file's time
-            string key = string.Join("|", filename, File.GetLastWriteTimeUtc(filename).Ticks, output, minX, minY, maxX, maxY, minZ, maxZ,
-                string.Join(";", rings.Select(r => string.Join(",", r))));
+            string key = string.Join("|", filename, File.GetLastWriteTimeUtc(filename).Ticks, output, clipBoundary.Key);
 
+            ///Step 3.  The code inside Task.Run(() => { ... }) runs on a background thread when Run is on.
             var result = runs.Get(key, run ? cancel => System.Threading.Tasks.Task.Run(() =>
             {
                 var started = DateTime.UtcNow;
                 try
                 {
-                    var clip = LasClipCore.Clip(filename, output, minX, minY, maxX, maxY, minZ, maxZ, hasCurves ? rings : null, null, cancel);
+                    var clip = LasClipCore.Clip(filename, output, clipBoundary.MinX, clipBoundary.MinY, clipBoundary.MaxX, clipBoundary.MaxY,
+                        clipBoundary.MinZ, clipBoundary.MaxZ, clipBoundary.Rings, null, cancel);
                     return new LasToolsResult
                     {
                         StartedUtc = started,
@@ -154,6 +116,7 @@ namespace Heron
             if (failure != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failure); return; }
             if (result == null) return; // not run yet, or still running
 
+            ///Step 4
             result.AddMessages(this, "Clip");
             DA.SetData(1, result.Output);
             if (File.Exists(output)) DA.SetData(0, output);
@@ -175,7 +138,7 @@ namespace Heron
             base.AfterSolveInstance();
         }
 
-        public override GH_Exposure Exposure => GH_Exposure.primary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 

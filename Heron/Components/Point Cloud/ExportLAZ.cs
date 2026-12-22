@@ -24,7 +24,7 @@ namespace Heron.Components.GIS_Import_Export
         public ExportLAZ()
           : base("Export LAZ", "ExportLAZ",
               "Export LAZ files",
-              "GIS Import | Export")
+              "Point Cloud")
         {
         }
 
@@ -33,7 +33,7 @@ namespace Heron.Components.GIS_Import_Export
         /// </summary>
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
-            get { return GH_Exposure.secondary; }
+            get { return GH_Exposure.primary; }
         }
 
         /// <summary>
@@ -112,8 +112,84 @@ namespace Heron.Components.GIS_Import_Export
             }
 
 
+            ///Step 1 of the newer export: work out where each point goes in the file.
+            ///Where each point is written.  A cloud placed by Import LAZ is moved back out of the model and into its file's SRS first.
+            var locations = pointCloud.GetPoints();
+            var fileData = LasCloudData.GetFileData(pointCloud);
+            string writeWkt = pcSrsWkt;
+            bool newCoordinates = false;
+            if (LasCloudData.TryGetPlacement(fileData, out string fileSrs, out string heronSrs, out Transform toModel))
+            {
+                ///The inverse transform undoes the placement: from the model back to HeronSRS coordinates
+                if (!toModel.TryGetInverse(out Transform toHeron))
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The point cloud's placement in the model cannot be undone.");
+                    return;
+                }
+                if (!Heron.GdalConfiguration.Configure(this)) return;
+                ///Write in the SRS given to this component, or else in the SRS of the file the points came from
+                string targetSrs = string.IsNullOrEmpty(pcSrsWkt) ? fileSrs : pcSrsWkt;
+                var x = new double[locations.Length]; var y = new double[locations.Length]; var z = new double[locations.Length];
+                for (int i = 0; i < locations.Length; i++)
+                {
+                    var pt = locations[i];
+                    pt.Transform(toHeron);
+                    x[i] = pt.X; y[i] = pt.Y; z[i] = pt.Z;
+                }
+                ///Then reproject from HeronSRS to that SRS, converting the height units too (see ImportLazBase.HeightScale)
+                if (targetSrs != heronSrs && locations.Length > 0)
+                {
+                    using (var from = new OSGeo.OSR.SpatialReference(""))
+                    using (var to = new OSGeo.OSR.SpatialReference(""))
+                    {
+                        from.SetFromUserInput(heronSrs);
+                        to.SetFromUserInput(targetSrs);
+                        using (var transformation = new OSGeo.OSR.CoordinateTransformation(from, to))
+                            transformation.TransformPoints(locations.Length, x, y, z);
+                        double zScale = ImportLazBase.HeightScale(from, to);
+                        if (zScale != 1) for (int i = 0; i < z.Length; i++) z[i] *= zScale;
+                    }
+                }
+                for (int i = 0; i < locations.Length; i++) locations[i] = new Point3d(x[i], y[i], z[i]);
+                newCoordinates = !string.IsNullOrEmpty(pcSrsWkt);
+                if (string.IsNullOrEmpty(pcSrsWkt)) pcSrsWkt = ImportLazBase.SrsToWkt(fileSrs) ?? "";
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Moved the points out of the model with the EarthAnchorPoint and HeronSRS they were imported with, " +
+                    "into " + (newCoordinates ? "the SRS given." : "the SRS of the file they came from."));
+            }
+            ///A cloud from Import LAZ Lite is already in its file's coordinates, so only its SRS is needed
+            else if (string.IsNullOrEmpty(writeWkt) && fileData != null)
+            {
+                ///Keep the coordinate system of the file the cloud came from
+                string srs = fileData.GetString("SRS", "");
+                if (!string.IsNullOrEmpty(srs) && !srs.StartsWith("EPSG:", StringComparison.OrdinalIgnoreCase)) pcSrsWkt = srs;
+                else if (!string.IsNullOrEmpty(srs) && Heron.GdalConfiguration.Configure(this)) pcSrsWkt = ImportLazBase.SrsToWkt(srs) ?? "";
+            }
+
+            ///Step 2: with Keep LAS Data, LasCloudWriter writes the file with every field the original had.
+            ///lasIndexes says where each point's data is, found from its ID (see LasCloudData.Get).
+            ///A point cloud from Import LAZ with Keep LAS Data on is written back out with all of its LAS data
+            var lasData = LasCloudData.Get(pointCloud, out int[] lasIndexes, out int missing);
+            if (missing > 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, missing.ToString("N0") + " of " + pointCloud.Count.ToString("N0") +
+                " points have no LAS data in this point cloud, so only their location and color are written.  " +
+                "They may have come from another point cloud, or their point values were changed.");
+            if (lasData != null)
+            {
+                try
+                {
+                    LasCloudWriter.Write(pointCloud, lasData, lasIndexes, filePath, writeWkt, locations, newCoordinates);
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "LAZ file exported successfully with the point cloud's LAS data.");
+                    DA.SetData(0, filePath);
+                }
+                catch (Exception ex)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Error during export: {ex.Message}");
+                }
+                return;
+            }
+
             try
             {
+                ///Otherwise, the original export: a LAS 1.4 point format 7 file with each point's location, color and intensity
                 var lazWriter = new laszip();
                 try
                 {
@@ -185,7 +261,7 @@ namespace Heron.Components.GIS_Import_Export
                     //pointCloud.Transform(modelToHeronSrsTransform);
 
                     // Set min/max bounds 
-                    var bbox = pointCloud.GetBoundingBox(true);
+                    var bbox = new BoundingBox(locations);
                     header.min_x = bbox.Min.X;
                     header.min_y = bbox.Min.Y;
                     header.min_z = bbox.Min.Z;
@@ -232,11 +308,13 @@ namespace Heron.Components.GIS_Import_Export
 
 
                     // Write points
-                    foreach (var pt in pointCloud)
+                    bool hasValues = pointCloud.ContainsPointValues;
+                    for (int index = 0; index < pointCloud.Count; index++)
                     {
+                        var pt = pointCloud[index];
                         // Convert the points to the library's internal representation
                         // set_coordinates automatically applies scale and offset to double coordinate values to get integers
-                        double[] coords = new double[] { pt.X, pt.Y, pt.Z };
+                        double[] coords = new double[] { locations[index].X, locations[index].Y, locations[index].Z };
                         lazWriter.set_coordinates(coords);
 
                         // Color: stored in an array [Red, Green, Blue, NIR]
@@ -247,7 +325,8 @@ namespace Heron.Components.GIS_Import_Export
                         //lazWriter.point.rgb[3] = 0; // NIR (Near-Infrared not used here, use point format 8)
 
                         // Set other point attributes if necessary (intensity, classification, etc.)
-                        //lazWriter.point.intensity = (ushort) pt.PointValue; // PointValue used as intensity, but may not be appropriate
+                        // Import LAZ puts intensity in each point's value
+                        if (hasValues) lazWriter.point.intensity = (ushort)Math.Max(0, Math.Min(ushort.MaxValue, Math.Round(pt.PointValue)));
                         lazWriter.point.classification = 0;
                         lazWriter.point.extended_classification = 0;
                         lazWriter.point.return_number = 0;

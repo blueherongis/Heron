@@ -11,7 +11,7 @@ namespace Heron
         public Las2Las()
           : base("Las2Las", "Las2Las",
               "Filter, clip, thin or convert a LAS or LAZ file with las2las from LAStools by rapidlasso GmbH.",
-              "LAStools")
+              "Point Cloud")
         {
             runs = new LasToolsRuns(this);
         }
@@ -37,6 +37,7 @@ namespace Heron
 
         protected override void SolveInstance(IGH_DataAccess DA)
         {
+            ///Steps: 1. the inputs, 2. the las2las arguments, 3. start las2las in the background or pick up its result, 4. the outputs
             string filename = string.Empty;
             if (!DA.GetData(0, ref filename)) return;
             if (!File.Exists(filename))
@@ -66,6 +67,7 @@ namespace Heron
             bool run = false;
             DA.GetData(3, ref run);
 
+            ///Step 2: the same arguments you would type after las2las64.exe on the command line
             var arguments = new List<string> { "-i", filename, "-o", output };
             arguments.AddRange(LasTools.SplitOptions(options));
 
@@ -74,15 +76,18 @@ namespace Heron
             run |= help;
 
             ///Without Run, a run that was started by a button is still shown when it finishes
+            ///Step 3: the key changes when the arguments or the source file change, which starts a new run (see LasToolsRuns in LasTools.cs)
             string key = string.Join("\n", arguments) + "\n" + File.GetLastWriteTimeUtc(filename).Ticks;
             var result = runs.Get(key, run ? cancel => LasTools.RunAsync("las2las", arguments, cancel) : null, out string failure);
 
             if (failure != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failure); return; }
             if (result == null) return; // not run yet, or still running
 
+            ///Step 4.  las2las prints its messages and help to the error stream, so that is what Info shows.
             result.AddMessages(this, "las2las");
             DA.SetData(1, result.Errors);
             if (help) return;
+            ///Only give the output file if las2las wrote it during this run (allowing for small differences in file times)
             if (result.ExitCode == 0 && File.Exists(output) && File.GetLastWriteTimeUtc(output) >= result.StartedUtc.AddSeconds(-2))
                 DA.SetData(0, output);
             else if (result.ExitCode == 0)
@@ -103,7 +108,7 @@ namespace Heron
             base.AfterSolveInstance();
         }
 
-        public override GH_Exposure Exposure => GH_Exposure.primary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 
