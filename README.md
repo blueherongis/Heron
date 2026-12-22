@@ -1,7 +1,7 @@
 # Heron
 Heron is a Grasshopper add-on which enables the import and export of GIS data into the Rhino 3d/Grasshopper environment, located, scaled and cropped based on Rhino's EarthAnchorPoint and a clipping polygon.  Heron is built on GDAL libraries and can import many GIS vector, raster and topographic file types, export vector GIS data and consume GIS REST services over the web.
 
-The add-on includes components in five categories.
+The add-on includes components in six categories.
 
 ![toolbar-v0_3_9](https://user-images.githubusercontent.com/13613796/147161114-da93d1f6-5e9b-4884-b33e-4ace94beb404.PNG)
 # 
@@ -11,8 +11,18 @@ Components for importing and exporting GIS data.
 - **Import Topo**: Create a topographic mesh from a raster file (IMG, HGT, ASCII, DEM, TIF, etc) clipped to a boundary.
 - **Import Raster**: Import georeferenced raster data.
 - **Import OSM**: Import vector OpenStreetMap data clipped to a boundary. Nodes, Ways and Relations are organized onto their own branches in the output.  Building massing will also be included if it exists in the OSM data.
-- **Import LAZ**: Import LAS & LAZ files. Built on laszip.net.
 - **Export Vector**: Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the WGS84 (EPSG:4326) spatial reference system.
+# 
+### Point Cloud
+Components for LAS and LAZ point clouds, built on LASzip.Net and LAStools.  How they work is described in [Heron/PointCloud/README.md](Heron/PointCloud/README.md).
+- **Import LAZ**: Import a LAS or LAZ file (or a URL to one, including COPC files) as Rhino point clouds placed with HeronSRS and the EarthAnchorPoint, filtered by a boundary, a height range and classes, and optionally split by class.  Points are read on several threads in the background.  With Keep LAS Data on, every point keeps its LAS data, such as classification, intensity and GPS time, even after points are removed, baked or saved.  If the EarthAnchorPoint is not set, Run sets it to the center of the file.
+- **Import LAZ Lite**: The same as Import LAZ, but the points keep the file's own coordinates, so no EarthAnchorPoint is needed and it runs headless.
+- **Export LAZ**: Export a point cloud to a LAZ file.  A point cloud imported with Keep LAS Data is written with all of its LAS data, in the original file's format and coordinate system.
+- **Color Point Cloud**: Color a point cloud by elevation, intensity, classification, return number, GPS time and other fields, using a gradient.
+- **Point Cloud LAS Info**: Show the LAS data a point cloud carries, including one baked to Rhino and referenced back.
+- **Las Info**: Detailed information about a LAS or LAZ file from lasinfo, with its extents in the file's coordinates and in the model.
+- **Las2Las**: Filter, clip, thin or convert a LAS or LAZ file with las2las and any of its options.  Information about the options can be found at https://github.com/LAStools/LAStools/blob/v2.0.5/bin/las2las_README.md.
+- **Las2Las Clip**: Clip a LAS or LAZ file to a box, Brep or closed curves, keeping every point's data and the file's coordinate system.
 # 
 ### GIS Tools
 Components for translating between Rhino and GIS coordinates and processing GIS data with GDAL programs.
@@ -64,4 +74,9 @@ Every build makes both the Windows version (`Heron/bin/<Configuration>/win`) and
 
 To debug on a Mac, open the repository folder in VS Code with the C# extension and run **Rhino 8 - netcore**. It builds Heron, then starts Rhino 8 and Grasshopper with the Debug Mac version loaded.
 
+The LAStools programs that Heron runs are in `Heron/LAStools`, one folder for Windows and one for Mac, and are copied into a `LAStools` folder next to Heron.gha.  `Heron/LAStools/README.md` says where they came from and how the Mac programs were built.
+
 To upgrade GDAL, change the versions of the `GDAL.*` packages (Windows) and the `MaxRev.Gdal.*` packages (Mac) in `Heron/Heron.csproj` to the same GDAL release, then test on both.
+#
+### Licenses
+Heron is released under the MIT License (see `LICENSE`).  It includes `lasinfo` and `las2las` from [LAStools](https://github.com/LAStools/LAStools) by rapidlasso GmbH, which are released under the GNU Lesser General Public License, version 2.1.  They are separate programs that Heron runs, and you may replace them with your own builds.  Their license and source details are in `Heron/LAStools`, and ship in the `LAStools` folder of each Heron package.
