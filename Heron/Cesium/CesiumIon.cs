@@ -151,6 +151,22 @@ namespace Heron
             return ep;
         }
 
+        /// <summary>
+        /// The logos ion asks to show with an asset (the Cesium ion logo, and e.g. Google's for Google tiles): one line
+        /// per image in the credits, with its description and address.
+        /// </summary>
+        public static IEnumerable<string> LogoNotes(IonEndpoint ep)
+        {
+            if (ep == null) yield break;
+            var html = string.Join(" ", ep.Attributions.Select(x => x.Html ?? ""));
+            foreach (Match m in Regex.Matches(html, "<img[^>]*?alt=\"([^\"]*)\"[^>]*?src=\"([^\"]*)\"|<img[^>]*?src=\"([^\"]*)\"[^>]*?alt=\"([^\"]*)\""))
+            {
+                string alt = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[4].Value;
+                string src = m.Groups[1].Success ? m.Groups[2].Value : m.Groups[3].Value;
+                yield return "Show the " + alt + " logo with the attribution: " + src;
+            }
+        }
+
         /// <summary>When a token stops working, read from the token itself (a JWT carries an "exp" time). Null if it has none.</summary>
         private static DateTime? TokenExpiry(string jwt)
         {

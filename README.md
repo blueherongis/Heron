@@ -56,6 +56,8 @@ Components for interacting with tile-based services and services requiring a tok
 - **Cesium ion Assets**: List the assets in your Cesium ion account with their IDs, names and types.  Requires a Cesium ion token with the assets:list scope.
 - **Cesium 3D Tiles AOI**: Download a Cesium ion 3D Tiles asset within a boundary, with the same detail throughout, such as Cesium OSM Buildings or a photogrammetry model, as meshes placed with the EarthAnchorPoint.  Feature properties, like each building's OpenStreetMap tags, are output as fields and values and kept as user text when baked.  Requires a Cesium ion token.
 - **Cesium 3D Tiles POI**: Like Cesium 3D Tiles AOI, but with more detail near Points of Interest and less farther away, so large areas stay manageable.  Requires a Cesium ion token.
+- **Cesium Terrain AOI**: Download Cesium ion terrain, such as Cesium World Terrain, within a boundary at one level of detail, as meshes placed with the EarthAnchorPoint.  Heights match the 3D Tiles components.  Requires a Cesium ion token.
+- **Cesium Terrain POI**: Like Cesium Terrain AOI, but with more detail near Points of Interest and less farther away.  Skirts hide the cracks between tiles of different detail.  Requires a Cesium ion token.
 #
 ### Utilities
 Non-GIS components 
