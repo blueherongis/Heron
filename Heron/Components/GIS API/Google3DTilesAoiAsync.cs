@@ -49,7 +49,7 @@ namespace Heron
     /// last solve sets the final outputs.
     /// Shares GoogleTilesApi / TilesetWalker / TileImporter (and their caches) with the regular component.
     /// </summary>
-    public class Google3DTilesAoiAsync : HeronComponent, IGH_BakeAwareObject
+    public class Google3DTilesAoiAsync : HeronComponent, IGH_BakeAwareObject, IUsesHeronSrs
     {
         // ---- Async job state (UI thread owns these fields unless noted) ----
         private const int MaxConcurrentDownloads = 5;

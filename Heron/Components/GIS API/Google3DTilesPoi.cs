@@ -27,7 +27,7 @@ using Grasshopper.Kernel.Types;
 namespace Heron
 {
     /// <summary>Downloads and imports Google 3D Tiles with detail falling off from points of interest. Rhino waits while it works.</summary>
-    public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject
+    public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject, IUsesHeronSrs
     {
         // Progress tracking
         private int totalTiles = 0;

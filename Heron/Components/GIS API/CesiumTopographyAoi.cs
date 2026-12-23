@@ -22,7 +22,7 @@ using SysEnv = System.Environment;
 
 namespace Heron
 {
-    public class CesiumTopographyAoi : HeronComponent
+    public class CesiumTopographyAoi : HeronComponent, IUsesHeronSrs
     {
         public CesiumTopographyAoi()
           : this("Cesium Topography AOI", "CesiumTopoAOI",

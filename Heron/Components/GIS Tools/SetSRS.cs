@@ -3,6 +3,7 @@ using Grasshopper.GUI.Canvas;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Attributes;
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
@@ -97,6 +98,9 @@ namespace Heron
                     }
                     
                     HeronSRS.Instance.SRS = heronSRSstring;
+                    // A new SRS with Update on: recompute the components that use the SRS straight away, so they don't
+                    // keep results made with the old one.
+                    if (update) this.OnPingDocument().ScheduleSolution(500, UpdateHeronComponents);
                     DA.SetData(0, wkt);                    
                 }
             }
@@ -108,19 +112,33 @@ namespace Heron
 
         }
 
-        private void UpdateHeronComponents(GH_Document doc)
-        {
-            ///Only recompute HeronSRS components
-            var heronComponents = new List<string>() {
+        /// <summary>
+        /// Older components that use the Heron SRS, by name or nickname. Newer ones say so themselves by implementing
+        /// IUsesHeronSrs (see below), so they don't need to be added here.
+        /// </summary>
+        internal static readonly List<string> HeronSrsComponents = new List<string>() {
                         "RESTRaster", "RESTVector","RESTTopo", "OSMRest",
                         "Import Vector", "Import Raster", "ImportOSM", "ImportTopo", "ExportVector",
                         "DDtoXY", "XYtoDD",
-                        "SlippyRaster", "Slippy Raster Custom", "SlippyTiles",
+                        "SlippyRaster", "Slippy Raster Custom", "SlippyRasterCustom", "SlippyTiles",
                         "MapboxRaster", "MapboxVector", "MapboxTopo"};
-            foreach (var obj in this.OnPingDocument().FindObjects(heronComponents, 100))
-            {
+
+        /// <summary>
+        /// Recomputes every component in the document that uses the Heron SRS: those that implement IUsesHeronSrs,
+        /// and the older ones named in HeronSrsComponents. Used by Update and by the button.
+        /// </summary>
+        internal static void ExpireSrsComponents(GH_Document doc)
+        {
+            if (doc == null) return;
+            var named = new HashSet<IGH_DocumentObject>(doc.FindObjects(HeronSrsComponents, 1000));
+            foreach (var obj in doc.Objects.Where(o => o is IUsesHeronSrs || named.Contains(o)).ToList())
                 obj.ExpireSolution(false);
-            }
+        }
+
+        private void UpdateHeronComponents(GH_Document doc)
+        {
+            ///Only recompute HeronSRS components
+            ExpireSrsComponents(this.OnPingDocument());
         }
 
 
@@ -257,16 +275,7 @@ namespace Heron
             if (ButtonDown)
             {
                 ///Only recompute HeronSRS components
-                var heronComponents = new List<string>() {
-                        "RESTRaster", "RESTVector","RESTTopo", "OSMRest",
-                        "Import Vector", "Import Raster", "ImportOSM", "ImportTopo", "ExportVector",
-                        "DDtoXY", "XYtoDD",
-                        "SlippyRaster", "SlippyRasterCustom", "SlippyTiles",
-                        "MapboxRaster", "MapboxVector", "MapboxTopo"};
-                foreach (var obj in Owner.OnPingDocument().FindObjects(heronComponents, 100))
-                {
-                    obj.ExpireSolution(false);
-                }
+                ExpireSrsComponents(Owner.OnPingDocument());
 
                 ButtonDown = false;
                 Owner.ExpireSolution(true);

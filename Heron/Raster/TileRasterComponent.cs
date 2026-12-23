@@ -22,7 +22,7 @@ using Rhino.Geometry;
 
 namespace Heron
 {
-    public abstract class TileRasterComponent : HeronComponent
+    public abstract class TileRasterComponent : HeronComponent, IUsesHeronSrs
     {
         protected TileRasterComponent(string name, string nickname, string description)
           : base(name, nickname, description, "GIS API")
