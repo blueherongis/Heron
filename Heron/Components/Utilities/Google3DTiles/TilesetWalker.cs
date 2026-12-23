@@ -85,6 +85,9 @@ namespace Heron.Utilities.Google3DTiles
         private readonly Point3d _aoiEcefMinExpanded, _aoiEcefMaxExpanded;
         private readonly double _aoiEcefRadiusExpanded;
         private readonly Box _aoiEcefBox;
+        // Boundary as longitude/latitude in degrees (with the relax margin), for "region" bounding volumes
+        private readonly bool _hasAoiDegrees;
+        private readonly double _aoiWest, _aoiSouth, _aoiEast, _aoiNorth;
 
         // POI = points of interest (POI components only)
         private readonly List<Point3d> _pois;
@@ -188,6 +191,17 @@ namespace Heron.Utilities.Google3DTiles
 
             // Translate the AOI to an ECEF oriented box for disjoint test
             _aoiEcefBox = GetAoiEcefBox(_aoiEcefCenter, _aoiEcefMinExpanded, _aoiEcefMaxExpanded);
+
+            try
+            {
+                var wgs = GeoUtils.AoiToWgs(aoiModel);
+                double marginLat = _relaxAoiMeters / 111320.0;
+                double marginLon = marginLat / Math.Max(0.01, Math.Cos(RhinoMath.ToRadians((wgs.minLat + wgs.maxLat) / 2)));
+                _aoiWest = wgs.minLon - marginLon; _aoiEast = wgs.maxLon + marginLon;
+                _aoiSouth = wgs.minLat - marginLat; _aoiNorth = wgs.maxLat + marginLat;
+                _hasAoiDegrees = true;
+            }
+            catch { _hasAoiDegrees = false; }
 
             // Approximate AOI size in meters. Only used for tiles with a "region" bounding volume (see PlanDownloadsCore).
             var diagonal = _aoiEcefMax - _aoiEcefMin;
@@ -358,10 +372,12 @@ namespace Heron.Utilities.Google3DTiles
                 }
                 fetchesInFlight++;
                 inc(group); // counted while in flight; the result's stack item takes the count over
-                System.Threading.Tasks.Task.Run(() =>
+                // Waiting for a turn ("await ... WaitAsync") doesn't hold a thread, so hundreds of waiting fetches
+                // can't use up the threads that the tile downloads need.
+                System.Threading.Tasks.Task.Run(async () =>
                 {
                     Tileset ts = null;
-                    fetchGate.Wait();
+                    await fetchGate.WaitAsync().ConfigureAwait(false);
                     try
                     {
                         for (int attempt = 0; attempt < 2 && ts == null && !Cancellation.IsCancellationRequested; attempt++)
@@ -370,7 +386,7 @@ namespace Heron.Utilities.Google3DTiles
                             catch (Exception ex)
                             {
                                 if (attempt == 1) NoteFetchFailure(stats, ex);
-                                else System.Threading.Thread.Sleep(300); // one retry (e.g. a transient HTTP error)
+                                else await System.Threading.Tasks.Task.Delay(300).ConfigureAwait(false); // one retry (e.g. a transient HTTP error)
                             }
                         }
                     }
@@ -764,7 +780,11 @@ namespace Heron.Utilities.Google3DTiles
             return dist <= _aoiEcefRadiusExpanded + sphereRadius;
         }
 
-        /// <summary>Region = a west/south/east/north rectangle (in radians) with a height range, converted to a box first.</summary>
+        /// <summary>
+        /// Region = a west/south/east/north rectangle (in radians) with a height range. Compared with the boundary's
+        /// longitude/latitude rectangle; heights are not checked. (Converting a region to a box only works for small
+        /// regions: Cesium OSM Buildings starts with a region covering the whole Earth.)
+        /// </summary>
         private bool IntersectsRegionEcef(double[] region)
         {
             if (region.Length < 6) return false;
@@ -772,6 +792,13 @@ namespace Heron.Utilities.Google3DTiles
             double south = RhinoMath.ToDegrees(region[1]);
             double east = RhinoMath.ToDegrees(region[2]);
             double north = RhinoMath.ToDegrees(region[3]);
+            if (_hasAoiDegrees)
+            {
+                if (north < _aoiSouth || south > _aoiNorth) return false;
+                if (west <= east) return !(east < _aoiWest || west > _aoiEast);
+                // The region crosses the 180th meridian: it is two rectangles, west..180 and -180..east.
+                return _aoiEast >= west || _aoiWest <= east;
+            }
             double minHeight = region[4];
             double maxHeight = region[5];
 
@@ -801,10 +828,15 @@ namespace Heron.Utilities.Google3DTiles
             try { var u = StripQuery(uri); if (u.StartsWith("http", System.StringComparison.OrdinalIgnoreCase)) u = new System.Uri(u).AbsolutePath; return u.EndsWith(".json", System.StringComparison.OrdinalIgnoreCase); }
             catch { return uri.IndexOf(".json", System.StringComparison.OrdinalIgnoreCase) >= 0; }
         }
+        /// <summary>True for a tile with a mesh: .glb (Google), or .b3dm, the older format many Cesium ion tilesets use.</summary>
         private static bool IsGlbUri(string uri)
         {
-            try { var u = StripQuery(uri); if (u.StartsWith("http", System.StringComparison.OrdinalIgnoreCase)) u = new System.Uri(u).AbsolutePath; return u.EndsWith(".glb", System.StringComparison.OrdinalIgnoreCase); }
-            catch { return uri.IndexOf(".glb", System.StringComparison.OrdinalIgnoreCase) >= 0; }
+            try
+            {
+                var u = StripQuery(uri); if (u.StartsWith("http", System.StringComparison.OrdinalIgnoreCase)) u = new System.Uri(u).AbsolutePath;
+                return u.EndsWith(".glb", System.StringComparison.OrdinalIgnoreCase) || u.EndsWith(".b3dm", System.StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return uri.IndexOf(".glb", System.StringComparison.OrdinalIgnoreCase) >= 0 || uri.IndexOf(".b3dm", System.StringComparison.OrdinalIgnoreCase) >= 0; }
         }
         private static string StripQuery(string uri) { int q = uri.IndexOf('?'); return q >= 0 ? uri.Substring(0, q) : uri; }
 

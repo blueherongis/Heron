@@ -53,6 +53,8 @@ Components for interacting with tile-based services and services requiring a tok
 - **Mapbox Raster**: Get raster imagery from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Topo**: Get mesh topography from a Mapbox service. Requires a Mapbox Token.
 - **Google Street View Panorama**: Download the Google Street View panorama nearest a point as one 360 degree image, with a textured sphere around the camera to view it from inside.  Requires a Google Maps Platform API key with the Map Tiles API enabled.
+- **Cesium ion Assets**: List the assets in your Cesium ion account with their IDs, names and types.  Requires a Cesium ion token with the assets:list scope.
+- **Cesium 3D Tiles**: Download a Cesium ion 3D Tiles asset within a boundary, such as Cesium OSM Buildings or a photogrammetry model, as meshes placed with the EarthAnchorPoint.  Feature properties, like each building's OpenStreetMap tags, are output as fields and values and kept as user text when baked.  Requires a Cesium ion token.
 #
 ### Utilities
 Non-GIS components 
