@@ -206,6 +206,23 @@ namespace Heron
             return list;
         }
 
+        // Asset names, per token and asset, so each is asked for once.
+        private static readonly Dictionary<string, string> _names = new Dictionary<string, string>();
+
+        /// <summary>
+        /// The asset's name in Cesium ion ("Bing Maps Aerial", "Cesium World Terrain"), or null if it can't be read
+        /// (the token needs the assets:read scope, which the default token has).
+        /// </summary>
+        public static string AssetName(string token, long assetId)
+        {
+            string key = CacheKey(token, assetId);
+            lock (_lock) { if (_names.TryGetValue(key, out var known)) return known; }
+            string name = null;
+            try { name = (string)GetJson($"{Api}/v1/assets/{assetId}", token, "Reading the asset's name")["name"]; } catch { }
+            lock (_lock) { _names[key] = name; }
+            return name;
+        }
+
         /// <summary>
         /// Plain text from an attribution's HTML: images become their description ("Cesium ion"), links their text,
         /// and a Markdown link [text](url) its text.

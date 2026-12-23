@@ -236,7 +236,7 @@ namespace Heron.Utilities.Google3DTiles
 
         /// <summary>
         /// Earth-centered (ECEF) points, given as three lists of coordinates, to model points: the same steps as
-        /// Orient. The lists are changed. Used directly by Cesium Terrain, which builds its meshes in model coordinates.
+        /// Orient. The lists are changed. Used directly by Cesium Topography, which builds its meshes in model coordinates.
         /// </summary>
         public Point3d[] EcefToModel(double[] x, double[] y, double[] z)
         {
