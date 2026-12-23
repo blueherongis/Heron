@@ -31,7 +31,7 @@ namespace Heron
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for data", GH_ParamAccess.item);
-            pManager.AddTextParameter("Folder Path", "folderPath", "Folder to save OSM vector files", GH_ParamAccess.item, Path.GetTempPath());
+            pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its RESTOSM subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
             pManager.AddTextParameter("Prefix", "prefix", "Prefix for OSM vector file name", GH_ParamAccess.item, OSMSource);
             pManager.AddTextParameter("Search Term", "searchTerm", "A basic search term to filter the response from the web service. For more advanced queries, use the overpassQL input.", GH_ParamAccess.item);
             pManager.AddTextParameter("Overpass Query Language API", "overpassQL", "Query string for the Overpass API.  " +
@@ -67,11 +67,9 @@ namespace Heron
 
             string folderPath = string.Empty;
             DA.GetData<string>(1, ref folderPath);
-            if (!Directory.Exists(folderPath))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Folder " + folderPath + " does not exist.  Using your system's temp folder " + Path.GetTempPath() + " instead.");
-                folderPath = Path.GetTempPath();
-            }
+            // Files go in the RESTOSM subfolder of the shared Heron cache, or of the folder given (see HeronCache.cs).
+            folderPath = HeronCache.Folder(folderPath, "RESTOSM", out string folderWarning);
+            if (folderWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, folderWarning);
 
             string prefix = string.Empty;
             DA.GetData<string>(2, ref prefix);

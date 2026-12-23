@@ -50,12 +50,7 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            string defaultCacheFolder;
-            var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            if (!string.IsNullOrEmpty(rhinoDocPath))
-                defaultCacheFolder = Path.Combine(Path.GetDirectoryName(rhinoDocPath), "Heron3DTilesCache");
-            else
-                defaultCacheFolder = Path.Combine(SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData), "Heron3DTilesCache");
+            string defaultCacheFolder = HeronCache.Root; // see HeronCache.cs
 
             p.AddPointParameter("Point of Interest", "P", "Point of Interest (POI) to center LOD levels around. " +
                 "Multiple points can be used to increase detail at multiple locations within the boundary.", GH_ParamAccess.list);
@@ -73,7 +68,7 @@ namespace Heron
                 "4k at 60deg FOV ~= 1870\r\n " +
                 "720p at 60deg FOV ~= 620\r\n " +
                 "This component is not related to the Rhino viewports, so K needs to be set manually.", GH_ParamAccess.item, 600);
-            p.AddTextParameter("Cache Folder", "Fp", "Folder path to store tile cache (.glb files).", GH_ParamAccess.item, defaultCacheFolder);
+            p.AddTextParameter("Cache Folder", "Fp", "Parent folder for downloaded tiles; they go in its Google3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
         }

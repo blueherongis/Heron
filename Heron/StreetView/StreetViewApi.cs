@@ -55,7 +55,7 @@ namespace Heron
         private static readonly Dictionary<string, (string Token, DateTime Expires)> _sessions = new Dictionary<string, (string, DateTime)>();
 
         /// <summary>The folder where panorama images are kept until they expire.</summary>
-        public static string Folder => Path.Combine(Path.GetTempPath(), "Heron", "StreetView");
+        public static string Folder => Path.Combine(HeronCache.Root, "StreetView"); // see HeronCache.cs
 
         /// <summary>Step 1: a session token for Street View, made once per key and reused until it is about to expire.</summary>
         public static async Task<string> SessionAsync(string key, CancellationToken cancel)
