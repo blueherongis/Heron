@@ -23,6 +23,23 @@ namespace Heron
         // For background downloads: no time limit, because large OSM searches can take minutes to start.
         private static readonly HttpClient _httpNoLimit = new HttpClient(_handler, false) { Timeout = Timeout.InfiniteTimeSpan };
 
+        /// <summary>
+        /// An environment variable, such as an API key, or null. A program only sees the variables that were set when it
+        /// started, so on Windows this also looks in the saved user and system variables: a key added while Rhino is
+        /// open is found without restarting Rhino. (On a Mac only the first lookup applies.)
+        /// </summary>
+        public static string EnvironmentValue(string name)
+        {
+            string v = Environment.GetEnvironmentVariable(name);
+            if (string.IsNullOrWhiteSpace(v) && OperatingSystem.IsWindows())
+            {
+                try { v = Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.User); } catch { }
+                if (string.IsNullOrWhiteSpace(v))
+                    try { v = Environment.GetEnvironmentVariable(name, EnvironmentVariableTarget.Machine); } catch { }
+            }
+            return string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+        }
+
         /// <summary>The name Heron gives to servers that ask for one.</summary>
         public const string UserAgent = "heron (blueherongis@gmail.com)";
 

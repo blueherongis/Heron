@@ -68,6 +68,10 @@ namespace Heron.Utilities.Google3DTiles
                 var result = new TileImportSession.RawTile { File = fp, TexturePaths = new List<string>(), Managed = true };
                 result.Copyright = json["asset"]?["copyright"]?.ToString();
 
+                // Properties of each feature (e.g. each building), saved next to the GLB when a Cesium ion tile was downloaded.
+                // With them, a mesh holding many features is split into one mesh per feature, each carrying its properties.
+                var featureProps = FeatureProperties.Read(fp);
+
                 var jsonNodes = json["nodes"] as JArray;
                 var scene = model.DefaultScene ?? model.LogicalScenes.FirstOrDefault();
                 if (scene == null) { reason = "no scene"; return false; }
@@ -129,6 +133,13 @@ namespace Heron.Utilities.Google3DTiles
                             }
                             if (mesh.Faces.Count == 0) continue;
 
+                            // Which feature each vertex belongs to (3D Tiles "_BATCHID")
+                            var batchAcc = featureProps != null ? prim.GetVertexAccessor("_BATCHID") : null;
+                            var batchIds = batchAcc?.AsScalarArray();
+                            List<Mesh> parts = (batchIds != null && batchIds.Count == pos.Count)
+                                ? FeatureProperties.SplitByFeature(mesh, i => (int)Math.Round(batchIds[i]), featureProps)
+                                : new List<Mesh> { mesh };
+
                             // Base colour texture -> file next to the GLB (re-used if the same image is already there)
                             string texPath = null;
                             var image = prim.Material?.FindChannel("BaseColor")?.Texture?.PrimaryImage;
@@ -154,8 +165,11 @@ namespace Heron.Utilities.Google3DTiles
                                     texByImage[image.LogicalIndex] = texPath;
                                 }
                             }
-                            result.EcefMeshes.Add(mesh);
-                            result.TexturePaths.Add(texPath);
+                            foreach (var part in parts)
+                            {
+                                result.EcefMeshes.Add(part);
+                                result.TexturePaths.Add(texPath);
+                            }
                         }
                     }
                     foreach (var child in node.VisualChildren) Visit(child, world);
@@ -163,7 +177,12 @@ namespace Heron.Utilities.Google3DTiles
 
                 foreach (var n in scene.VisualChildren) Visit(n, Transform.Identity);
 
-                if (result.EcefMeshes.Count == 0) { reason = "no triangle meshes"; return false; }
+                if (result.EcefMeshes.Count == 0)
+                {
+                    // A tile with no meshes at all is empty (Cesium OSM Buildings has some): nothing to show, and no error.
+                    if (!(json["meshes"] is JArray jm) || jm.Count == 0) { raw = result; return true; }
+                    reason = "no triangle meshes"; return false;
+                }
                 raw = result;
                 return true;
             }

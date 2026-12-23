@@ -160,17 +160,12 @@ namespace Heron.Utilities.Google3DTiles
                 if (string.IsNullOrEmpty(tex)) { list.Add(new GH_Material(System.Drawing.Color.White)); continue; }
                 if (!_materialByTexture.TryGetValue(tex, out var ghm))
                 {
-                    var name = "G3DTile-" + Path.GetFileNameWithoutExtension(tex);
-                    var m = new Material { Name = name, DiffuseColor = System.Drawing.Color.White };
-                    m.SetBitmapTexture(tex);
-                    var rmat = Rhino.Render.RenderMaterial.CreateBasicMaterial(m, null);
-                    if (rmat != null)
-                    {
-                        rmat.Name = name;
-                        ghm = new GH_Material(rmat);
-                        rmat.Dispose();
-                    }
-                    else ghm = new GH_Material(System.Drawing.Color.White);
+                    // A display material (the kind Grasshopper's Create Material makes) with the texture. Making a render
+                    // material here instead took about 65 ms per tile on the UI thread; this takes under 1 ms. Baking
+                    // still gives each object a render material with the texture (TilePreview.Bake).
+                    var dm = new Rhino.Display.DisplayMaterial(System.Drawing.Color.White);
+                    try { dm.SetBitmapTexture(tex, true); } catch { }
+                    ghm = new GH_Material(dm);
                     TilePreview.RegisterTexture(ghm, tex);
                     _materialByTexture[tex] = ghm;
                 }
@@ -242,6 +237,9 @@ namespace Heron.Utilities.Google3DTiles
                 verts.SetVertex(i, mp);
             }
 
+            // Drop faces with no area (two corners at the same place): some photogrammetry tiles have them, and
+            // Rhino won't bake a mesh that does.
+            ecefMesh.Faces.CullDegenerateFaces();
             // Split sharp edges (over 10 degrees) so buildings don't look smoothed, then drop unused vertices.
             ecefMesh.Unweld(RhinoMath.ToRadians(10), false);
             ecefMesh.Normals.ComputeNormals();

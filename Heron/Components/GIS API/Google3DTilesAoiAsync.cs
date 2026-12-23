@@ -237,6 +237,40 @@ namespace Heron
         protected virtual string ReadExtraInputs(IGH_DataAccess da, out string error) { error = null; return ""; }
         /// <summary>Build the walker (UI thread).</summary>
         protected virtual TilesetWalker CreateWalker(GoogleTilesApi api, Polyline aoi, int maxLod) => new TilesetWalker(api, aoi, maxLod);
+        /// <summary>Where the tiles come from. Cesium 3D Tiles uses Cesium ion instead of Google.</summary>
+        protected virtual GoogleTilesApi CreateApi(string apiKey, string cacheFolder) => new GoogleTilesApi(apiKey, cacheFolder);
+        /// <summary>Environment variable read when the key input is empty, and what the key is called in messages.</summary>
+        protected virtual string KeyVariable => "HERONGOOGLEAPIKEY";
+        protected virtual string KeyName => "API Key";
+        /// <summary>
+        /// Attribution for the finished tiles, from the copyright text found in them. Google: that text, which must be
+        /// shown with the Google Maps logo.
+        /// </summary>
+        protected virtual string MakeAttribution(HashSet<string> copyrights, List<string> info)
+        {
+            if (copyrights.Count > 0)
+            {
+                var attribution = string.Join("; ", copyrights);
+                info.Add($"Attribution extracted from {copyrights.Count} GLB file(s): " + attribution);
+                info.Add("IMPORTANT: Display the Google Maps logo with this attribution text.");
+                info.Add("See: https://developers.google.com/maps/documentation/tile/policies#logo");
+                return attribution;
+            }
+            info.Add("No copyright found in GLB files; using default: © Google");
+            return "© Google";
+        }
+        /// <summary>The boundary's bounding box in model coordinates, from the latest solve.</summary>
+        protected BoundingBox AoiBounds { get; private set; } = BoundingBox.Empty;
+        /// <summary>False for a mesh to leave out of the outputs and preview. Google: every mesh is kept.</summary>
+        protected virtual bool KeepMesh(Mesh mesh) => true;
+        /// <summary>Outputs after Attribution (index 5 on). Google: the logo.</summary>
+        protected virtual void SetExtraOutputs(IGH_DataAccess da, List<Mesh> meshes)
+        {
+            // TODO: Replace with actual Google Maps logo from resources once added
+            // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
+            var logo = CreateGoogleMapsLogoPlaceholder();
+            da.SetData(5, new Grasshopper.Kernel.Types.GH_ObjectWrapper(logo));
+        }
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
@@ -389,15 +423,15 @@ namespace Heron
             da.GetData(InFolder, ref cacheFolder);
             if (!da.GetData(InKey, ref apiKey) || string.IsNullOrWhiteSpace(apiKey))
             {
-                var envKey = System.Environment.GetEnvironmentVariable("HERONGOOGLEAPIKEY");
+                var envKey = HeronHttp.EnvironmentValue(KeyVariable); // also finds a key saved after Rhino started (Windows)
                 if (envKey is string && !string.IsNullOrWhiteSpace(envKey))
                 {
                     apiKey = envKey;
                 }
                 else
                 {
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "API Key is required.");
-                    SetOutputs(da, new List<string> { "Error: API Key is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, KeyName + " is required.");
+                    SetOutputs(da, new List<string> { "Error: " + KeyName + " is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
                     return;
                 }
             }
@@ -448,6 +482,7 @@ namespace Heron
                 return;
             }
             var aoiBounds = aoi.BoundingBox;
+            AoiBounds = aoiBounds;
 
             // WGS84 AOI bounds for Manifest
             double minLon = 0, minLat = 0, maxLon = 0, maxLat = 0;
@@ -490,6 +525,11 @@ namespace Heron
                     }
                     // Delete tile files (and their .meta files)
                     foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.meta"))
+                    {
+                        try { File.Delete(f); } catch { }
+                    }
+                    // Feature properties (Cesium ion tiles)
+                    foreach (var f in Directory.EnumerateFiles(cacheFolder, "*.glb.props.json"))
                     {
                         try { File.Delete(f); } catch { }
                     }
@@ -593,7 +633,7 @@ namespace Heron
                 info.Add("Manifest found: " + Path.GetFileName(manifestPath));
                 
                 // VALIDATE CACHE EXPIRATION
-                var api = new GoogleTilesApi(apiKey, cacheFolder);
+                var api = CreateApi(apiKey, cacheFolder);
                 int expired = ValidateCachedTiles(api, manifestPath, info, download);
                 
                 var manifestTilePaths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
@@ -668,7 +708,7 @@ namespace Heron
                 };
 
                 // The walker reads the active doc / EarthAnchorPoint in its constructor: build it here on the UI thread.
-                var api = new GoogleTilesApi(apiKey, cacheFolder);
+                var api = CreateApi(apiKey, cacheFolder);
                 var walker = CreateWalker(api, aoi, maxLod);
 
                 var carrySeed = new List<string>(_shownFiles); // CancelJob inside StartJob clears the accumulators
@@ -1192,10 +1232,7 @@ namespace Heron
             {
                 if (token.IsCancellationRequested) return null;
                 var root = api.GetRootTileset();
-                result.Info.Add(api.LastRootFromCache
-                    ? "Root tileset reused from memory (no billable root request)."
-                    : "Root tileset fetched from Google (billable root request).");
-                result.Info.Add("Root tileset network fetches this Rhino session: " + GoogleTilesApi.RootNetworkFetchCount);
+                result.Info.AddRange(api.RootInfo());
                 result.Info.Add(string.Format("AOI WGS84: [{0:F6},{1:F6}]–[{2:F6},{3:F6}]", ctx.MinLon, ctx.MinLat, ctx.MaxLon, ctx.MaxLat));
                 result.Info.Add(string.Format("AOI Model: [{0:F2},{1:F2}]–[{2:F2},{3:F2}]", ctx.AoiBounds.Min.X, ctx.AoiBounds.Min.Y, ctx.AoiBounds.Max.X, ctx.AoiBounds.Max.Y));
 
@@ -1316,7 +1353,7 @@ namespace Heron
                 if (token.IsCancellationRequested) return null;
 
                 foreach (var line in walker.Stats.ToInfoLines()) result.Info.Add(line);
-                result.Info.Add(string.Format("Child tilesets from disk: {0}, from Google: {1} (up to {2} at a time)", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork, ConcurrentChildFetches));
+                result.Info.Add(string.Format("Child tilesets from disk: {0}, from {3}: {1} (up to {2} at a time)", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork, ConcurrentChildFetches, api.ServerName));
                 result.Planned = plan.Count;
                 if (plan.Count == 0)
                 {
@@ -1339,7 +1376,7 @@ namespace Heron
 
                 result.Info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, result.Tiles.Count, result.TotalBytes));
                 int fromDisk = result.Tiles.Count(r => r.FromCache);
-                result.Info.Add(string.Format("Tiles from disk cache: {0}, downloaded from Google: {1}", fromDisk, result.Tiles.Count - fromDisk));
+                result.Info.Add(string.Format("Tiles from disk cache: {0}, downloaded from {2}: {1}", fromDisk, result.Tiles.Count - fromDisk, api.ServerName));
                 if (api.ExpiredTilesKept > 0) result.Info.Add(string.Format("Expired tiles that could not be downloaded again (old copies used): {0}", api.ExpiredTilesKept));
                 result.Info.Add(string.Format("Concurrent downloads: {0}", MaxConcurrentDownloads));
                 if (skipped > 0) result.Info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skipped, ctx.MaxSizeGb));
@@ -1438,21 +1475,7 @@ namespace Heron
             var copyrights = accCopyrights;
             info.AddRange(accNotes);
 
-            if (files.Count > 0)
-            {
-                if (copyrights.Count > 0)
-                {
-                    attribution = string.Join("; ", copyrights);
-                    info.Add($"Attribution extracted from {copyrights.Count} GLB file(s): " + attribution);
-                    info.Add("IMPORTANT: Display the Google Maps logo with this attribution text.");
-                    info.Add("See: https://developers.google.com/maps/documentation/tile/policies#logo");
-                }
-                else
-                {
-                    attribution = "© Google";
-                    info.Add("No copyright found in GLB files; using default: " + attribution);
-                }
-            }
+            if (files.Count > 0) attribution = MakeAttribution(copyrights, info);
 
             if (meshes.Count > 0)
             {
@@ -1715,18 +1738,22 @@ namespace Heron
 
         /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
-        { 
+        {
+            // Leave out meshes a variant doesn't want (Cesium 3D Tiles: buildings outside the boundary).
+            if (meshes.Count > 0 && meshes.Count == mats.Count)
+            {
+                var keptMeshes = new List<Mesh>(); var keptMats = new List<object>();
+                for (int i = 0; i < meshes.Count; i++)
+                    if (KeepMesh(meshes[i])) { keptMeshes.Add(meshes[i]); keptMats.Add(mats[i]); }
+                if (keptMeshes.Count != meshes.Count) { meshes = keptMeshes; mats = keptMats; }
+            }
             _preview.Set(meshes, mats);
             da.SetDataList(0, info); 
             da.SetDataList(1, files); 
             da.SetDataList(2, meshes); 
             da.SetDataList(3, mats); 
             da.SetData(4, attribution);
-            
-            // TODO: Replace with actual Google Maps logo from resources once added
-            // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
-            var logo = CreateGoogleMapsLogoPlaceholder();
-            da.SetData(5, new Grasshopper.Kernel.Types.GH_ObjectWrapper(logo));
+            SetExtraOutputs(da, meshes);
         }
         
         private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()

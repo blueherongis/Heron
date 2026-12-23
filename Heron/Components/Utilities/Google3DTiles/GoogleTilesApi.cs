@@ -23,6 +23,8 @@ namespace Heron.Utilities.Google3DTiles
     /// <summary>
     /// Fetches tilesets and tiles from Google, using cached copies when they are still allowed to be used.
     /// The components create a new one for each solve or job; the root cache below is static, so it is shared by all of them.
+    /// Other 3D Tiles servers (Cesium ion) use a subclass that replaces the "virtual" parts: where the root comes from,
+    /// how a request is sent, and what is done with a downloaded tile.
     /// </summary>
     public class GoogleTilesApi
     {
@@ -119,13 +121,25 @@ namespace Heron.Utilities.Google3DTiles
             }
         }
 
+        /// <summary>Who sends the tiles, for the Info output.</summary>
+        public virtual string ServerName => "Google";
+
+        /// <summary>Lines for the Info output about where the last GetRootTileset() came from.</summary>
+        public virtual IEnumerable<string> RootInfo()
+        {
+            yield return LastRootFromCache
+                ? "Root tileset reused from memory (no billable root request)."
+                : "Root tileset fetched from Google (billable root request).";
+            yield return "Root tileset network fetches this Rhino session: " + RootNetworkFetchCount;
+        }
+
         /// <summary>
         /// True if the last GetRootTileset() call on this instance was served from the in-memory cache (no billable request).
         /// </summary>
-        public bool LastRootFromCache { get; private set; }
+        public bool LastRootFromCache { get; protected set; }
 
         /// <summary>Returns the top of the tile tree, from memory if possible (see GetRootTilesetJson).</summary>
-        public Tileset GetRootTileset()
+        public virtual Tileset GetRootTileset()
         {
             var json = GetRootTilesetJson(_apiKey, out var session, out var fromCache);
             LastRootFromCache = fromCache;
@@ -199,7 +213,7 @@ namespace Heron.Utilities.Google3DTiles
                 {
                     try
                     {
-                        var cachedTs = JsonConvert.DeserializeObject<Tileset>(File.ReadAllText(cachePath));
+                        var cachedTs = ParseTileset(File.ReadAllText(cachePath), relativeJsonUri);
                         if (cachedTs != null)
                         {
                             System.Threading.Interlocked.Increment(ref _childFromDisk);
@@ -213,7 +227,7 @@ namespace Heron.Utilities.Google3DTiles
             // 2. Network. child.content.uri can be relative ('/v1/3dtiles/...json') — BuildUrl handles host + key + session
             var url = BuildUrl(relativeJsonUri);
             var json = GetString(url, out var cacheMetadata);
-            var ts = JsonConvert.DeserializeObject<Tileset>(json) ?? throw new Exception("Failed to parse child tileset.");
+            var ts = ParseTileset(json, relativeJsonUri) ?? throw new Exception("Failed to parse child tileset.");
             System.Threading.Interlocked.Increment(ref _childFromNetwork);
             // Remember the session token if the link carries one.
             TryCaptureSessionFromUri(relativeJsonUri);
@@ -233,12 +247,21 @@ namespace Heron.Utilities.Google3DTiles
             return ts;
         }
 
+        /// <summary>Reads a child tileset. jsonUri is where it came from, for servers whose links are relative to it.</summary>
+        protected virtual Tileset ParseTileset(string json, string jsonUri) => JsonConvert.DeserializeObject<Tileset>(json);
+
+        /// <summary>
+        /// Put in front of every cache file name, so tiles of different servers or datasets sharing a cache folder never
+        /// get the same name. Empty for Google, so Google tiles keep the names they already have.
+        /// </summary>
+        protected virtual string CacheKeyPrefix => string.Empty;
+
         /// <summary>Cache path for a child tileset: {cache}/tilesets/{sha1}.json.</summary>
         public string GetChildTilesetCachePath(string jsonUri, string stableKey)
         {
-            string basis = !string.IsNullOrEmpty(stableKey)
+            string basis = CacheKeyPrefix + (!string.IsNullOrEmpty(stableKey)
                 ? "tileset|" + stableKey
-                : NormalizeTileUriForCache(jsonUri);
+                : NormalizeTileUriForCache(jsonUri));
             return Path.Combine(_cacheFolder, ChildTilesetFolderName, Sha1(basis) + ".json");
         }
 
@@ -317,7 +340,7 @@ namespace Heron.Utilities.Google3DTiles
         {
             long bytes;
             // Fetch tile content and validate it is a GLB
-            using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
+            using (var resp = Send(HttpMethod.Get, url))
             {
                 if (!resp.IsSuccessStatusCode)
                 {
@@ -325,24 +348,7 @@ namespace Heron.Utilities.Google3DTiles
                     throw new Exception($"HTTP {(int)resp.StatusCode} when fetching tile content.");
                 }
 
-                var data = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
-
-                // "Magic" = the fixed first bytes that identify a file type.
-                // Validate GLB magic: 'glTF' (0x67 0x6C 0x54 0x46)
-                bool looksGlb = data != null && data.Length >= 4 &&
-                                data[0] == 0x67 && data[1] == 0x6C && data[2] == 0x54 && data[3] == 0x46;
-
-                if (!looksGlb)
-                {
-                    // Helpful error to catch JSON replies or redirects without session
-                    if (data != null && data.Length > 0 && (data[0] == (byte)'{' || data[0] == (byte)'['))
-                    {
-                        throw new Exception($"Expected GLB but received JSON for URI '{relativeGlbUri}'. " +
-                                            $"This usually means the content URI points to a tileset (.json) " +
-                                            $"or the request missed a required session parameter.");
-                    }
-                    throw new Exception($"Downloaded content is not a GLB (bad magic) for URI '{relativeGlbUri}'.");
-                }
+                var data = PrepareContent(resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult(), relativeGlbUri, local);
 
                 // A newer version of a tile we already had: meshes in memory were made from the old one.
                 // (If the content is the same, they can still be used.)
@@ -358,6 +364,36 @@ namespace Heron.Utilities.Google3DTiles
             // Capture session token from the original relative URI if present
             TryCaptureSessionFromUri(relativeGlbUri);
             return bytes;
+        }
+
+        /// <summary>
+        /// Checks a downloaded tile and returns the bytes to save as the .glb file. Google sends GLB files only;
+        /// other servers may send other tile formats, which a subclass turns into GLB here. Throws if it is not a tile.
+        /// </summary>
+        /// <param name="local">Where the GLB will be saved, for files that go with it.</param>
+        protected virtual byte[] PrepareContent(byte[] data, string uri, string local)
+        {
+            // "Magic" = the fixed first bytes that identify a file type.
+            // Validate GLB magic: 'glTF' (0x67 0x6C 0x54 0x46)
+            bool looksGlb = data != null && data.Length >= 4 &&
+                            data[0] == 0x67 && data[1] == 0x6C && data[2] == 0x54 && data[3] == 0x46;
+            if (looksGlb) return data;
+
+            // Helpful error to catch JSON replies or redirects without session
+            if (data != null && data.Length > 0 && (data[0] == (byte)'{' || data[0] == (byte)'['))
+            {
+                throw new Exception($"Expected GLB but received JSON for URI '{uri}'. " +
+                                    $"This usually means the content URI points to a tileset (.json) " +
+                                    $"or the request missed a required session parameter.");
+            }
+            throw new Exception($"Downloaded content is not a GLB (bad magic) for URI '{uri}'.");
+        }
+
+        /// <summary>Sends one request and waits for the answer. Subclasses add their sign-in here.</summary>
+        protected virtual HttpResponseMessage Send(HttpMethod method, string url)
+        {
+            using (var req = new HttpRequestMessage(method, url))
+                return _http.SendAsync(req).GetAwaiter().GetResult();
         }
 
         /// <summary>True if the file holds exactly these bytes.</summary>
@@ -382,10 +418,10 @@ namespace Heron.Utilities.Google3DTiles
         /// </summary>
         public string GetGlbCachePath(string glbUri, string stableKey)
         {
-            string basis = !string.IsNullOrEmpty(stableKey)
+            string basis = CacheKeyPrefix + (!string.IsNullOrEmpty(stableKey)
                 // The SHA-1 hash turns the long identity text into a short, valid file name.
                 ? "tile|" + stableKey
-                : NormalizeTileUriForCache(glbUri);
+                : NormalizeTileUriForCache(glbUri));
             return Path.Combine(_cacheFolder, Sha1(basis) + ".glb");
         }
 
@@ -509,8 +545,7 @@ namespace Heron.Utilities.Google3DTiles
             try
             {
                 var url = BuildUrl(relativeGlbUri);
-                using (var req = new HttpRequestMessage(HttpMethod.Head, url))
-                using (var resp = _http.SendAsync(req).GetAwaiter().GetResult())
+                using (var resp = Send(HttpMethod.Head, url))
                 {
                     if (!resp.IsSuccessStatusCode) return -1;
                     if (resp.Content.Headers.ContentLength.HasValue)
@@ -622,8 +657,11 @@ namespace Heron.Utilities.Google3DTiles
             int code = (int)status;
             if (code != 400 && code != 401 && code != 403) return;
             if (System.Threading.Interlocked.Exchange(ref _rootInvalidated, 1) != 0) return;
-            InvalidateRootCache(_apiKey);
+            OnSessionRejected();
         }
+
+        /// <summary>The server turned down a request (expired session or sign-in): forget the cached root so the next solve starts fresh.</summary>
+        protected virtual void OnSessionRejected() => InvalidateRootCache(_apiKey);
 
         /// <summary>
         /// Finds the first "session=" value in the raw root JSON (it appears in child content URIs).
@@ -647,7 +685,7 @@ namespace Heron.Utilities.Google3DTiles
         }
 
         /// <summary>Turns a link from a tileset into a full URL with the API key and session token.</summary>
-        private string BuildUrl(string relative)
+        protected virtual string BuildUrl(string relative)
         {
             // relative like: /v1/3dtiles/....glb?session=abc... or .../tileset.json?session=...
             string url = relative;
@@ -667,7 +705,7 @@ namespace Heron.Utilities.Google3DTiles
         private string GetString(string url, out TileCacheMetadata cacheMetadata)
         {
             string s;
-            using (var resp = _http.GetAsync(url).GetAwaiter().GetResult())
+            using (var resp = Send(HttpMethod.Get, url))
             {
                 if (!resp.IsSuccessStatusCode)
                 {

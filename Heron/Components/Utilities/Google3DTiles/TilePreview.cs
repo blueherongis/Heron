@@ -123,6 +123,9 @@ namespace Heron.Utilities.Google3DTiles
                         a.MaterialSource = ObjectMaterialSource.MaterialFromObject;
                     }
                 }
+                // Properties of the feature (e.g. a building in Cesium OSM Buildings) become the object's attribute user text.
+                var props = mesh.GetUserStrings();
+                foreach (string k in props) a.SetUserString(k, props[k]);
                 var id = doc.Objects.AddMesh(mesh, a);
                 if (id != Guid.Empty) ids.Add(id);
             }
