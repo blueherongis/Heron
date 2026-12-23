@@ -92,6 +92,8 @@ namespace Heron.Utilities.Google3DTiles
         // POI = points of interest (POI components only)
         private readonly List<Point3d> _pois;
         private readonly PointCloud _poisEcefCloud = new PointCloud();
+        // The POIs as longitude/latitude (degrees) and height, for tiles whose bounding volume is a region.
+        private readonly List<(double Lon, double Lat, double H)> _poisDegrees = new List<(double, double, double)>();
         private readonly double _maxSSE;
         private readonly double _k;
 
@@ -220,6 +222,8 @@ namespace Heron.Utilities.Google3DTiles
                     {
                         var pt = GeoUtils.ModelToEcefPoint(poi);
                         _poisEcefCloud.Add(pt);
+                        var d = GeoUtils.EcefToWgs84Gdal(pt);
+                        _poisDegrees.Add((d.lonDeg, d.latDeg, d.h));
                     }
                 }
                 catch (Exception ex)
@@ -436,9 +440,7 @@ namespace Heron.Utilities.Google3DTiles
                 bool withinMaxSse = false;
                 if (usePoi && _poisEcefCloud.IsValid && node.BoundingVolume != null)
                 {
-                    var bboxCenter = GetEcefBox(node.BoundingVolume.Box).Center;
-                    var cp = _poisEcefCloud.ClosestPoint(bboxCenter);
-                    distance = _poisEcefCloud[cp].Location.DistanceTo(bboxCenter);
+                    distance = PoiDistance(node.BoundingVolume);
                     // The same error looks smaller from farther away, so far tiles pass with less detail.
                     sse = (_k * node.GeometricError) / Math.Max(distance, 1.0); // prevent div by zero
                     if (sse > _maxSSE)
@@ -606,6 +608,64 @@ namespace Heron.Utilities.Google3DTiles
                 return childTileset;
             }
             catch { return null; }
+        }
+
+        /// <summary>
+        /// POI mode: distance in meters from the nearest POI to a tile, used to judge how much detail the tile needs.
+        ///   - box (Google's tiles): to the box center, as before
+        ///   - sphere (e.g. Cesium photogrammetry): to the sphere's surface, 0 inside it
+        ///   - region (e.g. Cesium OSM Buildings): to the closest point of the region. Regions near the top of a tileset
+        ///     cover whole continents, so their center could be thousands of km from a POI inside them.
+        /// </summary>
+        private double PoiDistance(BoundingVolume bv)
+        {
+            if (bv.Box != null && bv.Box.Length >= 12)
+            {
+                var c = GetEcefBox(bv.Box).Center;
+                return _poisEcefCloud[_poisEcefCloud.ClosestPoint(c)].Location.DistanceTo(c);
+            }
+            if (bv.Sphere != null && bv.Sphere.Length >= 4)
+            {
+                var c = new Point3d(bv.Sphere[0], bv.Sphere[1], bv.Sphere[2]);
+                return Math.Max(0, _poisEcefCloud[_poisEcefCloud.ClosestPoint(c)].Location.DistanceTo(c) - bv.Sphere[3]);
+            }
+            if (bv.Region != null && bv.Region.Length >= 6 && _poisDegrees.Count == _poisEcefCloud.Count)
+            {
+                double west = RhinoMath.ToDegrees(bv.Region[0]), south = RhinoMath.ToDegrees(bv.Region[1]);
+                double east = RhinoMath.ToDegrees(bv.Region[2]), north = RhinoMath.ToDegrees(bv.Region[3]);
+                double best = double.MaxValue;
+                for (int i = 0; i < _poisDegrees.Count; i++)
+                {
+                    var p = _poisDegrees[i];
+                    // Move the POI to the nearest spot inside the region (longitude, latitude and height each kept
+                    // within the region's range), then measure the straight line to it.
+                    double lon = ClampLongitude(p.Lon, west, east);
+                    double lat = Math.Min(Math.Max(p.Lat, south), north);
+                    double h = Math.Min(Math.Max(p.H, bv.Region[4]), bv.Region[5]);
+                    best = Math.Min(best, _poisEcefCloud[i].Location.DistanceTo(WgsToEcef(lon, lat, h)));
+                }
+                return best;
+            }
+            return 1.0; // unknown shape: treat as close, so it gets full detail
+        }
+
+        /// <summary>A longitude moved into west..east, or to the nearer edge. Handles ranges across the 180th meridian.</summary>
+        private static double ClampLongitude(double lon, double west, double east)
+        {
+            bool inside = west <= east ? (lon >= west && lon <= east) : (lon >= west || lon <= east);
+            if (inside) return lon;
+            double Gap(double a, double b) { double g = Math.Abs(a - b) % 360; return g > 180 ? 360 - g : g; }
+            return Gap(lon, west) <= Gap(lon, east) ? west : east;
+        }
+
+        /// <summary>Longitude/latitude (degrees) and height above the WGS84 ellipsoid to Earth-centered (ECEF) meters.</summary>
+        private static Point3d WgsToEcef(double lonDeg, double latDeg, double h)
+        {
+            const double a = 6378137.0, e2 = 6.69437999014e-3; // WGS84 radius at the equator, and its eccentricity squared
+            double lon = RhinoMath.ToRadians(lonDeg), lat = RhinoMath.ToRadians(latDeg);
+            double sinLat = Math.Sin(lat), cosLat = Math.Cos(lat);
+            double n = a / Math.Sqrt(1 - e2 * sinLat * sinLat); // radius of curvature at this latitude
+            return new Point3d((n + h) * cosLat * Math.Cos(lon), (n + h) * cosLat * Math.Sin(lon), (n * (1 - e2) + h) * sinLat);
         }
 
         #region ECEF-First Intersection Tests

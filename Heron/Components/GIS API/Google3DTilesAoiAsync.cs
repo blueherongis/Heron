@@ -1739,7 +1739,7 @@ namespace Heron
         /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         {
-            // Leave out meshes a variant doesn't want (Cesium 3D Tiles: buildings outside the boundary).
+            // Leave out meshes a variant doesn't want (Cesium 3D Tiles AOI and POI: buildings outside the boundary).
             if (meshes.Count > 0 && meshes.Count == mats.Count)
             {
                 var keptMeshes = new List<Mesh>(); var keptMats = new List<object>();
