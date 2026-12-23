@@ -23,6 +23,7 @@ namespace Heron.Utilities.Google3DTiles
         public BoundingBox Box = BoundingBox.Empty;
         public int Lod = -1;          // requested LOD of the job that imported it (-1 unknown)
         public bool IsCoarse;         // imported as a coarse preview tile (async components)
+        public string Source;         // where the tile came from: null for Google, "ion<asset id>" for Cesium ion
 
         /// <summary>Bounding box around all the meshes of a tile.</summary>
         public static BoundingBox BoxOf(List<Mesh> meshes)

@@ -42,6 +42,7 @@ namespace Heron
         protected override int InKey => 4;
         protected override int InRun => 5;
         protected virtual int InAssetId => 2; // moved by Cesium 3D Tiles POI, which has more inputs
+        protected override string MemorySource => "ion" + _assetId; // keeps these tiles apart from Google's in memory
         protected override string KeyVariable => CesiumIon.TokenVariable;
         protected override string KeyName => "Cesium ion Token";
 
