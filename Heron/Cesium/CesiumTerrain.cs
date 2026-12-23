@@ -1,5 +1,5 @@
 // Cesium ion terrain (Cesium World Terrain, asset 1, or your own terrain uploads): which tiles to get, downloading
-// and caching them, and turning them into meshes in model coordinates. Used by Cesium Terrain AOI and POI.
+// and caching them, and turning them into meshes in model coordinates. Used by Cesium Topography AOI and POI.
 //
 // How ion terrain is organized:
 //   - The world is split into longitude/latitude rectangles. Level 0 has two tiles (west and east halves), and each
@@ -86,6 +86,7 @@ namespace Heron
         public List<string> Info = new List<string>();
         public string Attribution = "";
         public string Error;
+        public string Name;          // the asset's name, shown under the component when done
     }
 
     public static class CesiumTerrain

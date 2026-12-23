@@ -46,7 +46,7 @@ namespace Heron
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for imagery", GH_ParamAccess.list);
-            pManager.AddTextParameter("Folder Path", "folderPath", "Folder to save image files", GH_ParamAccess.item, Path.GetTempPath());
+            pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its RESTTopo subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
             pManager.AddTextParameter("Prefix", "prefix", "Prefix for image file name", GH_ParamAccess.item);
             pManager.AddTextParameter("Custom URL", "customURL", "Optional input for a custom REST Topo URL.  Make sure to format the URL with bounding box corner placeholders {0} {1} {2} and {3} " +
                 "where 0=western-most longitude, 1=southern-most latitude, 2=eastern-most longitude, 3=northern-most latitude.  " +
@@ -80,11 +80,9 @@ namespace Heron
 
             string folderPath = string.Empty;
             DA.GetData<string>(1, ref folderPath);
-            if (!Directory.Exists(folderPath))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Folder " + folderPath + " does not exist.  Using your system's temp folder " + Path.GetTempPath() + " instead.");
-                folderPath = Path.GetTempPath();
-            }
+            // Files go in the RESTTopo subfolder of the shared Heron cache, or of the folder given (see HeronCache.cs).
+            folderPath = HeronCache.Folder(folderPath, "RESTTopo", out string folderWarning);
+            if (folderWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, folderWarning);
 
             string prefix = string.Empty;
             DA.GetData<string>(2, ref prefix);

@@ -43,6 +43,7 @@ namespace Heron
         protected override int InRun => 5;
         protected virtual int InAssetId => 2; // moved by Cesium 3D Tiles POI, which has more inputs
         protected override string MemorySource => "ion" + _assetId; // keeps these tiles apart from Google's in memory
+        protected override string CacheService => "Cesium3DTiles"; // subfolder of the Heron cache
         protected override string KeyVariable => CesiumIon.TokenVariable;
         protected override string KeyName => "Cesium ion Token";
 
@@ -51,17 +52,15 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            var docPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            string cache = !string.IsNullOrEmpty(docPath)
-                ? Path.Combine(Path.GetDirectoryName(docPath), "HeronCesiumTilesCache")
-                : Path.Combine(SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData), "HeronCesiumTilesCache");
+            string cache = HeronCache.Root; // see HeronCache.cs
 
-            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Deepest level of the tile tree to use.  Higher is more detail and more tiles.  " +
                 "Each tileset has its own depth: Cesium OSM Buildings needs about 16 or more for all buildings in a city block.", GH_ParamAccess.item, 16);
             p.AddIntegerParameter("Asset ID", "assetId", "Cesium ion asset ID of a 3D Tiles asset, for example 96188 for Cesium OSM Buildings.  " +
                 "Use Cesium ion Assets to list the assets in your account.  Assets from the Asset Depot must be added to your account first.", GH_ParamAccess.item, 96188);
-            p.AddTextParameter("Cache Folder", "folder", "Folder to keep downloaded tiles in.", GH_ParamAccess.item, cache);
+            p.AddTextParameter("Cache Folder", "folder", "Parent folder for downloaded tiles; they go in its Cesium3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, cache);
             p.AddTextParameter("Cesium ion Token", "token", "Cesium ion access token, from ion.cesium.com > Access Tokens.  " +
                 "Or set an environment variable '" + CesiumIon.TokenVariable + "' with your token.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "run", "Download and import the tiles.", GH_ParamAccess.item, false);
@@ -75,7 +74,7 @@ namespace Heron
             p.AddGenericParameter("Materials", "materials", "Material for each mesh.", GH_ParamAccess.list);
             p.AddTextParameter("Attribution", "attribution", "Credits for the asset from Cesium ion, to show with the model.", GH_ParamAccess.item);
             p.AddTextParameter("Fields", "fields", "Names of the feature properties.", GH_ParamAccess.list);
-            p.AddTextParameter("Values", "values", "Property values, one branch per mesh, in the order of Fields.  Empty where a feature lacks a property.", GH_ParamAccess.tree);
+            p.AddTextParameter("Values", "values", "Property values, one branch per mesh (below its boundary's branch), in the order of Fields.  Empty where a feature lacks a property.", GH_ParamAccess.tree);
         }
 
         /// <summary>
@@ -116,30 +115,33 @@ namespace Heron
         /// Features (meshes with properties) outside the boundary are left out. Tilesets like Cesium OSM Buildings add
         /// detail as you go down the tree, and their coarse tiles hold large buildings from far around.
         /// </summary>
-        protected override bool KeepMesh(Mesh mesh)
+        protected override bool KeepMesh(Mesh mesh, BoundingBox aoiBounds)
         {
-            if (mesh == null || !AoiBounds.IsValid || mesh.GetUserStrings().Count == 0) return true;
+            if (mesh == null || !aoiBounds.IsValid || mesh.GetUserStrings().Count == 0) return true;
             var b = mesh.GetBoundingBox(false);
-            return b.Max.X >= AoiBounds.Min.X && b.Min.X <= AoiBounds.Max.X && b.Max.Y >= AoiBounds.Min.Y && b.Min.Y <= AoiBounds.Max.Y;
+            return b.Max.X >= aoiBounds.Min.X && b.Min.X <= aoiBounds.Max.X && b.Max.Y >= aoiBounds.Min.Y && b.Min.Y <= aoiBounds.Max.Y;
         }
 
-        /// <summary>Fields and Values from the properties each mesh carries (see FeatureProperties.cs).</summary>
-        protected override void SetExtraOutputs(IGH_DataAccess da, List<Mesh> meshes)
+        /// <summary>
+        /// Fields and Values from the properties each mesh carries (see FeatureProperties.cs). Values has a branch per
+        /// mesh, below its boundary's branch: {boundary branch; mesh index}.
+        /// </summary>
+        protected override void SetExtraOutputs(IGH_DataAccess da, List<AoiOutput> outputs)
         {
             var fields = new List<string>();
             var seen = new HashSet<string>();
-            var perMesh = new List<System.Collections.Specialized.NameValueCollection>();
-            foreach (var m in meshes)
-            {
-                var props = m?.GetUserStrings() ?? new System.Collections.Specialized.NameValueCollection();
-                perMesh.Add(props);
-                foreach (string k in props) if (seen.Add(k)) fields.Add(k);
-            }
+            foreach (var m in outputs.SelectMany(o => o.Meshes))
+                foreach (string k in m?.GetUserStrings() ?? new System.Collections.Specialized.NameValueCollection()) if (seen.Add(k)) fields.Add(k);
             var values = new GH_Structure<GH_String>();
             if (fields.Count > 0)
-                for (int i = 0; i < perMesh.Count; i++)
-                    values.AppendRange(fields.Select(f => new GH_String(perMesh[i][f] ?? "")), new GH_Path(i));
-            if (Message != null && Message.StartsWith("Complete: ")) Message = "Complete: " + meshes.Count + " meshes"; // after KeepMesh
+                foreach (var o in outputs)
+                    for (int i = 0; i < o.Meshes.Count; i++)
+                    {
+                        var props = o.Meshes[i]?.GetUserStrings() ?? new System.Collections.Specialized.NameValueCollection();
+                        values.AppendRange(fields.Select(f => new GH_String(props[f] ?? "")), o.Path.AppendElement(i));
+                    }
+            // After KeepMesh: count each mesh once, even if it is in several boundaries' branches.
+            if (Message != null && Message.StartsWith("Complete: ")) Message = "Complete: " + outputs.SelectMany(o => o.Meshes).Distinct().Count() + " meshes";
             da.SetDataList(5, fields);
             da.SetDataTree(6, values);
         }

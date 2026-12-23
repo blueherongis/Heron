@@ -25,7 +25,7 @@ using OSGeo.OSR;
 namespace Heron
 {
     /// <summary>Downloads and imports Google 3D Tiles for a boundary. Rhino waits while it works.</summary>
-    public class Google3DTilesAoi : HeronComponent, IGH_BakeAwareObject
+    public class Google3DTilesAoi : HeronComponent, IGH_BakeAwareObject, IUsesHeronSrs
     {
         // Progress tracking
         private int totalTiles = 0;
@@ -55,23 +55,11 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            string defaultCacheFolder;
-            var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            if (!string.IsNullOrEmpty(rhinoDocPath))
-            {
-                var docDir = Path.GetDirectoryName(rhinoDocPath);
-                defaultCacheFolder = Path.Combine(docDir, "Heron3DTilesCache");
-            }
-            else
-            {
-                defaultCacheFolder = Path.Combine(
-                    SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData),
-                    "Heron3DTilesCache");
-            }
+            string defaultCacheFolder = HeronCache.Root; // see HeronCache.cs
 
             p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).", GH_ParamAccess.item);
             p.AddIntegerParameter("Level of Detail", "LOD", "Maximum Level of Detail (LOD). 0 to 20, 20 = max.", GH_ParamAccess.item, 4);
-            p.AddTextParameter("Cache Folder", "Fp", "Folder path to store tile cache (.glb files).", GH_ParamAccess.item, defaultCacheFolder);
+            p.AddTextParameter("Cache Folder", "Fp", "Parent folder for downloaded tiles; they go in its Google3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
         }
@@ -199,12 +187,9 @@ namespace Heron
                 SetOutputs(da, new List<string> { "Error: Max LOD must be >= 0." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
                 return;
             }
-            if (string.IsNullOrWhiteSpace(cacheFolder))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Cache Folder is required.");
-                SetOutputs(da, new List<string> { "Error: Cache Folder is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
-                return;
-            }
+            // The tiles go in a subfolder of the shared Heron cache, or of the folder given (see HeronCache.cs).
+            cacheFolder = HeronCache.Folder(cacheFolder, "Google3DTiles", out string cacheWarning);
+            if (cacheWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, cacheWarning);
             if (maxSizeGbOption < 0.0)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Max Size (GB) option must be >= 0.");

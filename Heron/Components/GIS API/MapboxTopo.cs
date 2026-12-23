@@ -35,7 +35,7 @@ namespace Heron
 
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for topography", GH_ParamAccess.list);
             pManager.AddIntegerParameter("Zoom Level", "zoom", "Slippy map zoom level. Higher zoom level is higher resolution.", GH_ParamAccess.item);
-            pManager.AddTextParameter("Folder Path", "folderPath", "Folder to place topography image files", GH_ParamAccess.item, Path.GetTempPath());
+            pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its MapboxTopo subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
             pManager.AddTextParameter("Prefix", "prefix", "Prefix for topography image file name", GH_ParamAccess.item);
             pManager.AddTextParameter("Mapbox Access Token", "mbToken", "Mapbox Access Token string for access to Mapbox resources. Or set an Environment Variable 'HERONMAPOXTOKEN' with your token as the string.", GH_ParamAccess.item, "");
             pManager.AddBooleanParameter("Run", "get", "Go ahead and download imagery from the service", GH_ParamAccess.item, false);
@@ -73,11 +73,9 @@ namespace Heron
 
             string folderPath = string.Empty;
             DA.GetData<string>(2, ref folderPath);
-            if (!Directory.Exists(folderPath))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Folder " + folderPath + " does not exist.  Using your system's temp folder " + Path.GetTempPath() + " instead.");
-                folderPath = Path.GetTempPath();
-            }
+            // Files go in the MapboxTopo subfolder of the shared Heron cache, or of the folder given (see HeronCache.cs).
+            folderPath = HeronCache.Folder(folderPath, "MapboxTopo", out string folderWarning);
+            if (folderWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, folderWarning);
 
             string prefix = string.Empty;
             DA.GetData<string>(3, ref prefix);
@@ -137,7 +135,7 @@ namespace Heron
                 mapList.Append(new GH_String(imgPath), path);
 
                 //create cache folder for images
-                string cacheLoc = Path.Combine(folderPath, "HeronCache");
+                string cacheLoc = Path.Combine(folderPath, "tiles"); // downloaded tiles, kept for next time
                 string mbImageTileRange = Path.Combine(cacheLoc, prefix + "_" + i + ".txt");
                 List<string> cachefilePaths = new List<string>();
                 if (!Directory.Exists(cacheLoc))

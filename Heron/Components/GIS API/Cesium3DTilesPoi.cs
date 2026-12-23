@@ -51,13 +51,11 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            var docPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            string cache = !string.IsNullOrEmpty(docPath)
-                ? Path.Combine(Path.GetDirectoryName(docPath), "HeronCesiumTilesCache")
-                : Path.Combine(SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData), "HeronCesiumTilesCache");
+            string cache = HeronCache.Root; // see HeronCache.cs
 
             p.AddPointParameter("Point of Interest", "poi", "Points to center the detail around.  Several points give detail at several places in the boundary.", GH_ParamAccess.list);
-            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Deepest level of the tile tree to use, closest to the points.  " +
                 "Max Screen Space Error and K usually decide the detail; this is an upper limit.", GH_ParamAccess.item, 16);
             p.AddIntegerParameter("Max Screen Space Error", "E", "1 to 100.  Lower values give more detailed meshes closer to the points.\r\n " +
@@ -74,7 +72,7 @@ namespace Heron
                 "This component is not related to the Rhino viewports, so K needs to be set manually.", GH_ParamAccess.item, 600);
             p.AddIntegerParameter("Asset ID", "assetId", "Cesium ion asset ID of a 3D Tiles asset, for example 96188 for Cesium OSM Buildings.  " +
                 "Use Cesium ion Assets to list the assets in your account.  Assets from the Asset Depot must be added to your account first.", GH_ParamAccess.item, 96188);
-            p.AddTextParameter("Cache Folder", "folder", "Folder to keep downloaded tiles in.", GH_ParamAccess.item, cache);
+            p.AddTextParameter("Cache Folder", "folder", "Parent folder for downloaded tiles; they go in its Cesium3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, cache);
             p.AddTextParameter("Cesium ion Token", "token", "Cesium ion access token, from ion.cesium.com > Access Tokens.  " +
                 "Or set an environment variable '" + CesiumIon.TokenVariable + "' with your token.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "run", "Download and import the tiles.", GH_ParamAccess.item, false);

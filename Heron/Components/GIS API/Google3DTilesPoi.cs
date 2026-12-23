@@ -27,7 +27,7 @@ using Grasshopper.Kernel.Types;
 namespace Heron
 {
     /// <summary>Downloads and imports Google 3D Tiles with detail falling off from points of interest. Rhino waits while it works.</summary>
-    public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject
+    public class Google3DTilesPoi : HeronComponent, IGH_BakeAwareObject, IUsesHeronSrs
     {
         // Progress tracking
         private int totalTiles = 0;
@@ -60,19 +60,7 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            string defaultCacheFolder;
-            var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            if (!string.IsNullOrEmpty(rhinoDocPath))
-            {
-                var docDir = Path.GetDirectoryName(rhinoDocPath);
-                defaultCacheFolder = Path.Combine(docDir, "Heron3DTilesCache");
-            }
-            else
-            {
-                defaultCacheFolder = Path.Combine(
-                    SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData),
-                    "Heron3DTilesCache");
-            }
+            string defaultCacheFolder = HeronCache.Root; // see HeronCache.cs
 
             p.AddPointParameter("Point of Interest", "P", "Point of Interest (POI) to center LOD levels around. " +
                 "Multiple points can be used to increase detail at multiple locations within the boundary.", GH_ParamAccess.list);
@@ -90,7 +78,7 @@ namespace Heron
                 "4k at 60deg FOV ~= 1870\r\n " +
                 "720p at 60deg FOV ~= 620\r\n " +
                 "This component is not related to the Rhino viewports, so K needs to be set manually.", GH_ParamAccess.item, 600);
-            p.AddTextParameter("Cache Folder", "Fp", "Folder path to store tile cache (.glb files).", GH_ParamAccess.item, defaultCacheFolder);
+            p.AddTextParameter("Cache Folder", "Fp", "Parent folder for downloaded tiles; they go in its Google3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
         }
@@ -258,12 +246,9 @@ namespace Heron
                 SetOutputs(da, new List<string> { "Error: Constant K must be >= 1." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
                 return;
             }
-            if (string.IsNullOrWhiteSpace(cacheFolder))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Cache Folder is required.");
-                SetOutputs(da, new List<string> { "Error: Cache Folder is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
-                return;
-            }
+            // The tiles go in a subfolder of the shared Heron cache, or of the folder given (see HeronCache.cs).
+            cacheFolder = HeronCache.Folder(cacheFolder, "Google3DTiles", out string cacheWarning);
+            if (cacheWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, cacheWarning);
             if (maxSizeGbOption < 0.0)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Max Size (GB) option must be >= 0.");

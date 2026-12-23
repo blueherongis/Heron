@@ -26,7 +26,7 @@ namespace Heron
           : base("Google 3D Tiles POI Async",
                  "G3DTilesPOIAsync",
                  "Like Google 3D Tiles POI, but downloads in the background so the canvas stays responsive; tiles appear as they load. " +
-                 "Uses the first boundary only. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
+                 "Takes one or more boundaries (a list or tree): tiles they share load once, and each boundary's meshes get their own branch. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
                  "Download + cache Google Photorealistic 3D Tiles within a boundary, with more detail closer to the Points of Interest, " +
                  "and import as meshes aligned to EarthAnchorPoint.")
         { }
@@ -50,16 +50,12 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
-            string defaultCacheFolder;
-            var rhinoDocPath = Rhino.RhinoDoc.ActiveDoc?.Path;
-            if (!string.IsNullOrEmpty(rhinoDocPath))
-                defaultCacheFolder = Path.Combine(Path.GetDirectoryName(rhinoDocPath), "Heron3DTilesCache");
-            else
-                defaultCacheFolder = Path.Combine(SysEnv.GetFolderPath(SysEnv.SpecialFolder.LocalApplicationData), "Heron3DTilesCache");
+            string defaultCacheFolder = HeronCache.Root; // see HeronCache.cs
 
             p.AddPointParameter("Point of Interest", "P", "Point of Interest (POI) to center LOD levels around. " +
                 "Multiple points can be used to increase detail at multiple locations within the boundary.", GH_ParamAccess.list);
-            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Maximum Level of Detail (LOD) closest to the POI. 0 to 20, 20 = max.", GH_ParamAccess.item, 4);
             p.AddIntegerParameter("Max Screen Space Error", "E", "1 to 100, lower values results more detailed meshes closer to the POI.\r\n " +
                 "Max Performance = 64\r\n " +
@@ -73,7 +69,7 @@ namespace Heron
                 "4k at 60deg FOV ~= 1870\r\n " +
                 "720p at 60deg FOV ~= 620\r\n " +
                 "This component is not related to the Rhino viewports, so K needs to be set manually.", GH_ParamAccess.item, 600);
-            p.AddTextParameter("Cache Folder", "Fp", "Folder path to store tile cache (.glb files).", GH_ParamAccess.item, defaultCacheFolder);
+            p.AddTextParameter("Cache Folder", "Fp", "Parent folder for downloaded tiles; they go in its Google3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
             p.AddBooleanParameter("Run", "R", "If true, run and Download. If false, do nothing.", GH_ParamAccess.item, false);
         }

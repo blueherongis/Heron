@@ -1,5 +1,6 @@
-// Cesium Terrain POI component: Cesium Terrain with fine tiles near Points of Interest and coarser ones farther away,
-// so large areas stay light. Built on CesiumTerrainAoi: this file only adds the POI inputs.
+// Cesium Topography POI component (called Cesium Terrain POI before; same GUID): Cesium terrain with fine tiles near
+// Points of Interest and coarser ones farther away, so large areas stay light. Built on CesiumTopographyAoi: this file
+// only adds the POI inputs.
 //
 // How the falloff works (the same test as the 3D Tiles POI components): each tile level has an estimated error in
 // meters, halving at each level. Seen from a point, that error looks smaller the farther away the tile is. A tile is
@@ -13,32 +14,34 @@ using Rhino.Geometry;
 
 namespace Heron
 {
-    public class CesiumTerrainPoi : CesiumTerrainAoi
+    public class CesiumTopographyPoi : CesiumTopographyAoi
     {
-        public CesiumTerrainPoi()
-          : base("Cesium Terrain POI", "CesiumTerrainPOI",
-                 "Like Cesium Terrain AOI, but with more detail closer to the Points of Interest and less farther away, " +
+        public CesiumTopographyPoi()
+          : base("Cesium Topography POI", "CesiumTopoPOI",
+                 "Like Cesium Topography AOI, but with more detail closer to the Points of Interest and less farther away, " +
                  "so large boundaries stay manageable.  Skirts hide the cracks between tiles of different detail.  " +
                  "Requires a Cesium ion token.")
         { }
 
         public override Guid ComponentGuid => new Guid("b2417163-e217-4ca1-a069-12200d678904");
 
-        // Inputs: 0 POIs, 1 Boundary, 2 LOD, 3 Max SSE, 4 K, 5 Asset ID, 6 Skirts, 7 Cache Folder, 8 Token, 9 Run
+        // Inputs: 0 POIs, 1 Boundary, 2 LOD, 3 Max SSE, 4 K, 5 Asset ID, 6 Skirts, 7 Image, 8 Image Frame, 9 Cache Folder, 10 Token, 11 Run
         protected override int InBoundary => 1;
         protected override int InLevel => 2;
         protected override int InAssetId => 5;
         protected override int InSkirts => 6;
-        protected override int InFolder => 7;
-        protected override int InToken => 8;
-        protected override int InRun => 9;
+        protected override int InImage => 7;
+        protected override int InFrame => 8;
+        protected override int InFolder => 9;
+        protected override int InToken => 10;
+        protected override int InRun => 11;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
             p.AddPointParameter("Point of Interest", "poi", "Points to center the detail around.  Several points give detail at several places in the boundary.", GH_ParamAccess.list);
-            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "boundary", "Boundary (closed, planar) in model coordinates.  The terrain is trimmed to it, seen from above.", GH_ParamAccess.item);
             p.AddIntegerParameter("Level of Detail", "LOD", "Deepest tile level to use, closest to the points.  " +
-                "Max Screen Space Error and K usually decide the detail; this is an upper limit.", GH_ParamAccess.item, 18);
+                "Max Screen Space Error and K usually decide the detail; this is an upper limit.", GH_ParamAccess.item);
             p.AddIntegerParameter("Max Screen Space Error", "E", "1 to 100.  Lower values give more detailed terrain closer to the points.\r\n " +
                 "Max Performance = 64\r\n " +
                 "Mobile Default = 32\r\n " +

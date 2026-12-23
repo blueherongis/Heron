@@ -369,10 +369,10 @@ namespace Heron
             }
         }
 
-        /// <summary>Where a URL is downloaded to: Heron's temporary folder, under a name made from the whole address, so it is downloaded once.</summary>
+        /// <summary>Where a URL is downloaded to: the PointCloud subfolder of the Heron cache (see HeronCache.cs), under a name made from the whole address, so it is downloaded once.</summary>
         private static string DownloadPath(string url)
         {
-            string folder = Path.Combine(Path.GetTempPath(), "Heron");
+            string folder = Path.Combine(HeronCache.Root, "PointCloud");
             Directory.CreateDirectory(folder);
             string hash = System.Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(url))).Substring(0, 12);
             return Path.Combine(folder, hash + "_" + Path.GetFileName(new Uri(url).LocalPath));

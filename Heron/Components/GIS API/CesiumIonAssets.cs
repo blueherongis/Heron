@@ -1,5 +1,6 @@
 // Cesium ion Assets component: lists the assets in a Cesium ion account, so their IDs can be fed to the
-// Cesium components without looking them up on the website.
+// Cesium components without looking them up on the website. Listing assets isn't billed by Cesium ion, so there is no
+// Run input: the list is fetched whenever the token changes or the definition is opened.
 
 using System;
 using System.Collections.Generic;
@@ -26,7 +27,6 @@ namespace Heron
         {
             p.AddTextParameter("Cesium ion Token", "token", "Cesium ion access token with the assets:list scope, from ion.cesium.com > Access Tokens.  " +
                 "Or set an environment variable '" + CesiumIon.TokenVariable + "' with your token.", GH_ParamAccess.item, "");
-            p.AddBooleanParameter("Run", "run", "Get the list from Cesium ion.", GH_ParamAccess.item, false);
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager p)
@@ -42,10 +42,7 @@ namespace Heron
         protected override void SolveInstance(IGH_DataAccess DA)
         {
             string tokenInput = "";
-            bool run = false;
             DA.GetData(0, ref tokenInput);
-            DA.GetData(1, ref run);
-            if (!run) return;
 
             var token = CesiumIon.Token(tokenInput);
             if (token == null)

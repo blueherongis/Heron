@@ -53,11 +53,13 @@ Components for interacting with tile-based services and services requiring a tok
 - **Mapbox Raster**: Get raster imagery from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Topo**: Get mesh topography from a Mapbox service. Requires a Mapbox Token.
 - **Google Street View Panorama**: Download the Google Street View panorama nearest a point as one 360 degree image, with a textured sphere around the camera to view it from inside.  Requires a Google Maps Platform API key with the Map Tiles API enabled.
+- **Google Raster**: Download Google Maps 2D tiles (satellite, roadmap or terrain) from the Google Map Tiles API for each boundary as one image warped to the Heron SRS, with its frame and a textured rectangle.  Requires a Google Maps Platform API key.
 - **Cesium ion Assets**: List the assets in your Cesium ion account with their IDs, names and types.  Requires a Cesium ion token with the assets:list scope.
 - **Cesium 3D Tiles AOI**: Download a Cesium ion 3D Tiles asset within a boundary, with the same detail throughout, such as Cesium OSM Buildings or a photogrammetry model, as meshes placed with the EarthAnchorPoint.  Feature properties, like each building's OpenStreetMap tags, are output as fields and values and kept as user text when baked.  Requires a Cesium ion token.
 - **Cesium 3D Tiles POI**: Like Cesium 3D Tiles AOI, but with more detail near Points of Interest and less farther away, so large areas stay manageable.  Requires a Cesium ion token.
-- **Cesium Terrain AOI**: Download Cesium ion terrain, such as Cesium World Terrain, within a boundary at one level of detail, as meshes placed with the EarthAnchorPoint.  Heights match the 3D Tiles components.  Requires a Cesium ion token.
-- **Cesium Terrain POI**: Like Cesium Terrain AOI, but with more detail near Points of Interest and less farther away.  Skirts hide the cracks between tiles of different detail.  Requires a Cesium ion token.
+- **Cesium Topography AOI**: Download Cesium ion terrain, such as Cesium World Terrain, within a boundary at one level of detail, as meshes placed with the EarthAnchorPoint and trimmed to the boundary.  An image from a raster component can be draped on it.  Heights match the 3D Tiles components.  Requires a Cesium ion token.
+- **Cesium Topography POI**: Like Cesium Topography AOI, but with more detail near Points of Interest and less farther away.  Skirts hide the cracks between tiles of different detail.  Requires a Cesium ion token.
+- **Cesium Raster**: Download Cesium ion imagery, such as Bing Maps Aerial, Google Maps 2D or Sentinel-2, for each boundary as one image warped to the Heron SRS, with its frame and a textured rectangle.  Requires a Cesium ion token.
 #
 ### Utilities
 Non-GIS components 
