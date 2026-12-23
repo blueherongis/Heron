@@ -221,21 +221,8 @@ namespace Heron.Utilities.Google3DTiles
             var x = new double[n]; var y = new double[n]; var z = new double[n];
             for (int i = 0; i < n; i++) { var p = verts.Point3dAt(i); x[i] = p.X; y[i] = p.Y; z[i] = p.Z; }
 
-            if (_ecefToGeoid == null)
-            {
-                _ecefToGeoid = new OSGeo.OSR.CoordinateTransformation(_ecefSrs, _geoidSrs);
-                _geoidToHeron = new OSGeo.OSR.CoordinateTransformation(_geoidSrs, _heronSrs);
-            }
-            // One native call per mesh instead of one per vertex.
-            _ecefToGeoid.TransformPoints(n, x, y, z);
-            _geoidToHeron.TransformPoints(n, x, y, z);
-
-            for (int i = 0; i < n; i++)
-            {
-                var mp = new Point3d(x[i], y[i], z[i]);
-                mp.Transform(_heronToModel);
-                verts.SetVertex(i, mp);
-            }
+            var model = EcefToModel(x, y, z);
+            for (int i = 0; i < n; i++) verts.SetVertex(i, model[i]);
 
             // Drop faces with no area (two corners at the same place): some photogrammetry tiles have them, and
             // Rhino won't bake a mesh that does.
@@ -245,6 +232,32 @@ namespace Heron.Utilities.Google3DTiles
             ecefMesh.Normals.ComputeNormals();
             ecefMesh.Compact();
             return ecefMesh;
+        }
+
+        /// <summary>
+        /// Earth-centered (ECEF) points, given as three lists of coordinates, to model points: the same steps as
+        /// Orient. The lists are changed. Used directly by Cesium Terrain, which builds its meshes in model coordinates.
+        /// </summary>
+        public Point3d[] EcefToModel(double[] x, double[] y, double[] z)
+        {
+            int n = x.Length;
+            if (_ecefToGeoid == null)
+            {
+                _ecefToGeoid = new OSGeo.OSR.CoordinateTransformation(_ecefSrs, _geoidSrs);
+                _geoidToHeron = new OSGeo.OSR.CoordinateTransformation(_geoidSrs, _heronSrs);
+            }
+            // One native call per mesh instead of one per vertex.
+            _ecefToGeoid.TransformPoints(n, x, y, z);
+            _geoidToHeron.TransformPoints(n, x, y, z);
+
+            var result = new Point3d[n];
+            for (int i = 0; i < n; i++)
+            {
+                var mp = new Point3d(x[i], y[i], z[i]);
+                mp.Transform(_heronToModel);
+                result[i] = mp;
+            }
+            return result;
         }
 
         public void Dispose()

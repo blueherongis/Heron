@@ -948,7 +948,7 @@ namespace Heron
                     MemTile newMem = null;
                     if (ot.Meshes.Count > 0)
                     {
-                        _memTiles[ot.File] = newMem = new MemTile { Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes), Lod = pipe.Lod, IsCoarse = ot.IsCoarse };
+                        _memTiles[ot.File] = newMem = new MemTile { Source = MemorySource, Meshes = ot.Meshes, Materials = ot.Materials, Copyright = ot.Copyright, LastUsed = ++_memUseClock, Box = MemTile.BoxOf(ot.Meshes), Lod = pipe.Lod, IsCoarse = ot.IsCoarse };
                         _memKeys[ot.File] = 0;
                     }
                     if (ot.IsCoarse)
@@ -1129,6 +1129,12 @@ namespace Heron
             }
         }
 
+        /// <summary>
+        /// Labels this component's tiles in the shared memory cache: null for Google (the same as the non-async Google
+        /// components), "ion" + asset ID for Cesium. Tiles shown while loading come only from the same source.
+        /// </summary>
+        protected virtual string MemorySource => null;
+
         /// <summary>At job start: keep the previous display, plus any in-memory tile over the new AOI.</summary>
         private void SeedCarry(BoundingBox aoiBounds, int lod)
         {
@@ -1139,6 +1145,9 @@ namespace Heron
             foreach (var kv in _memTiles)
             {
                 var b = kv.Value.Box;
+                // Only tiles from the same source: the memory is shared by all 3D Tiles components, and e.g. Cesium
+                // OSM Buildings tiles must not show up in a Google component while it loads.
+                if (kv.Value.Source != MemorySource) continue;
                 if (!b.IsValid || seen.Contains(kv.Key) || kv.Value.IsCoarse || kv.Value.Lod != lod) continue;
                 bool overlapXY = b.Min.X <= aoiBounds.Max.X && b.Max.X >= aoiBounds.Min.X && b.Min.Y <= aoiBounds.Max.Y && b.Max.Y >= aoiBounds.Min.Y;
                 if (overlapXY) { carry.Add(kv.Key); seen.Add(kv.Key); }
@@ -1565,7 +1574,7 @@ namespace Heron
                         var oriented = new List<Mesh>();
                         foreach (var m in raw.EcefMeshes) { try { oriented.Add(orienter.Orient(m)); } catch (Exception ex) { info.Add("Orient failed: " + ex.Message); } }
                         if (oriented.Count > 0)
-                        { _memTiles[fp] = new MemTile { Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented), Lod = lod }; _memKeys[fp] = 0; }
+                        { _memTiles[fp] = new MemTile { Source = MemorySource, Meshes = oriented, Materials = raw.Materials, Copyright = raw.Copyright, Box = MemTile.BoxOf(oriented), Lod = lod }; _memKeys[fp] = 0; }
                         imported++;
                     }
                 }

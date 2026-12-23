@@ -42,6 +42,7 @@ namespace Heron
         protected override int InKey => 4;
         protected override int InRun => 5;
         protected virtual int InAssetId => 2; // moved by Cesium 3D Tiles POI, which has more inputs
+        protected override string MemorySource => "ion" + _assetId; // keeps these tiles apart from Google's in memory
         protected override string KeyVariable => CesiumIon.TokenVariable;
         protected override string KeyName => "Cesium ion Token";
 
@@ -107,14 +108,7 @@ namespace Heron
             var lines = parts.SelectMany(p => p.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)).Select(l => l.Trim()).Where(l => l.Length > 0);
             var text = string.Join(SysEnv.NewLine, lines.Distinct());
             // Logos ion asks to show (the Cesium ion logo, and Google's for Google tiles): each <img> in the credits.
-            if (ep != null)
-                foreach (System.Text.RegularExpressions.Match m in System.Text.RegularExpressions.Regex.Matches(
-                    string.Join(" ", ep.Attributions.Select(x => x.Html ?? "")), "<img[^>]*?alt=\"([^\"]*)\"[^>]*?src=\"([^\"]*)\"|<img[^>]*?src=\"([^\"]*)\"[^>]*?alt=\"([^\"]*)\""))
-                {
-                    string alt = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[4].Value;
-                    string src = m.Groups[1].Success ? m.Groups[2].Value : m.Groups[3].Value;
-                    info.Add("Show the " + alt + " logo with the attribution: " + src);
-                }
+            info.AddRange(CesiumIon.LogoNotes(ep));
             return text;
         }
 
