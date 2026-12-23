@@ -1,4 +1,4 @@
-// Cesium 3D Tiles component: Cesium ion 3D Tiles assets (Cesium OSM Buildings, photogrammetry, your own uploads)
+// Cesium 3D Tiles AOI component (AOI = area of interest: the same detail everywhere in the boundary): Cesium ion 3D Tiles assets (Cesium OSM Buildings, photogrammetry, your own uploads)
 // within a boundary, as meshes placed with the EarthAnchorPoint.
 // Almost everything is inherited from Google3DTilesAoiAsync: the background downloads, cache, coarse-to-fine
 // preview and bake. This file changes the inputs and outputs, and where the tiles come from (CesiumTilesApi).
@@ -16,17 +16,20 @@ using SysEnv = System.Environment;
 
 namespace Heron
 {
-    public class Cesium3DTiles : Google3DTilesAoiAsync
+    public class Cesium3DTilesAoi : Google3DTilesAoiAsync
     {
-        public Cesium3DTiles()
-          : base("Cesium 3D Tiles",
-                 "Cesium3DTiles",
+        public Cesium3DTilesAoi()
+          : base("Cesium 3D Tiles AOI",
+                 "Cesium3DTilesAOI",
                  "Download a Cesium ion 3D Tiles asset within a boundary, such as Cesium OSM Buildings (96188) or a photogrammetry model, " +
                  "and import it as meshes placed with the EarthAnchorPoint.  Downloads run in the background and tiles appear as they load.  " +
                  "When the tiles have feature properties (for example the name, height and address of each building), " +
                  "each feature is its own mesh and its properties are output as Fields and Values; baking keeps them as attribute user text.  " +
                  "Requires a Cesium ion token.")
         { }
+
+        /// <summary>For components built on this one (Cesium 3D Tiles POI), with their own name and description.</summary>
+        protected Cesium3DTilesAoi(string name, string nickname, string description) : base(name, nickname, description) { }
 
         public override Guid ComponentGuid => new Guid("d32ff72d-49e3-4b40-9410-00fff13b74e5");
         public override GH_Exposure Exposure => GH_Exposure.quinary;
@@ -38,6 +41,7 @@ namespace Heron
         protected override int InFolder => 3;
         protected override int InKey => 4;
         protected override int InRun => 5;
+        protected virtual int InAssetId => 2; // moved by Cesium 3D Tiles POI, which has more inputs
         protected override string KeyVariable => CesiumIon.TokenVariable;
         protected override string KeyName => "Cesium ion Token";
 
@@ -81,7 +85,7 @@ namespace Heron
         {
             error = null;
             int id = 0;
-            if (!da.GetData(2, ref id) || id <= 0) { error = "Asset ID is required."; return null; }
+            if (!da.GetData(InAssetId, ref id) || id <= 0) { error = "Asset ID is required."; return null; }
             _assetId = id;
             return "ion" + id;
         }

@@ -33,7 +33,7 @@ namespace Heron
         {
             p.AddIntegerParameter("Asset ID", "assetId", "ID of each asset.", GH_ParamAccess.list);
             p.AddTextParameter("Name", "name", "Name of each asset.", GH_ParamAccess.list);
-            p.AddTextParameter("Type", "type", "Type of each asset: 3DTILES (use Cesium 3D Tiles), TERRAIN, IMAGERY, and others.", GH_ParamAccess.list);
+            p.AddTextParameter("Type", "type", "Type of each asset: 3DTILES (use Cesium 3D Tiles AOI or POI), TERRAIN, IMAGERY, and others.", GH_ParamAccess.list);
             p.AddTextParameter("Description", "description", "Description of each asset.", GH_ParamAccess.list);
             p.AddTextParameter("Attribution", "attribution", "Credits for each asset.", GH_ParamAccess.list);
             p.AddTextParameter("Status", "status", "Processing status of each asset.  COMPLETE assets are ready to use.", GH_ParamAccess.list);
