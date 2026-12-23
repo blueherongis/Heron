@@ -54,7 +54,8 @@ namespace Heron
             string cache = HeronCache.Root; // see HeronCache.cs
 
             p.AddPointParameter("Point of Interest", "poi", "Points to center the detail around.  Several points give detail at several places in the boundary.", GH_ParamAccess.list);
-            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "boundary", "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Deepest level of the tile tree to use, closest to the points.  " +
                 "Max Screen Space Error and K usually decide the detail; this is an upper limit.", GH_ParamAccess.item, 16);
             p.AddIntegerParameter("Max Screen Space Error", "E", "1 to 100.  Lower values give more detailed meshes closer to the points.\r\n " +

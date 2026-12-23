@@ -202,6 +202,19 @@ namespace Heron.Utilities.Google3DTiles
         {
             string cachePath = null;
             try { cachePath = GetChildTilesetCachePath(relativeJsonUri, stableKey); } catch { cachePath = null; }
+            if (cachePath == null) return GetChildTilesetUnlocked(relativeJsonUri, cachePath);
+            // Several walkers (one per boundary) can ask for the same child tileset at the same moment. Only one
+            // fetches it; the others wait here and then read the copy it saved in the disk cache.
+            lock (_childLocks.GetOrAdd(cachePath, _ => new object()))
+                return GetChildTilesetUnlocked(relativeJsonUri, cachePath);
+        }
+
+        /// <summary>One lock per child tileset file (see GetChildTileset).</summary>
+        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> _childLocks =
+            new System.Collections.Concurrent.ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+
+        private Tileset GetChildTilesetUnlocked(string relativeJsonUri, string cachePath)
+        {
 
             // 1. Disk cache (same session + fresh only)
             if (cachePath != null && !string.IsNullOrEmpty(_session) && File.Exists(cachePath))

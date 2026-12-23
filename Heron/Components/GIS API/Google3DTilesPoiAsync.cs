@@ -26,7 +26,7 @@ namespace Heron
           : base("Google 3D Tiles POI Async",
                  "G3DTilesPOIAsync",
                  "Like Google 3D Tiles POI, but downloads in the background so the canvas stays responsive; tiles appear as they load. " +
-                 "Uses the first boundary only. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
+                 "Takes one or more boundaries (a list or tree): tiles they share load once, and each boundary's meshes get their own branch. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
                  "Download + cache Google Photorealistic 3D Tiles within a boundary, with more detail closer to the Points of Interest, " +
                  "and import as meshes aligned to EarthAnchorPoint.")
         { }
@@ -54,7 +54,8 @@ namespace Heron
 
             p.AddPointParameter("Point of Interest", "P", "Point of Interest (POI) to center LOD levels around. " +
                 "Multiple points can be used to increase detail at multiple locations within the boundary.", GH_ParamAccess.list);
-            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Maximum Level of Detail (LOD) closest to the POI. 0 to 20, 20 = max.", GH_ParamAccess.item, 4);
             p.AddIntegerParameter("Max Screen Space Error", "E", "1 to 100, lower values results more detailed meshes closer to the POI.\r\n " +
                 "Max Performance = 64\r\n " +

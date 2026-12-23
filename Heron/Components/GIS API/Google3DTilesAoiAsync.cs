@@ -18,6 +18,10 @@
 //   CancellationToken  a "please stop" flag that the background work checks regularly.
 //   coarse tiles       low-detail tiles drawn first, then swapped for the detailed ones.
 //   carry tiles        tiles from before, kept visible while new ones load.
+//
+// Several boundaries (a list or a tree): one job loads them all. Each boundary has its own walker (they plan in
+// parallel), a tile that several boundaries need is downloaded and read once, and when the job is complete each
+// boundary's meshes go to its own branch of the outputs. Each boundary also keeps its own manifest.
 
 using System;
 using System.Collections.Generic;
@@ -26,6 +30,8 @@ using System.IO;
 using System.Text;
 using System.Security.Cryptography;
 using Grasshopper.Kernel;
+using Grasshopper.Kernel.Data;
+using Grasshopper.Kernel.Types;
 using Heron.Utilities.Google3DTiles;
 using Rhino;
 using Rhino.DocObjects;
@@ -64,6 +70,7 @@ namespace Heron
             public int SkippedForCap;
             public int Planned;
             public Exception Error;
+            public List<List<TileDownloadResult>> PerAoi = new List<List<TileDownloadResult>>(); // the tiles of each boundary
         }
 
         /// <summary>The inputs of a job, copied when it starts so later input changes cannot affect it.</summary>
@@ -72,16 +79,36 @@ namespace Heron
             public string Key;
             public string ApiKey;
             public string CacheFolder;
-            public Polyline Aoi;
-            public BoundingBox AoiBounds;
+            public List<AoiJob> Aois;          // the boundaries
+            public BoundingBox AllBounds;      // all of them together
             public int MaxLod;
             public long CapBytes;
             public double MaxSizeGb;
-            public string BoundaryHash;
-            public string WgsHash;
-            public string ManifestPath;
+        }
+
+        /// <summary>One boundary of a job: where its outputs go, and what identifies it in the cache.</summary>
+        private sealed class AoiJob
+        {
+            public GH_Path Path;               // its branch in the outputs
+            public Polyline Aoi;               // its bounding rectangle, model coordinates
+            public BoundingBox Bounds;
+            public string BoundaryHash, WgsHash, ManifestPath;
             public double MinLon, MinLat, MaxLon, MaxLat;
         }
+
+        /// <summary>What one boundary's branch of the outputs gets.</summary>
+        protected sealed class AoiOutput
+        {
+            public GH_Path Path;
+            public BoundingBox Bounds = BoundingBox.Empty;
+            public List<string> Files = new List<string>();
+            public List<Mesh> Meshes = new List<Mesh>();
+            public List<object> Mats = new List<object>();
+        }
+
+        // Set in each solve: the first boundary's branch (where tiles go while loading) and all boundaries' box.
+        private GH_Path _firstPath = new GH_Path(0);
+        private BoundingBox _allBounds = BoundingBox.Empty;
 
         private string _jobKey;                    // inputs of the running/finished job
         private JobContext _jobContext;
@@ -215,7 +242,7 @@ namespace Heron
           : base("Google 3D Tiles AOI Async",
                  "G3DTilesAOIAsync",
                  "Like Google 3D Tiles AOI, but downloads in the background so the canvas stays responsive; tiles appear as they load. " +
-                 "Uses the first boundary only. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
+                 "Takes one or more boundaries (a list or tree): tiles they share load once, and each boundary's meshes get their own branch. Right-click > \"Show tiles in outputs while loading\" controls whether outputs update as tiles arrive (on) or only once loading is complete (off; tiles are previewed meanwhile). " +
                  "Download + cache Google Photorealistic 3D Tiles for a boundary (Area of Interest) and import as meshes aligned to EarthAnchorPoint.",
                  "GIS API")
         { }
@@ -261,12 +288,13 @@ namespace Heron
             info.Add("No copyright found in GLB files; using default: © Google");
             return "© Google";
         }
-        /// <summary>The boundary's bounding box in model coordinates, from the latest solve.</summary>
-        protected BoundingBox AoiBounds { get; private set; } = BoundingBox.Empty;
-        /// <summary>False for a mesh to leave out of the outputs and preview. Google: every mesh is kept.</summary>
-        protected virtual bool KeepMesh(Mesh mesh) => true;
-        /// <summary>Outputs after Attribution (index 5 on). Google: the logo.</summary>
-        protected virtual void SetExtraOutputs(IGH_DataAccess da, List<Mesh> meshes)
+        /// <summary>
+        /// False for a mesh to leave out of a boundary's outputs and the preview. aoiBounds is that boundary's box in
+        /// model coordinates. Google: every mesh is kept.
+        /// </summary>
+        protected virtual bool KeepMesh(Mesh mesh, BoundingBox aoiBounds) => true;
+        /// <summary>Outputs after Attribution (index 5 on), from each boundary's meshes. Google: the logo.</summary>
+        protected virtual void SetExtraOutputs(IGH_DataAccess da, List<AoiOutput> outputs)
         {
             // TODO: Replace with actual Google Maps logo from resources once added
             // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
@@ -286,7 +314,8 @@ namespace Heron
         {
             string defaultCacheFolder = HeronCache.Root; // see HeronCache.cs
 
-            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).", GH_ParamAccess.item);
+            p.AddCurveParameter("Boundary", "B", "Boundary (planar) in model coordinates (use Heron to place by lat/lon).  " +
+                "Several boundaries (a list or tree) load together, and each gets its own branch in the outputs.", GH_ParamAccess.tree);
             p.AddIntegerParameter("Level of Detail", "LOD", "Maximum Level of Detail (LOD). 0 to 20, 20 = max.", GH_ParamAccess.item, 4);
             p.AddTextParameter("Cache Folder", "Fp", "Parent folder for downloaded tiles; they go in its Google3DTiles subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, defaultCacheFolder);
             p.AddTextParameter("API Key", "K", "Google Maps Platform API key. Or set an Environment Variable 'HERONGOOGLEAPIKEY' with your key as the string.", GH_ParamAccess.item, "");
@@ -377,35 +406,27 @@ namespace Heron
                 _shownFiles.Clear(); _carryFiles.Clear();
             }
 
-            Curve boundary = null;
             int maxLod = 4;
             string cacheFolder = null;
             string apiKey = null;
             bool download = false;
 
-            // The async job handles one boundary. Extra iterations (several boundaries / branches) would each
-            // compute a different job key and cancel each other, so only the first is used.
+            // All boundaries are handled together, in this one solve, by one job. Grasshopper only calls SolveInstance
+            // again when another input has several values (several LODs, for example); only the first value is used.
             if (da.Iteration > 0)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Async component uses only the first boundary; others are ignored.");
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Only the first value of each input other than Boundary is used.");
                 return;
             }
 
             // Inputs: 0 Boundary, 1 Level of Detail, 2 Cache Folder, 3 API Key, 4 Run ("download" in the code).
             // POI Async has them in other positions, hence InBoundary etc.
-            if (!da.GetData(InBoundary, ref boundary) || boundary == null)
+            // Boundary is read as a tree: one or more curves, in one or more branches.
+            _firstPath = new GH_Path(0); _allBounds = BoundingBox.Empty;
+            if (!da.GetDataTree(InBoundary, out GH_Structure<GH_Curve> boundaryTree) || boundaryTree == null || boundaryTree.DataCount == 0)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary is required.");
                 SetOutputs(da, new List<string> { "Error: Boundary is required." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
-                return;
-            }
-
-            // Early bounding box validity check like other components
-            var rawBBox = boundary.GetBoundingBox(true);
-            if (!rawBBox.IsValid || rawBBox.Diagonal.Length <= modelTol)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary bounding box invalid or too small.");
-                SetOutputs(da, new List<string> { "Error: Invalid / tiny boundary." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
                 return;
             }
 
@@ -435,12 +456,6 @@ namespace Heron
                 return;
             }
 
-            if (!boundary.TryGetPlane(out var boundaryPlane))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary must be planar.");
-                SetOutputs(da, new List<string> { "Error: Boundary must be planar." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
-                return;
-            }
             if (maxLod < 0)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Max LOD must be >= 0.");
@@ -459,39 +474,33 @@ namespace Heron
 
             if (!Directory.Exists(cacheFolder)) Directory.CreateDirectory(cacheFolder);
 
-            // Create AOI polyline *before* computing manifest metrics to ensure consistency
-            var aoi = GeoUtils.GetAoiBoundingPolyline(boundary);
-
-            if (aoi == null || !aoi.IsClosed)
+            // ---- One AoiJob per boundary ----
+            // Each boundary's outputs go in its branch. When a branch holds several boundaries, each gets a branch of
+            // its own below it ({0;0}, {0;1}, ...), the way Grasshopper splits a list given to an item input.
+            var aois = new List<AoiJob>();
+            foreach (var path in boundaryTree.Paths)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary must be a closed planar curve.");
-                SetOutputs(da, new List<string> { "Error: Boundary must be a closed planar curve." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
+                var branch = boundaryTree.get_Branch(path);
+                for (int bi = 0; bi < branch.Count; bi++)
+                {
+                    var outPath = branch.Count > 1 ? path.AppendElement(bi) : path;
+                    var a = MakeAoi((branch[bi] as GH_Curve)?.Value, outPath, maxLod, extraKey, cacheFolder, modelTol, out string why);
+                    if (a == null)
+                    {
+                        // A bad boundary is reported and left out; the others still load.
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + outPath + ": " + why);
+                        continue;
+                    }
+                    aois.Add(a);
+                }
+            }
+            if (aois.Count == 0)
+            {
+                SetOutputs(da, new List<string> { "Error: no usable boundary." }, new List<string>(), new List<Rhino.Geometry.Mesh>(), new List<object>(), string.Empty);
                 return;
             }
-            var aoiBounds = aoi.BoundingBox;
-            AoiBounds = aoiBounds;
-
-            // WGS84 AOI bounds for Manifest
-            double minLon = 0, minLat = 0, maxLon = 0, maxLat = 0;
-            try
-            {
-                var wgs = GeoUtils.AoiToWgs(aoi);
-                minLon = wgs.minLon; minLat = wgs.minLat; maxLon = wgs.maxLon; maxLat = wgs.maxLat;
-            }
-            catch (Exception exWgsBounds)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed WGS84 bounds: " + exWgsBounds.Message);
-            }
-
-            string wgsVertexHash = ComputeWgsVertexHash(aoi);
-            string boundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod);
-            if (!string.IsNullOrEmpty(extraKey))
-            {
-                // Variant inputs (e.g. POIs, SSE, K) are part of what is planned: give them their own manifest.
-                using (var md5 = MD5.Create())
-                    boundaryHash = string.Concat(md5.ComputeHash(Encoding.UTF8.GetBytes(boundaryHash + "|" + extraKey)).Select(b => b.ToString("x2")));
-            }
-            string manifestPath = Path.Combine(cacheFolder, ManifestPrefix + boundaryHash + ".json");
+            _firstPath = aois[0].Path;
+            foreach (var a in aois) _allBounds.Union(a.Bounds);
 
             // Cache clearing option
             if (download && clearCacheOption)
@@ -569,11 +578,12 @@ namespace Heron
             }
 
             var info = new List<string>();
-            var usedFiles = new List<string>();
-            string attribution = string.Empty; // Google's copyright text, from the manifest or the tiles themselves
+            if (aois.Count > 1) info.Add(string.Format("Boundaries: {0}, in one job; tiles they share are loaded once.", aois.Count));
 
             // ---- Async: is there already a job for these exact inputs? ----
-            string jobKey = BuildJobKey(boundaryHash, wgsVertexHash, maxLod, cacheFolder, apiKey, maxSizeGbOption) + "|" + extraKey;
+            // The job key holds every boundary (and its branch), so adding, removing or moving one starts a new job.
+            string jobKey = BuildJobKey(HashText(string.Join(";", aois.Select(a => a.Path + "=" + a.BoundaryHash))),
+                HashText(string.Join(";", aois.Select(a => a.WgsHash))), maxLod, cacheFolder, apiKey, maxSizeGbOption) + "|" + extraKey;
             // Case 1: the job for these inputs has finished.
             if (download && _jobKey == jobKey && _jobResult != null)
             {
@@ -585,6 +595,8 @@ namespace Heron
             {
                 // Same inputs, job still running (progressive update or unrelated re-solve):
                 // output what has been loaded so far. No importing here; never starts or cancels the job.
+                // While loading, the tiles of all boundaries are in the first boundary's branch; they are sorted
+                // into one branch per boundary when the job is complete.
                 info.Add("Background download in progress...");
                 info.Add(string.Format("Tiles loaded so far: {0} files, {1} meshes", _accFiles.Count, _accMeshes.Count));
                 Message = ProgressMessage();
@@ -606,76 +618,73 @@ namespace Heron
                 if (download) _lastCancelReason = null; // shown once with the new job
             }
 
-            // Try manifest first (works both when download=false and download=true) to avoid traversal when valid
-            ManifestData manifestData;
+            // ---- Manifests: each boundary has its own, listing the tiles it used last time ----
+            // When every boundary has one and its tiles are on disk, no tileset walk or download is needed.
             Message = "Verifying manifest...";
             Grasshopper.Instances.RedrawCanvas();
-            info.Add("Verifying manifest for boundary hash: " + boundaryHash);
             double matchTolModel = Math.Max(modelTol * 2.0, 0.01);
             double matchTolDeg = 1e-5; // ~1 meter
-            bool manifestValid = TryLoadManifest(manifestPath, out manifestData) && NewBoundaryMatches(manifestData, aoiBounds, matchTolModel, minLon, minLat, maxLon, maxLat, matchTolDeg, wgsVertexHash, maxLod);
-            
-            if (manifestValid)
+            var cachedLists = new List<List<string>>();   // per boundary: its tiles from the manifest, or null
+            var manifestAttributions = new List<string>();
+            int expired = 0;
+            GoogleTilesApi checkApi = null;
+            foreach (var a in aois)
             {
-                info.Add("Manifest found: " + Path.GetFileName(manifestPath));
-                
-                // VALIDATE CACHE EXPIRATION
-                var api = CreateApi(apiKey, cacheFolder);
-                int expired = ValidateCachedTiles(api, manifestPath, info, download);
-                
-                var manifestTilePaths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
-                bool allExist = manifestTilePaths.All(File.Exists);
-                
-                // Extract attribution from manifest if available
-                if (!string.IsNullOrEmpty(manifestData.Attribution))
+                if (TryLoadManifest(a.ManifestPath, out var manifestData) &&
+                    NewBoundaryMatches(manifestData, a.Bounds, matchTolModel, a.MinLon, a.MinLat, a.MaxLon, a.MaxLat, matchTolDeg, a.WgsHash, maxLod))
                 {
-                    attribution = manifestData.Attribution;
-                }
-                
-                if (!allExist)
-                {
-                    info.Add("Manifest tiles missing - proceeding with traversal.");
-                }
-                else if (!download)
-                {
-                    info.Add("All cached tiles present. Loading from cache (Download=false).  No API calls made.");
-
-                    // CacheExpiredException is not thrown by anything at the moment; the catch is kept as a safety net.
-                    try
+                    // VALIDATE CACHE EXPIRATION
+                    if (checkApi == null) checkApi = CreateApi(apiKey, cacheFolder);
+                    expired += ValidateCachedTiles(checkApi, a.ManifestPath, info, download);
+                    var paths = manifestData.Tiles.Select(t => Path.Combine(cacheFolder, t.File)).ToList();
+                    if (paths.All(File.Exists))
                     {
-                        LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
-                        return;
+                        info.Add("Manifest found for boundary " + a.Path + ": " + Path.GetFileName(a.ManifestPath));
+                        if (!string.IsNullOrEmpty(manifestData.Attribution) && !manifestAttributions.Contains(manifestData.Attribution))
+                            manifestAttributions.Add(manifestData.Attribution);
+                        cachedLists.Add(paths);
+                        continue;
                     }
-                    catch (CacheExpiredException cex)
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, cex.Message);
-                        info.Add("ERROR: " + cex.Message);
-                        SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), attribution);
-                        return;
-                    }
+                    info.Add("Manifest tiles missing for boundary " + a.Path + ".");
                 }
-                else if (expired > 0)
-                {
-                    // Continue below as for a new boundary. Only the expired tiles are downloaded; the others are on disk.
-                    info.Add("Refreshing expired tiles.");
-                }
-                else
-                {
-                    info.Add("Manifest matches boundary; skipping download.");
-                    LoadTilesFromList(da, manifestTilePaths, info, true, boundaryHash, attribution, maxLod);
-                    return;
-                }
+                cachedLists.Add(null);
             }
-            else if (!download)
+            string attribution = string.Join(SysEnv.NewLine, manifestAttributions);
+            bool allCached = cachedLists.All(l => l != null);
+
+            if (allCached && !download)
             {
-                info.Add("No valid manifest for this AOI (model+geodetic). Enable Download.");
-                SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
-                Message = "No cached manifest";
-                Grasshopper.Instances.RedrawCanvas();
+                info.Add("All cached tiles present. Loading from cache (Download=false).  No API calls made.");
+                LoadTilesFromLists(da, aois, cachedLists, info, attribution, maxLod);
                 return;
             }
+            if (allCached && expired == 0)
+            {
+                info.Add("Manifests match the boundaries; skipping download.");
+                LoadTilesFromLists(da, aois, cachedLists, info, attribution, maxLod);
+                return;
+            }
+            if (!download)
+            {
+                if (cachedLists.All(l => l == null))
+                {
+                    info.Add("No valid manifest for this AOI (model+geodetic). Enable Download.");
+                    SetOutputs(da, info, new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
+                    Message = "No cached manifest";
+                    Grasshopper.Instances.RedrawCanvas();
+                    return;
+                }
+                // Some boundaries are cached: show those, and leave the others' branches empty until Run is on.
+                for (int i = 0; i < aois.Count; i++)
+                    if (cachedLists[i] == null) info.Add("No valid manifest for boundary " + aois[i].Path + ". Enable Run to download it.");
+                LoadTilesFromLists(da, aois, cachedLists, info, attribution, maxLod);
+                return;
+            }
+            // Expired tiles: continue as for a new boundary. Only the expired tiles are downloaded; the others are on disk.
+            if (expired > 0) info.Add("Refreshing expired tiles.");
 
             // ---- Download needed: start a background job and return immediately ----
+            // Boundaries that are already cached are walked again too, but their tiles come from the disk cache.
             try
             {
                 var ctx = new JobContext
@@ -683,26 +692,23 @@ namespace Heron
                     Key = jobKey,
                     ApiKey = apiKey,
                     CacheFolder = cacheFolder,
-                    Aoi = aoi,
-                    AoiBounds = aoiBounds,
+                    Aois = aois,
+                    AllBounds = _allBounds,
                     MaxLod = maxLod,
                     CapBytes = (long)(maxSizeGbOption * 1024 * 1024 * 1024),
                     MaxSizeGb = maxSizeGbOption,
-                    BoundaryHash = boundaryHash,
-                    WgsHash = wgsVertexHash,
-                    ManifestPath = manifestPath,
-                    MinLon = minLon, MinLat = minLat, MaxLon = maxLon, MaxLat = maxLat
                 };
 
-                // The walker reads the active doc / EarthAnchorPoint in its constructor: build it here on the UI thread.
+                // A walker finds the tiles of one boundary. They read the active doc / EarthAnchorPoint in their
+                // constructor: build them here on the UI thread. They share one api, so its caches are shared too.
                 var api = CreateApi(apiKey, cacheFolder);
-                var walker = CreateWalker(api, aoi, maxLod);
+                var walkers = aois.Select(a => CreateWalker(api, a.Aoi, maxLod)).ToList();
 
                 var carrySeed = new List<string>(_shownFiles); // CancelJob inside StartJob clears the accumulators
                 carrySeed.AddRange(_accFiles); carrySeed.AddRange(_carryFiles);
-                StartJob(ctx, api, walker);
+                StartJob(ctx, api, walkers);
                 _shownFiles = carrySeed;
-                SeedCarry(aoiBounds, maxLod);
+                SeedCarry(_allBounds, maxLod);
                 RebuildDisplay();
                 info.Add("Started background download.");
                 if (_carryFiles.Count > 0) info.Add(string.Format("Showing {0} tiles from memory while loading.", _carryFiles.Count));
@@ -717,6 +723,49 @@ namespace Heron
                 Message = "Error: " + ex.Message; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, ex.Message);
                 SetOutputs(da, info.Concat(new[] { "Error: " + ex.Message }).ToList(), new List<string>(), new List<Mesh>(), new List<object>(), string.Empty);
             }
+        }
+
+        /// <summary>
+        /// Checks one boundary and works out everything the job and the cache need to know about it.
+        /// Returns null, with the reason in why, when the boundary can't be used.
+        /// </summary>
+        private AoiJob MakeAoi(Curve boundary, GH_Path path, int maxLod, string extraKey, string cacheFolder, double modelTol, out string why)
+        {
+            why = null;
+            if (boundary == null) { why = "not a curve."; return null; }
+            // Early bounding box validity check like other components
+            var rawBBox = boundary.GetBoundingBox(true);
+            if (!rawBBox.IsValid || rawBBox.Diagonal.Length <= modelTol) { why = "bounding box invalid or too small."; return null; }
+            if (!boundary.TryGetPlane(out _)) { why = "must be planar."; return null; }
+
+            // The boundary's bounding rectangle, in model coordinates
+            var aoi = GeoUtils.GetAoiBoundingPolyline(boundary);
+            if (aoi == null || !aoi.IsClosed) { why = "must be a closed planar curve."; return null; }
+
+            var a = new AoiJob { Path = path, Aoi = aoi, Bounds = aoi.BoundingBox };
+            // WGS84 AOI bounds for Manifest
+            try
+            {
+                var wgs = GeoUtils.AoiToWgs(aoi);
+                a.MinLon = wgs.minLon; a.MinLat = wgs.minLat; a.MaxLon = wgs.maxLon; a.MaxLat = wgs.maxLat;
+            }
+            catch (Exception exWgsBounds)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Failed WGS84 bounds: " + exWgsBounds.Message);
+            }
+            a.WgsHash = ComputeWgsVertexHash(aoi);
+            a.BoundaryHash = ComputeBoundaryHash(aoi.ToNurbsCurve(), maxLod);
+            // Variant inputs (e.g. POIs, SSE, K) are part of what is planned: give them their own manifest.
+            if (!string.IsNullOrEmpty(extraKey)) a.BoundaryHash = HashText(a.BoundaryHash + "|" + extraKey);
+            a.ManifestPath = Path.Combine(cacheFolder, ManifestPrefix + a.BoundaryHash + ".json");
+            return a;
+        }
+
+        /// <summary>A short fixed-length code for a text (same text, same code).</summary>
+        private static string HashText(string text)
+        {
+            using (var md5 = MD5.Create())
+                return string.Concat(md5.ComputeHash(Encoding.UTF8.GetBytes(text ?? "")).Select(b => b.ToString("x2")));
         }
 
         // =====================================================================
@@ -734,7 +783,7 @@ namespace Heron
                 maxGb.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
         }
 
-        private volatile TilesetWalker _activeWalker;  // for planning progress
+        private volatile TilesetWalker[] _activeWalkers;  // for planning progress, one per boundary
         private volatile bool _planningDone;
 
         /// <summary>Text shown under the component while loading.</summary>
@@ -742,12 +791,13 @@ namespace Heron
         {
             int total = System.Threading.Volatile.Read(ref _jobTotal);
             int done = System.Threading.Volatile.Read(ref _jobDone);
-            var w = _activeWalker;
-            if (!_planningDone && w != null)
+            var ws = _activeWalkers;
+            if (!_planningDone && ws != null)
             {
                 // Still walking the tilesets; downloads of tiles found so far are already running.
-                if (total == 0) return $"Planning: {w.LiveJsonFetches} tilesets, 0 tiles found";
-                return $"Loading {_accFiles.Count}/{total} tiles (planning: {w.LiveJsonFetches} tilesets)";
+                int fetches = ws.Sum(w => w.LiveJsonFetches);
+                if (total == 0) return $"Planning: {fetches} tilesets, 0 tiles found";
+                return $"Loading {_accFiles.Count}/{total} tiles (planning: {fetches} tilesets)";
             }
             if (total > 0) return $"Loading {_accFiles.Count}/{total} tiles";
             return string.IsNullOrEmpty(_jobPhase) ? "Loading..." : _jobPhase + "...";
@@ -791,7 +841,7 @@ namespace Heron
             _jobContext = null;
             _jobResult = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
-            _activeWalker = null; _planningDone = false;
+            _activeWalkers = null; _planningDone = false;
             ShutdownPipeline();
             ClearAccumulated();
         }
@@ -1196,7 +1246,7 @@ namespace Heron
         }
 
         /// <summary>UI thread: cancel any old job and start RunJob on a background thread. Returns at once.</summary>
-        private void StartJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker)
+        private void StartJob(JobContext ctx, GoogleTilesApi api, List<TilesetWalker> walkers)
         {
             CancelJob();
             var cts = new CancellationTokenSource();
@@ -1210,7 +1260,7 @@ namespace Heron
             var pipe = _pipe;
             pipe.Lod = ctx.MaxLod;
 
-            Task.Run(() => RunJob(ctx, api, walker, pipe, token), token)
+            Task.Run(() => RunJob(ctx, api, walkers, pipe, token), token)
                 .ContinueWith(t =>
                 {
                     if (token.IsCancellationRequested || (t.Status == TaskStatus.RanToCompletion && t.Result == null)) return; // superseded or Run=false
@@ -1220,8 +1270,14 @@ namespace Heron
                 }, TaskScheduler.Default);
         }
 
-        /// <summary>Background thread: root + traversal + concurrent GLB downloads. No Rhino UI / doc access here.</summary>
-        private JobResult RunJob(JobContext ctx, GoogleTilesApi api, TilesetWalker walker, Pipeline pipe, CancellationToken token)
+        /// <summary>Boundaries walked at the same time. Each walker also fetches several child tilesets at once.</summary>
+        private const int MaxParallelWalks = 4;
+
+        /// <summary>
+        /// Background thread: root + traversal + concurrent GLB downloads. No Rhino UI / doc access here.
+        /// walkers has one walker per boundary (ctx.Aois, same order).
+        /// </summary>
+        private JobResult RunJob(JobContext ctx, GoogleTilesApi api, List<TilesetWalker> walkers, Pipeline pipe, CancellationToken token)
         {
             var result = new JobResult();
             try
@@ -1229,12 +1285,17 @@ namespace Heron
                 if (token.IsCancellationRequested) return null;
                 var root = api.GetRootTileset();
                 result.Info.AddRange(api.RootInfo());
-                result.Info.Add(string.Format("AOI WGS84: [{0:F6},{1:F6}]–[{2:F6},{3:F6}]", ctx.MinLon, ctx.MinLat, ctx.MaxLon, ctx.MaxLat));
-                result.Info.Add(string.Format("AOI Model: [{0:F2},{1:F2}]–[{2:F2},{3:F2}]", ctx.AoiBounds.Min.X, ctx.AoiBounds.Min.Y, ctx.AoiBounds.Max.X, ctx.AoiBounds.Max.Y));
+                foreach (var a in ctx.Aois)
+                {
+                    string who = ctx.Aois.Count > 1 ? "Boundary " + a.Path + " " : "";
+                    // (who goes outside string.Format: a branch like {0;1} would be read as a format item)
+                    result.Info.Add(who + string.Format("AOI WGS84: [{0:F6},{1:F6}]–[{2:F6},{3:F6}]", a.MinLon, a.MinLat, a.MaxLon, a.MaxLat));
+                    result.Info.Add(who + string.Format("AOI Model: [{0:F2},{1:F2}]–[{2:F2},{3:F2}]", a.Bounds.Min.X, a.Bounds.Min.Y, a.Bounds.Max.X, a.Bounds.Max.Y));
+                }
 
                 if (token.IsCancellationRequested) return null;
 
-                // ---- Streaming: downloads start as soon as the walker finds each tile ----
+                // ---- Streaming: downloads start as soon as a walker finds each tile ----
                 var pending = pipe.Downloaded; // this job's progressive-import queue
                 var found = new System.Collections.Concurrent.ConcurrentDictionary<int, TileDownloadResult>();
                 var tasks = new List<Task>();
@@ -1245,6 +1306,11 @@ namespace Heron
                 Exception firstError = null;
                 long cap = ctx.CapBytes <= 0 ? long.MaxValue : ctx.CapBytes;
                 var gate = new SemaphoreSlim(MaxConcurrentDownloads);
+
+                // Each tile found gets a number (its place in the plan). A tile that several boundaries need keeps the
+                // number it got first, and is downloaded once; perAoi remembers which tiles each boundary needs.
+                var tileIndex = new Dictionary<string, int>(StringComparer.Ordinal); // tile identity -> number (lock it)
+                var perAoi = walkers.Select(_ => new System.Collections.Concurrent.ConcurrentQueue<int>()).ToArray();
 
                 // Downloads and reads one planned tile. All tiles get a task right away, but "gate" lets only
                 // MaxConcurrentDownloads of them work at the same time.
@@ -1308,52 +1374,83 @@ namespace Heron
                     finally { gate.Release(); }
                 });
 
-                // The walker calls these small functions while it walks, so downloads start before planning is done.
+                // The walkers call these small functions while they walk, so downloads start before planning is done.
                 // Coarse tiles are skipped when the LOD is too low for them to be useful.
-                walker.Cancellation = token;
-                walker.CoarseDepth = ctx.MaxLod - CoarseLevelsUp >= 2 ? ctx.MaxLod - CoarseLevelsUp : -1;
-                walker.CoarsePlanned = t =>
+                bool oneWalker = walkers.Count == 1;
+                for (int w = 0; w < walkers.Count; w++)
                 {
-                    if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
-                    pipe.Groups.GetOrAdd(t.CoarseKey, _ => new CoarseGroup());
-                    var task = StartCoarse(t);
-                    lock (tasks) tasks.Add(task);
-                };
-                walker.CoarseGroupPlanned = key =>
-                {
-                    if (key != null && pipe.Groups.TryGetValue(key, out var g)) g.PlanComplete = true;
-                };
-                walker.TilePlanned = t =>
-                {
-                    if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
-                    if (t.CoarseKey != null) Interlocked.Increment(ref pipe.Groups.GetOrAdd(t.CoarseKey, _ => new CoarseGroup()).Planned);
-                    int idx = Interlocked.Increment(ref planIndex) - 1;
-                    Interlocked.Increment(ref _jobTotal);
-                    var task = StartTile(t, idx);
-                    lock (tasks) tasks.Add(task);
-                    ReportProgress(token);
-                };
+                    int b = w; // this walker's boundary
+                    var walker = walkers[w];
+                    walker.Cancellation = token;
+                    walker.CoarseDepth = ctx.MaxLod - CoarseLevelsUp >= 2 ? ctx.MaxLod - CoarseLevelsUp : -1;
+                    walker.CoarsePlanned = t =>
+                    {
+                        if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
+                        // Another boundary may have found this coarse tile already.
+                        if (!pipe.Groups.TryAdd(t.CoarseKey, new CoarseGroup())) return;
+                        var task = StartCoarse(t);
+                        lock (tasks) tasks.Add(task);
+                    };
+                    // With several walkers, another one may still add tiles under a coarse tile this walker has finished,
+                    // so the coarse tiles are only swapped once all planning is done (see UiTick).
+                    walker.CoarseGroupPlanned = key =>
+                    {
+                        if (oneWalker && key != null && pipe.Groups.TryGetValue(key, out var g)) g.PlanComplete = true;
+                    };
+                    walker.TilePlanned = t =>
+                    {
+                        if (token.IsCancellationRequested || string.IsNullOrWhiteSpace(t?.ContentUri)) return;
+                        string id = t.StableKey ?? t.ContentUri;
+                        int idx; bool isNew = false;
+                        lock (tileIndex)
+                        {
+                            if (!tileIndex.TryGetValue(id, out idx)) { idx = planIndex++; tileIndex[id] = idx; isNew = true; }
+                        }
+                        perAoi[b].Enqueue(idx);
+                        if (!isNew) return; // already planned for another boundary
+                        if (t.CoarseKey != null) Interlocked.Increment(ref pipe.Groups.GetOrAdd(t.CoarseKey, _ => new CoarseGroup()).Planned);
+                        Interlocked.Increment(ref _jobTotal);
+                        var task = StartTile(t, idx);
+                        lock (tasks) tasks.Add(task);
+                        ReportProgress(token);
+                    };
+                    walker.ConcurrentChildFetches = ConcurrentChildFetches;
+                }
 
-                _activeWalker = walker;
+                _activeWalkers = walkers.ToArray();
                 _jobPhase = "Planning";
                 ReportProgress(token);
-                List<PlannedTile> plan;
-                walker.ConcurrentChildFetches = ConcurrentChildFetches;
                 var planSw = System.Diagnostics.Stopwatch.StartNew();
-                try { plan = walker.PlanDownloads(root, PoiMode); }
-                finally { walker.TilePlanned = null; walker.CoarsePlanned = null; walker.CoarseGroupPlanned = null; }
-                if (walker.CoarseDepth >= 0)
-                    result.Info.Add(string.Format("Coarse preview: {0} tiles at depth {1} (shown while loading, not output)", pipe.Groups.Count, walker.CoarseDepth));
+                // The boundaries are walked at the same time, a few at once.
+                var plans = new List<PlannedTile>[walkers.Count];
+                Exception planError = null;
+                Parallel.For(0, walkers.Count, new ParallelOptions { MaxDegreeOfParallelism = Math.Min(walkers.Count, MaxParallelWalks) }, w =>
+                {
+                    try { plans[w] = walkers[w].PlanDownloads(root, PoiMode); }
+                    catch (Exception ex) { Interlocked.CompareExchange(ref planError, ex, null); plans[w] = new List<PlannedTile>(); }
+                    finally { walkers[w].TilePlanned = null; walkers[w].CoarsePlanned = null; walkers[w].CoarseGroupPlanned = null; }
+                });
+                if (token.IsCancellationRequested) return null;
+                if (planError != null && plans.All(pl => pl.Count == 0)) throw planError;
+                if (planError != null) result.Info.Add("A boundary's tileset walk failed: " + planError.Message);
+                if (walkers[0].CoarseDepth >= 0)
+                    result.Info.Add(string.Format("Coarse preview: {0} tiles at depth {1} (shown while loading, not output)", pipe.Groups.Count, walkers[0].CoarseDepth));
                 result.Info.Add(string.Format("Planning (tileset walk) took {0:F1} s", planSw.Elapsed.TotalSeconds));
                 _planningDone = true;
-                if (token.IsCancellationRequested) return null;
 
-                foreach (var line in walker.Stats.ToInfoLines()) result.Info.Add(line);
+                for (int w = 0; w < walkers.Count; w++)
+                    foreach (var line in walkers[w].Stats.ToInfoLines()) result.Info.Add((oneWalker ? "" : "Boundary " + ctx.Aois[w].Path + ": ") + line);
                 result.Info.Add(string.Format("Child tilesets from disk: {0}, from {3}: {1} (up to {2} at a time)", api.ChildTilesetsFromDisk, api.ChildTilesetsFromNetwork, ConcurrentChildFetches, api.ServerName));
-                result.Planned = plan.Count;
-                if (plan.Count == 0)
+                result.Planned = planIndex;
+                if (!oneWalker)
+                {
+                    int needed = perAoi.Sum(q => q.Distinct().Count());
+                    result.Info.Add(string.Format("Tiles for all boundaries: {0}; shared tiles loaded once: {1} fewer", planIndex, needed - planIndex));
+                }
+                if (planIndex == 0)
                 {
                     result.Info.Add("No tiles planned (even after any relaxed attempt).");
+                    result.PerAoi = walkers.Select(_ => new List<TileDownloadResult>()).ToList();
                     return result;
                 }
 
@@ -1364,13 +1461,15 @@ namespace Heron
                 Task.WaitAll(all); // tasks return (not throw) on cancel
                 gate.Dispose();
 
-                var slots = found.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToArray(); // plan order
                 if (token.IsCancellationRequested) return null;
+                var slots = found.OrderBy(kv => kv.Key).Select(kv => kv.Value).ToArray(); // plan order
                 result.Tiles = slots.ToList();
+                // Each boundary's tiles, in plan order (tiles skipped or failed are left out)
+                result.PerAoi = perAoi.Select(q => q.Distinct().OrderBy(i => i).Where(found.ContainsKey).Select(i => found[i]).ToList()).ToList();
                 result.TotalBytes = Interlocked.Read(ref totalBytes);
                 result.SkippedForCap = skipped;
 
-                result.Info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", plan.Count, result.Tiles.Count, result.TotalBytes));
+                result.Info.Add(string.Format("Tiles planned: {0}, downloaded/used: {1}, bytes: {2:n0}", planIndex, result.Tiles.Count, result.TotalBytes));
                 int fromDisk = result.Tiles.Count(r => r.FromCache);
                 result.Info.Add(string.Format("Tiles from disk cache: {0}, downloaded from {2}: {1}", fromDisk, result.Tiles.Count - fromDisk, api.ServerName));
                 if (api.ExpiredTilesKept > 0) result.Info.Add(string.Format("Expired tiles that could not be downloaded again (old copies used): {0}", api.ExpiredTilesKept));
@@ -1378,7 +1477,7 @@ namespace Heron
                 if (skipped > 0) result.Info.Add(string.Format("Skipped {0} tiles due to size cap ({1} GB).", skipped, ctx.MaxSizeGb));
                 if (failed > 0) result.Info.Add(string.Format("Failed tiles: {0}. First error: {1}", failed, firstError?.Message));
                 if (result.Tiles.Count == 0 && skipped == 0 && firstError != null)
-                    result.Error = new Exception("Failed to obtain any tile content (" + plan.Count + " planned). First error: " + firstError.Message, firstError);
+                    result.Error = new Exception("Failed to obtain any tile content (" + planIndex + " planned). First error: " + firstError.Message, firstError);
             }
             catch (Exception ex)
             {
@@ -1391,21 +1490,23 @@ namespace Heron
         /// <summary>Progress is shown by the UI tick; kept as a no-op so callers stay simple.</summary>
         private void ReportProgress(CancellationToken token) { }
 
-        /// <summary>UI thread, last solve of a job: set the final outputs and Info, and write the manifest.</summary>
+        /// <summary>UI thread, last solve of a job: set the final outputs and Info, and write the manifests.</summary>
         private void CompleteJob(IGH_DataAccess da, List<string> info)
         {
             var result = _jobResult;
             var ctx = _jobContext;
-            // The job is consumed: a later solve with the same inputs will find the manifest (or start a new job).
+            // The job is consumed: a later solve with the same inputs will find the manifests (or start a new job).
             _jobResult = null;
             _jobKey = null;
             _jobContext = null;
             _jobCts = null;
             _jobDone = 0; _jobTotal = 0; _jobPhase = "";
-            _activeWalker = null; _planningDone = false;
+            _activeWalkers = null; _planningDone = false;
 
-            // Everything has been imported progressively; take the accumulated results.
+            // Everything has been imported progressively; take the accumulated results, by tile file.
             var pipe = _pipe;
+            var byFile = new Dictionary<string, AccRange>(StringComparer.OrdinalIgnoreCase);
+            foreach (var r in _accRanges) byFile[r.File] = r;
             var accMeshes = new List<Mesh>(_accMeshes);
             var accMats = new List<Grasshopper.Kernel.Types.GH_Material>(_accMats);
             var accFiles = new List<string>(_accFiles);
@@ -1452,64 +1553,83 @@ namespace Heron
                 return;
             }
 
+            // Each tile's meshes and materials, by file
+            var tileMeshes = new Dictionary<string, (List<Mesh> Meshes, List<Grasshopper.Kernel.Types.GH_Material> Mats)>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in byFile)
+                tileMeshes[kv.Key] = (accMeshes.GetRange(kv.Value.MeshStart, kv.Value.MeshCount), accMats.GetRange(kv.Value.MatStart, kv.Value.MatCount));
+
             // Tiles that arrived but were never imported (e.g. queued after the last update) are imported here.
             // (Normally none.)
-            var leftovers = result.Tiles.Select(r => r.FilePath).Where(fp => fp != null && !accFiles.Contains(fp)).ToList();
-            if (leftovers.Count > 0)
+            var leftovers = result.Tiles.Select(r => r.FilePath).Where(fp => fp != null && !tileMeshes.ContainsKey(fp)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+            foreach (var fp in leftovers)
             {
-                var lm = TileImporter.ImportMeshesOriented(leftovers, out var lmats, out var lnotes, out var lcopy);
-                if (lm != null) accMeshes.AddRange(lm);
-                if (lmats != null) accMats.AddRange(lmats);
+                var lm = TileImporter.ImportMeshesOriented(new List<string> { fp }, out var lmats, out var lnotes, out var lcopy);
+                tileMeshes[fp] = (lm ?? new List<Mesh>(), lmats ?? new List<Grasshopper.Kernel.Types.GH_Material>());
                 if (lnotes != null) accNotes.AddRange(lnotes);
                 if (lcopy != null) accCopyrights.UnionWith(lcopy);
-                accFiles.AddRange(leftovers);
             }
-
-            var files = accFiles;
-            var meshes = accMeshes;
-            var mats = accMats;
-            var copyrights = accCopyrights;
             info.AddRange(accNotes);
 
-            if (files.Count > 0) attribution = MakeAttribution(copyrights, info);
+            // One output branch per boundary, with the tiles it needs (a shared tile is in each boundary's branch)
+            var outs = new List<AoiOutput>();
+            for (int i = 0; i < ctx.Aois.Count; i++)
+            {
+                var o = new AoiOutput { Path = ctx.Aois[i].Path, Bounds = ctx.Aois[i].Bounds };
+                var tiles = i < result.PerAoi.Count ? result.PerAoi[i] : new List<TileDownloadResult>();
+                foreach (var t in tiles)
+                {
+                    if (t?.FilePath == null || !tileMeshes.TryGetValue(t.FilePath, out var tm)) continue;
+                    o.Files.Add(t.FilePath);
+                    o.Meshes.AddRange(tm.Meshes);
+                    o.Mats.AddRange(tm.Mats);
+                }
+                outs.Add(o);
+            }
 
-            if (meshes.Count > 0)
+            if (tileMeshes.Count > 0) attribution = MakeAttribution(accCopyrights, info);
+
+            int meshCount = tileMeshes.Values.Sum(v => v.Meshes.Count);
+            if (meshCount > 0)
             {
                 double totalMB = result.TotalBytes / (1024.0 * 1024.0);
-                Message = $"Complete: {meshes.Count} meshes";
-                info.Add($"Complete: {meshes.Count} meshes ({totalMB:F1} MB)");
+                Message = $"Complete: {meshCount} meshes";
+                info.Add($"Complete: {meshCount} meshes ({totalMB:F1} MB)" + (outs.Count > 1 ? $" for {outs.Count} boundaries" : ""));
             }
             else { Message = "Complete: No meshes"; info.Add("Complete: No meshes imported."); }
 
-            if (result.Tiles.Count > 0 && ctx != null)
+            // A manifest per boundary, so next time each one can load from the cache on its own
+            for (int i = 0; i < ctx.Aois.Count && i < result.PerAoi.Count; i++)
             {
+                var a = ctx.Aois[i];
+                var tiles = result.PerAoi[i];
+                if (tiles.Count == 0) continue;
                 try
                 {
                     var manifest = new ManifestData
                     {
                         Version = 2,
-                        BoundaryHash = ctx.BoundaryHash,
+                        BoundaryHash = a.BoundaryHash,
                         LOD = ctx.MaxLod,
-                        Min = new double[] { ctx.AoiBounds.Min.X, ctx.AoiBounds.Min.Y, ctx.AoiBounds.Min.Z },
-                        Max = new double[] { ctx.AoiBounds.Max.X, ctx.AoiBounds.Max.Y, ctx.AoiBounds.Max.Z },
-                        MinLon = ctx.MinLon, MinLat = ctx.MinLat, MaxLon = ctx.MaxLon, MaxLat = ctx.MaxLat,
-                        WgsHash = ctx.WgsHash,
+                        Min = new double[] { a.Bounds.Min.X, a.Bounds.Min.Y, a.Bounds.Min.Z },
+                        Max = new double[] { a.Bounds.Max.X, a.Bounds.Max.Y, a.Bounds.Max.Z },
+                        MinLon = a.MinLon, MinLat = a.MinLat, MaxLon = a.MaxLon, MaxLat = a.MaxLat,
+                        WgsHash = a.WgsHash,
                         Attribution = attribution,
                         GeneratedUtc = DateTime.UtcNow,
-                        Tiles = result.Tiles.Select(r => new ManifestTile
+                        Tiles = tiles.Select(r => new ManifestTile
                         {
                             File = Path.GetFileName(r.FilePath),
                             Bytes = r.Bytes,
                             CacheMetadata = r.CacheMetadata
                         }).ToList()
                     };
-                    File.WriteAllText(ctx.ManifestPath, JsonConvert.SerializeObject(manifest, Formatting.Indented));
-                    info.Add("Wrote manifest: " + Path.GetFileName(ctx.ManifestPath));
+                    File.WriteAllText(a.ManifestPath, JsonConvert.SerializeObject(manifest, Formatting.Indented));
+                    info.Add("Wrote manifest: " + Path.GetFileName(a.ManifestPath));
                 }
                 catch (Exception mex) { info.Add("Failed to write manifest: " + mex.Message); }
             }
 
-            SetOutputs(da, info, files, meshes, mats.Cast<object>().ToList(), attribution);
+            SetOutputs(da, info, outs, attribution);
         }
 
         public override void RemovedFromDocument(GH_Document document)
@@ -1526,15 +1646,17 @@ namespace Heron
             base.DocumentContextChanged(document, context);
         }
 
-        /// <summary>Outputs tiles that are already in the cache folder, without contacting Google.</summary>
-        private void LoadTilesFromList(IGH_DataAccess da, List<string> tilePaths, List<string> info, bool fromManifest, string boundaryHash, string attribution = "", int lod = -1)
+        /// <summary>
+        /// Outputs tiles that are already in the cache folder, without contacting Google. lists has each boundary's
+        /// tiles (null for a boundary with nothing cached: its branch stays empty).
+        /// </summary>
+        private void LoadTilesFromLists(IGH_DataAccess da, List<AoiJob> aois, List<List<string>> lists, List<string> info, string attribution, int lod)
         {
-            Message = fromManifest ? "Loading cached tiles..." : "Loading tiles..."; Grasshopper.Instances.RedrawCanvas();
-            info.Add((fromManifest ? "Using manifest" : "Using cache") + " boundary hash: " + boundaryHash);
+            Message = "Loading cached tiles..."; Grasshopper.Instances.RedrawCanvas();
+            // A tile shared by several boundaries is read once.
+            var tilePaths = lists.Where(l => l != null).SelectMany(l => l).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
             info.Add("Tile files: " + tilePaths.Count);
             // Re-use tiles already in memory; import only the missing ones (UI thread, synchronous).
-            var meshes = new List<Mesh>();
-            var mats = new List<Grasshopper.Kernel.Types.GH_Material>();
             var glbCopyrights = new HashSet<string>();
             int reused = 0, imported = 0;
             var missing = tilePaths.Where(fp => !TileMemoryCache.IsCurrent(fp)).ToList();
@@ -1566,14 +1688,28 @@ namespace Heron
                     }
                 }
             }
+            int meshCount = 0;
             foreach (var fp in tilePaths)
             {
                 if (!_memTiles.TryGetValue(fp, out var mem)) continue;
                 if (!missing.Contains(fp)) reused++;
                 mem.LastUsed = ++_memUseClock;
-                meshes.AddRange(mem.Meshes);
-                mats.AddRange(mem.Materials);
+                meshCount += mem.Meshes.Count;
                 if (!string.IsNullOrWhiteSpace(mem.Copyright)) glbCopyrights.Add(mem.Copyright);
+            }
+            // Each boundary's branch: its own tiles
+            var outs = new List<AoiOutput>();
+            for (int i = 0; i < aois.Count; i++)
+            {
+                var o = new AoiOutput { Path = aois[i].Path, Bounds = aois[i].Bounds };
+                foreach (var fp in lists[i] ?? new List<string>())
+                {
+                    o.Files.Add(fp);
+                    if (!_memTiles.TryGetValue(fp, out var mem)) continue;
+                    o.Meshes.AddRange(mem.Meshes);
+                    o.Mats.AddRange(mem.Materials);
+                }
+                outs.Add(o);
             }
             info.Add(string.Format("Tiles reused from memory: {0}, imported: {1} (in memory: {2})", reused, imported, _memTiles.Count));
             TrimMemTiles(tilePaths);
@@ -1587,9 +1723,9 @@ namespace Heron
                 info.Add($"Attribution extracted from {glbCopyrights.Count} GLB file(s)");
             }
             
-            Message = $"Complete: {meshes.Count} meshes (cached)"; info.Add($"Loaded {meshes.Count} meshes from cache.");
+            Message = $"Complete: {meshCount} meshes (cached)"; info.Add($"Loaded {meshCount} meshes from cache.");
             System.Threading.Thread.Sleep(60); Grasshopper.Instances.RedrawCanvas();
-            SetOutputs(da, info, tilePaths, meshes, mats.Cast<object>().ToList(), attribution);
+            SetOutputs(da, info, outs, attribution);
         }
 
         /// <summary>
@@ -1732,24 +1868,56 @@ namespace Heron
             return minOk && maxOk;
         }
 
-        /// <summary>Sends everything to the component outputs and to the viewport preview.</summary>
+        /// <summary>
+        /// Outputs for one list of tiles (errors, and tiles shown while loading): they go in the first boundary's branch.
+        /// </summary>
         private void SetOutputs(IGH_DataAccess da, List<string> info, List<string> files, List<Mesh> meshes, List<object> mats, string attribution)
         {
-            // Leave out meshes a variant doesn't want (Cesium 3D Tiles AOI and POI: buildings outside the boundary).
-            if (meshes.Count > 0 && meshes.Count == mats.Count)
+            var o = new AoiOutput { Path = _firstPath, Bounds = _allBounds, Files = files, Meshes = meshes, Mats = mats };
+            SetOutputs(da, info, new List<AoiOutput> { o }, attribution);
+        }
+
+        /// <summary>Sends everything to the component outputs (a branch per boundary) and to the viewport preview.</summary>
+        private void SetOutputs(IGH_DataAccess da, List<string> info, List<AoiOutput> outputs, string attribution)
+        {
+            var files = new GH_Structure<GH_String>();
+            var meshTree = new GH_Structure<GH_Mesh>();
+            var matTree = new GH_Structure<IGH_Goo>();
+            // The preview draws each mesh once, even when it is in several boundaries' branches.
+            var previewMeshes = new List<Mesh>(); var previewMats = new List<object>();
+            var drawn = new HashSet<Mesh>(new SameObject<Mesh>());
+            foreach (var o in outputs)
             {
-                var keptMeshes = new List<Mesh>(); var keptMats = new List<object>();
-                for (int i = 0; i < meshes.Count; i++)
-                    if (KeepMesh(meshes[i])) { keptMeshes.Add(meshes[i]); keptMats.Add(mats[i]); }
-                if (keptMeshes.Count != meshes.Count) { meshes = keptMeshes; mats = keptMats; }
+                // Leave out meshes a variant doesn't want (Cesium 3D Tiles AOI and POI: buildings outside the boundary).
+                if (o.Meshes.Count > 0 && o.Meshes.Count == o.Mats.Count)
+                {
+                    var keptMeshes = new List<Mesh>(); var keptMats = new List<object>();
+                    for (int i = 0; i < o.Meshes.Count; i++)
+                        if (KeepMesh(o.Meshes[i], o.Bounds)) { keptMeshes.Add(o.Meshes[i]); keptMats.Add(o.Mats[i]); }
+                    o.Meshes = keptMeshes; o.Mats = keptMats;
+                }
+                // Every boundary gets its branch, even an empty one, so branches line up with the boundaries.
+                files.EnsurePath(o.Path); meshTree.EnsurePath(o.Path); matTree.EnsurePath(o.Path);
+                files.AppendRange(o.Files.Select(f => new GH_String(f)), o.Path);
+                meshTree.AppendRange(o.Meshes.Select(m => new GH_Mesh(m)), o.Path);
+                matTree.AppendRange(o.Mats.Select(m => m as IGH_Goo ?? new GH_ObjectWrapper(m)), o.Path);
+                for (int i = 0; i < o.Meshes.Count; i++)
+                    if (drawn.Add(o.Meshes[i])) { previewMeshes.Add(o.Meshes[i]); previewMats.Add(i < o.Mats.Count ? o.Mats[i] : null); }
             }
-            _preview.Set(meshes, mats);
+            _preview.Set(previewMeshes, previewMats);
             da.SetDataList(0, info); 
-            da.SetDataList(1, files); 
-            da.SetDataList(2, meshes); 
-            da.SetDataList(3, mats); 
+            da.SetDataTree(1, files); 
+            da.SetDataTree(2, meshTree); 
+            da.SetDataTree(3, matTree); 
             da.SetData(4, attribution);
-            SetExtraOutputs(da, meshes);
+            SetExtraOutputs(da, outputs);
+        }
+
+        /// <summary>Compares objects by identity (the same mesh object), not by content.</summary>
+        private sealed class SameObject<T> : IEqualityComparer<T> where T : class
+        {
+            public bool Equals(T x, T y) => ReferenceEquals(x, y);
+            public int GetHashCode(T obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
         }
         
         private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()
