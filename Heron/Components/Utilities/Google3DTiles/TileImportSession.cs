@@ -260,6 +260,22 @@ namespace Heron.Utilities.Google3DTiles
             return result;
         }
 
+        /// <summary>
+        /// Height above sea level (EGM2008) of one Earth-centered point, in meters: the first step of EcefToModel only.
+        /// Used by Cesium Point Cloud to find how far sea level is above the ellipsoid at a tile.
+        /// </summary>
+        public double SeaLevelHeight(Point3d ecef)
+        {
+            if (_ecefToGeoid == null)
+            {
+                _ecefToGeoid = new OSGeo.OSR.CoordinateTransformation(_ecefSrs, _geoidSrs);
+                _geoidToHeron = new OSGeo.OSR.CoordinateTransformation(_geoidSrs, _heronSrs);
+            }
+            var p = new[] { ecef.X, ecef.Y, ecef.Z };
+            _ecefToGeoid.TransformPoint(p);
+            return p[2];
+        }
+
         public void Dispose()
         {
             try { _ecefToGeoid?.Dispose(); } catch { }
