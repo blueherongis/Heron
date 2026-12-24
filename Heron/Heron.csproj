@@ -164,7 +164,11 @@
 
 	<!-- Components to specify build action different from default Compile Include-->
 	<ItemGroup>
-		<Content Include="Resources\GoogleMaps_Logo_WithLightOutline_2x.png" />
+		<!-- Logos the map services ask to be shown with their data (see AttributionLogos.cs) -->
+		<EmbeddedResource Include="Resources\GoogleMaps_Logo_WithLightOutline_2x.png" LogicalName="Heron.Logos.GoogleMaps_2x.png" />
+		<EmbeddedResource Include="Resources\GoogleMaps_Logo_WithLightOutline_1x.png" LogicalName="Heron.Logos.GoogleMaps_1x.png" />
+		<EmbeddedResource Include="Resources\CesiumIon_Logo.png" LogicalName="Heron.Logos.CesiumIon.png" />
+		<EmbeddedResource Include="Resources\MicrosoftBing_Logo.png" LogicalName="Heron.Logos.MicrosoftBing.png" />
 
 		<Content Include="appsettings.json">
 			<CopyToOutputDirectory>Always</CopyToOutputDirectory>
