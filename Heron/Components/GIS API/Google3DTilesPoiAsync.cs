@@ -31,7 +31,7 @@ namespace Heron
                  "and import as meshes aligned to EarthAnchorPoint.")
         { }
 
-        public override Guid ComponentGuid => new Guid("CB291549-1BA5-41B6-9589-32A93A0C7984");
+        public override Guid ComponentGuid => new Guid("1085682c-2d80-44db-aa22-871612e60e0a");
         public override GH_Exposure Exposure => GH_Exposure.quarternary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 

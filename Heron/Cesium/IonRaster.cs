@@ -28,7 +28,6 @@ namespace Heron
             var o = ep.Options ?? new JObject();
             string Opt(string name) => (string)o[name] ?? throw new Exception($"Cesium ion gave no '{name}' for asset {assetId}.");
             string Esc(string s) => Uri.EscapeDataString(s);
-            string credit = null;
             TileSource src;
             switch (ep.ExternalType)
             {
@@ -51,7 +50,22 @@ namespace Heron
                         Extension = pattern.Contains(".png") ? "png" : "jpg",
                         Url = (zz, x, y) => pattern.Replace("{subdomain}", subs[(x + y) % subs.Length]).Replace("{quadkey}", QuadKey(zz, x, y))
                     };
-                    credit = (string)json["copyright"];
+                    // Credits: the imagery providers whose coverage takes in the boundary at this zoom, as Bing's own
+                    // maps show them (e.g. "© 2026 Microsoft Corporation", "© Maxar"). Bing's "copyright" field is a notice
+                    // about using its API, not a credit for the map, so it is not shown.
+                    var providers = (r["imageryProviders"] as JArray ?? new JArray())
+                        .Select(p => (Text: (string)p["attribution"], Areas: (p["coverageAreas"] as JArray ?? new JArray()).ToList()))
+                        .Where(p => !string.IsNullOrWhiteSpace(p.Text)).ToList();
+                    src.AttributionFor = (z, w, s, e, n) => providers
+                        .Where(p => p.Areas.Any(a =>
+                        {
+                            var b = a["bbox"]; // south, west, north, east
+                            return (int)a["zoomMin"] <= z && z <= (int)a["zoomMax"] &&
+                                   (double)b[0] <= n && (double)b[2] >= s && (double)b[1] <= e && (double)b[3] >= w;
+                        }))
+                        .Select(p => p.Text.Trim());
+                    string logo = (string)json["brandLogoUri"];
+                    if (!string.IsNullOrWhiteSpace(logo)) src.Notes.Add("Show the Microsoft Bing logo with the attribution: " + logo);
                     break;
                 }
 
@@ -86,7 +100,7 @@ namespace Heron
             // The name shown under the component: the asset's name in Cesium ion, if the token may read it.
             src.Name = CesiumIon.AssetName(token, assetId) ?? "Cesium ion asset " + assetId;
             src.CacheName = "ion" + assetId;
-            src.Attribution = string.Join(Environment.NewLine, new[] { ep.AttributionText, credit }.Where(s => !string.IsNullOrWhiteSpace(s)));
+            src.Attribution = ep.AttributionText;
             src.Notes.AddRange(CesiumIon.LogoNotes(ep));
             return src;
         }

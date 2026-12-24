@@ -293,14 +293,11 @@ namespace Heron
         /// model coordinates. Google: every mesh is kept.
         /// </summary>
         protected virtual bool KeepMesh(Mesh mesh, BoundingBox aoiBounds) => true;
-        /// <summary>Outputs after Attribution (index 5 on), from each boundary's meshes. Google: the logo.</summary>
-        protected virtual void SetExtraOutputs(IGH_DataAccess da, List<AoiOutput> outputs)
-        {
-            // TODO: Replace with actual Google Maps logo from resources once added
-            // Download from: https://developers.google.com/maps/documentation/tile/policies#logo
-            var logo = CreateGoogleMapsLogoPlaceholder();
-            da.SetData(5, new Grasshopper.Kernel.Types.GH_ObjectWrapper(logo));
-        }
+        /// <summary>
+        /// Outputs after Attribution (index 5 on), from each boundary's meshes. Google: none (the logo output was
+        /// removed; the Attribution component shows the logo). Cesium: Fields and Values.
+        /// </summary>
+        protected virtual void SetExtraOutputs(IGH_DataAccess da, List<AoiOutput> outputs) { }
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
@@ -308,7 +305,7 @@ namespace Heron
         }
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
-        public override Guid ComponentGuid => new Guid("CCA0BA27-EE85-4B38-BA67-C2909C4D4A7A");
+        public override Guid ComponentGuid => new Guid("28e62b2c-5d9a-4161-943a-2e8ea9386e54");
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
@@ -328,8 +325,7 @@ namespace Heron
             p.AddTextParameter("Files", "F", "Tile .glb files used (cache paths).", GH_ParamAccess.list);
             p.AddMeshParameter("Meshes", "M", "Imported meshes, oriented to EarthAnchorPoint.", GH_ParamAccess.list);
             p.AddGenericParameter("Materials", "Mat", "Materials for each tile.", GH_ParamAccess.list);
-            p.AddTextParameter("Attribution", "A", "Google copyright/attribution text from tileset. Display this with the Google Maps logo.", GH_ParamAccess.item);
-            p.AddGenericParameter("Google Logo", "Logo", "Google Maps logo bitmap. Must be displayed with attribution per Google's policy.", GH_ParamAccess.item);
+            p.AddTextParameter("Attribution", "A", "Google copyright/attribution text from tileset. Display this with the Google Maps logo: the Attribution component draws both in the viewport.", GH_ParamAccess.item);
         }
 
         // Context menu for options
@@ -1920,34 +1916,6 @@ namespace Heron
             public int GetHashCode(T obj) => System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
         }
         
-        private System.Drawing.Bitmap CreateGoogleMapsLogoPlaceholder()
-        {
-            // Create a simple placeholder with the text "Google Maps"
-            // Users should add the actual Google Maps logo per Google's requirements
-            var bmp = new System.Drawing.Bitmap(200, 40);
-            using (var g = System.Drawing.Graphics.FromImage(bmp))
-            {
-                g.Clear(System.Drawing.Color.White);
-                using (var font = new System.Drawing.Font("Arial", 8, System.Drawing.FontStyle.Bold))
-                using (var brush = new System.Drawing.SolidBrush(System.Drawing.Color.Black))
-                {
-                    var text = "Google Maps™";
-                    var format = new System.Drawing.StringFormat
-                    {
-                        Alignment = System.Drawing.StringAlignment.Center,
-                        LineAlignment = System.Drawing.StringAlignment.Center
-                    };
-                    g.DrawString(text, font, brush, new System.Drawing.RectangleF(0, 0, 200, 40), format);
-                }
-                
-                // Draw a simple border
-                using (var pen = new System.Drawing.Pen(System.Drawing.Color.LightGray, 1))
-                {
-                    g.DrawRectangle(pen, 0, 0, bmp.Width - 1, bmp.Height - 1);
-                }
-            }
-            return bmp;
-        }
 
         // The manifest: a small JSON file per boundary + LOD in the cache folder, listing the tiles that were used.
         // With it, the same boundary can be loaded again without walking the tile tree.
