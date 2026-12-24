@@ -58,7 +58,7 @@ namespace Heron
             pManager.AddCurveParameter("Image Frame", "imageFrame", "Bounding box of image for mapping to geometry", GH_ParamAccess.tree);
             pManager.AddTextParameter("Tile Count", "tileCount", "Number of image tiles resulting from Slippy query", GH_ParamAccess.tree);
 
-            pManager.AddTextParameter("Slippy Attribution", "slippyAtt", "Include the slippy word mark and text attribution as required by the service", GH_ParamAccess.list);
+            pManager.AddTextParameter("Slippy Attribution", "slippyAtt", "Credits the service asks to be shown with its imagery, when Heron knows the service (ArcGIS services, OpenStreetMap and others built on it).  Connect to the Attribution component to show them in the viewport.  For other services, check their terms and add the credit yourself.", GH_ParamAccess.list);
         }
 
         /// <summary>
@@ -377,7 +377,8 @@ namespace Heron
             DA.SetDataTree(1, imgFrame);
             DA.SetDataTree(2, tCount);
             ///Add copyright info here
-            DA.SetDataList(3, "");
+            // Credits found from the service's address (see SlippyAttribution.cs)
+            DA.SetDataList(3, SlippyAttribution.For(URL, null, run));
 
         }
 
