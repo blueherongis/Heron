@@ -113,7 +113,7 @@ namespace Heron
         /// A link relative to the tileset it is in, as a full address. Like CesiumJS, the tileset's query
         /// (e.g. "?v=21", the dataset version) is kept on the links, unless a link has its own value.
         /// </summary>
-        private static string Resolve(string baseUrl, string link)
+        internal static string Resolve(string baseUrl, string link)
         {
             var abs = new Uri(new Uri(baseUrl), link);
             var baseQuery = new Uri(baseUrl).Query.TrimStart('?');

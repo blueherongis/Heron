@@ -61,6 +61,7 @@ Components for interacting with tile-based services and services requiring a tok
 - **Cesium Topography AOI**: Download Cesium ion terrain, such as Cesium World Terrain, within a boundary at one level of detail, as meshes placed with the EarthAnchorPoint and trimmed to the boundary.  An image from a raster component can be draped on it.  Heights match the 3D Tiles components.  Requires a Cesium ion token.
 - **Cesium Topography POI**: Like Cesium Topography AOI, but with more detail near Points of Interest and less farther away.  Skirts hide the cracks between tiles of different detail.  Requires a Cesium ion token.
 - **Cesium Raster**: Download Cesium ion imagery, such as Bing Maps Aerial, Google Maps 2D or Sentinel-2, for each boundary as one image warped to the Heron SRS, with its frame and a textured rectangle.  Requires a Cesium ion token.
+- **Cesium Point Cloud**: Download the points of a Cesium ion point cloud asset, such as the Melbourne Point Cloud or your own uploaded LAS or LAZ files, within a boundary as a colored point cloud placed with the EarthAnchorPoint.  Choose how many levels of detail to load.  Heights match the 3D Tiles components; Sea Level Heights fixes assets tiled with heights above sea level, such as Melbourne.  Where the points came from is kept in the cloud's user dictionary.  Requires a Cesium ion token.
 #
 ### Utilities
 Non-GIS components 
