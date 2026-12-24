@@ -110,6 +110,43 @@ namespace Heron
             }
         }
 
+        /// <summary>
+        /// Joins many buffers into one, in order.  Each list is made its full size first (rather than growing, and being copied,
+        /// again and again as points are added), and each part is let go as soon as it is copied, so that with tens of millions of
+        /// points no more memory is used than needed.
+        /// </summary>
+        ///Used by USGS 3DEP Point Cloud, which reads one buffer per node of the dataset
+        public static LasPointBuffer Join(LasPointBuffer[] parts, bool full)
+        {
+            var all = new LasPointBuffer(full);
+            ///"Func<...>" is a small function passed as a value: here, which of a buffer's lists to add up
+            int Total(Func<LasPointBuffer, int> count) { int t = 0; foreach (var p in parts) if (p != null) t += count(p); return t; }
+            all.Points.Capacity = Total(p => p.Points.Count);
+            all.Intensity.Capacity = Total(p => p.Intensity.Count);
+            all.Classification.Capacity = Total(p => p.Classification.Count);
+            all.Red.Capacity = Total(p => p.Red.Count);
+            all.Green.Capacity = Total(p => p.Green.Count);
+            all.Blue.Capacity = Total(p => p.Blue.Count);
+            all.ReturnNumber.Capacity = Total(p => p.ReturnNumber.Count);
+            all.NumberOfReturns.Capacity = Total(p => p.NumberOfReturns.Count);
+            all.ClassificationFlags.Capacity = Total(p => p.ClassificationFlags.Count);
+            all.ScanFlags.Capacity = Total(p => p.ScanFlags.Count);
+            all.ScanAngle.Capacity = Total(p => p.ScanAngle.Count);
+            all.UserData.Capacity = Total(p => p.UserData.Count);
+            all.PointSourceId.Capacity = Total(p => p.PointSourceId.Count);
+            all.GpsTime.Capacity = Total(p => p.GpsTime.Count);
+            all.Nir.Capacity = Total(p => p.Nir.Count);
+            all.WavePacket.Capacity = Total(p => p.WavePacket.Count);
+            all.ExtraBytes.Capacity = Total(p => p.ExtraBytes.Count);
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] == null) continue;
+                all.AddRange(parts[i]);
+                parts[i] = null; // let go of the part, so its memory can be used again
+            }
+            return all;
+        }
+
         /// <summary>Adds all of another buffer's points to the end of this one.</summary>
         ///Used to put the blocks read by different threads back together in file order
         public void AddRange(LasPointBuffer other)
@@ -141,43 +178,56 @@ namespace Heron
         public PointCloud ToPointCloud(LasFileInfo file, bool colorsAre16Bit)
         {
             var cloud = new PointCloud();
-            ///Arrays, not other lists, so RhinoCommon can copy them in one go
-            var points = Points.ToArray();
-            ///A span reads the list's numbers directly, without copying them
+            ///The points go into Rhino in pieces of about a million, each made in the same few small arrays.  Making arrays for all
+            ///points at once (locations, normals, colors and values) would take gigabytes for tens of millions of points, and .NET
+            ///would keep stopping every thread, Rhino's included, to find that much memory.
+            const int pieceSize = 1 << 20;
+            int count = Count;
+            bool hasColors = Red.Count == count;
+            ///Spans read the lists' numbers directly, without copying them
+            var points = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Points);
             var intensity = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Intensity);
-            var values = new double[Count];
-            ///Step 1: the point values.  With Keep LAS Data, each point's value is its ID (see LasCloudData.MakeId).
+            var red = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Red);
+            var green = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Green);
+            var blue = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(Blue);
+            ///LAS colors go from 0 to 65,535, and shifting right by 8 bits divides by 256 to get Rhino's 0 to 255.  Many files hold
+            ///0 to 255 already, so colorsAre16Bit says whether to divide.
+            int shift = colorsAre16Bit ? 8 : 0;
+            ///Making a Color is slow in Rhino for Mac, so each distinct color is only made once
+            var made = new Dictionary<int, Color>();
+            int lastArgb = 0;
+            var lastColor = Color.FromArgb(0);
+            ///With Keep LAS Data, each point's value is its ID (see LasCloudData.MakeId); the tag is the same for all pieces
             int tag = LasCloudData.NewTag();
-            if (Full) for (int i = 0; i < values.Length; i++) values[i] = LasCloudData.MakeId(tag, i);
-            else for (int i = 0; i < values.Length; i++) values[i] = intensity[i];
-            ///Step 2: the colors
-            var colors = new Color[Count];
-            bool hasColors = Red.Count == Count;
-            if (hasColors)
+            Point3d[] piecePoints = null; Vector3d[] pieceNormals = null; Color[] pieceColors = null; double[] pieceValues = null;
+            for (int start = 0; start < count; start += pieceSize)
             {
-                ///LAS colors go from 0 to 65,535, and shifting right by 8 bits divides by 256 to get Rhino's 0 to 255.  Many files hold
-                ///0 to 255 already, so colorsAre16Bit says whether to divide.
-                int shift = colorsAre16Bit ? 8 : 0;
-                var red = Red.ToArray();
-                var green = Green.ToArray();
-                var blue = Blue.ToArray();
-                ///Making a Color is slow in Rhino for Mac, so each distinct color is only made once
-                var made = new Dictionary<int, Color>();
-                int lastArgb = 0;
-                var lastColor = Color.FromArgb(0);
-                for (int i = 0; i < colors.Length; i++)
+                int n = Math.Min(pieceSize, count - start);
+                ///New arrays for the first piece, and for a last piece that is shorter (Rhino adds every item of the arrays it is given)
+                if (piecePoints == null || piecePoints.Length != n)
                 {
-                    ///The color as one number: alpha (fully opaque), red, green and blue, 8 bits each.  It's quicker to compare than a Color.
-                    int argb = unchecked((int)0xFF000000) | (Math.Min(255, red[i] >> shift) << 16) | (Math.Min(255, green[i] >> shift) << 8) | Math.Min(255, blue[i] >> shift);
-                    ///Neighboring points often share a color, so the last color is reused straight away; otherwise it is looked up, or made once
-                    if (argb != lastArgb && !made.TryGetValue(argb, out lastColor)) made[argb] = lastColor = Color.FromArgb(argb);
-                    lastArgb = argb;
-                    colors[i] = lastColor;
+                    piecePoints = new Point3d[n]; pieceNormals = new Vector3d[n]; pieceColors = new Color[n]; pieceValues = new double[n];
                 }
+                ///Step 1: the locations and point values (intensity, or IDs with Keep LAS Data)
+                points.Slice(start, n).CopyTo(piecePoints);
+                if (Full) for (int i = 0; i < n; i++) pieceValues[i] = LasCloudData.MakeId(tag, start + i);
+                else for (int i = 0; i < n; i++) pieceValues[i] = intensity[start + i];
+                ///Step 2: the colors
+                if (hasColors)
+                    for (int i = 0; i < n; i++)
+                    {
+                        int k = start + i;
+                        ///The color as one number: alpha (fully opaque), red, green and blue, 8 bits each.  It's quicker to compare than a Color.
+                        int argb = unchecked((int)0xFF000000) | (Math.Min(255, red[k] >> shift) << 16) | (Math.Min(255, green[k] >> shift) << 8) | Math.Min(255, blue[k] >> shift);
+                        ///Neighboring points often share a color, so the last color is reused straight away; otherwise it is looked up, or made once
+                        if (argb != lastArgb && !made.TryGetValue(argb, out lastColor)) made[argb] = lastColor = Color.FromArgb(argb);
+                        lastArgb = argb;
+                        pieceColors[i] = lastColor;
+                    }
+                ///Step 3: the piece into the point cloud, in one call, which is far faster than adding points one at a time.  Rhino
+                ///wants normals too, so empty ones are given and removed at the end.
+                cloud.AddRange(piecePoints, pieceNormals, pieceColors, pieceValues);
             }
-            ///Step 3: the point cloud, made from arrays in one call, which is far faster than adding points one at a time.  Rhino wants
-            ///normals too, so empty ones are given and then removed.
-            cloud.AddRange(points, new Vector3d[Count], colors, values);
             cloud.ClearNormals();
             if (!hasColors) cloud.ClearColors();
             ///Step 4: the file's details always go in the user dictionary, under "HeronLAS"; each point's LAS data only with Keep LAS Data.
