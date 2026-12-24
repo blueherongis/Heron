@@ -48,7 +48,7 @@ Components for interacting with REST web services.
 Components for interacting with tile-based services and services requiring a token.
 - **Slippy Viewport**: Projects the boundary of a given Viewport to the World XY plane and calculates a good Zoom level for use with tile-based map components.
 - **Slippy Tiles**: Visualize boundaries of slippy map tiles within a given boundary at a given zoom level.  See https://en.wikipedia.org/wiki/Tiled_web_map for more information about map tiles.
-- **Slippy Raster**: Get raster imagery from a tile-based map service. Use the component menu to select the service.
+- **Slippy Raster**: Get raster imagery from a tile-based map service (Esri, USGS, OpenStreetMap, Carto and others), as one image per boundary warped to the Heron SRS.  Pick the service from the component menu, or give any tile address with {z}, {x} and {y}.  Downloads run in the background; outputs match Google Raster and Cesium Raster.
 - **Mapbox Vector**: Get vector data from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Raster**: Get raster imagery from a Mapbox service. Requires a Mapbox Token.
 - **Mapbox Topo**: Get mesh topography from a Mapbox service. Requires a Mapbox Token.

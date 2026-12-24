@@ -74,7 +74,8 @@ namespace Heron
             using (var req = new HttpRequestMessage(method, url))
             {
                 if (!string.IsNullOrEmpty(bearer)) req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", bearer);
-                req.Headers.UserAgent.ParseAdd("heron");
+                // Who is asking, with a contact address. OpenStreetMap and others refuse tiles to programs that don't say.
+                req.Headers.TryAddWithoutValidation("User-Agent", HeronHttp.UserAgent);
                 return _http.SendAsync(req).GetAwaiter().GetResult();
             }
         }

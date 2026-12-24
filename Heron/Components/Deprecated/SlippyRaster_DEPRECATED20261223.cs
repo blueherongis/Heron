@@ -1,4 +1,6 @@
-﻿
+﻿// Slippy Raster as released in v0.5.3. Retired on 2026-12-23 for the new Slippy Raster (Components/GIS API/SlippyRaster.cs), which
+// downloads in the background, warps the image to the Heron SRS with GDAL and has the same outputs as Google Raster.
+// Definitions saved with this one still open with it; it is hidden from the menu.
 using System;
 using System.IO;
 using System.Linq;
@@ -20,13 +22,13 @@ using Rhino;
 
 namespace Heron
 {
-    public class SlippyRasterCustom : HeronRasterPreviewComponent
+    public class SlippyRaster_DEPRECATED20261223_OBSOLETE : HeronRasterPreviewComponent
     {
         /// <summary>
         /// Initializes a new instance of the SlippyRaster class.
         /// </summary>
-        public SlippyRasterCustom()
-          : base("Slippy Raster Custom", "SRC", "Get raster imagery from a tile-based map service of your choosing. The service URL must include {Z} {X} and {Y} to be valid. ", "GIS API")
+        public SlippyRaster_DEPRECATED20261223_OBSOLETE()
+          : base("Slippy Raster", "Slippy Raster", "Get raster imagery from a tile-based map service. Use the component menu to select the service.", "GIS API")
         {
         }
 
@@ -39,13 +41,14 @@ namespace Heron
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for imagery", GH_ParamAccess.list);
             pManager.AddIntegerParameter("Zoom Level", "zoom", "Slippy map zoom level. Higher zoom level is higher resolution, but takes longer to download. Max zoom is typically 19.", GH_ParamAccess.item);
             pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its SlippyRaster subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
-            pManager.AddTextParameter("Prefix", "prefix", "Prefix for image file name", GH_ParamAccess.item,"CustomSlippy");
+            pManager.AddTextParameter("Prefix", "prefix", "Prefix for image file name", GH_ParamAccess.item);
             pManager.AddTextParameter("Slippy Access Header", "userAgent", "A user-agent header is sometimes required for access to Slippy resources, especially OSM. This can be any string.", GH_ParamAccess.item, "");
-            pManager.AddTextParameter("Custom Slippy Map URL", "url", "A slippy map service URL which must include '{z}' '{x}' and '{y} placeholders (lower case)'.  " +
-                "For example https://tile.openstreetmap.org/{z}/{x}/{y}.png", GH_ParamAccess.item);
             pManager.AddBooleanParameter("Run", "get", "Go ahead and download imagery from the service", GH_ParamAccess.item, false);
 
-            if (tilesOut) { Message = "Tiled Output"; }
+            pManager[3].Optional = true;
+
+            if (tilesOut) { Message = SlippySource + " (tiled output)"; }
+            else { Message = SlippySource; }
 
         }
 
@@ -58,7 +61,7 @@ namespace Heron
             pManager.AddCurveParameter("Image Frame", "imageFrame", "Bounding box of image for mapping to geometry", GH_ParamAccess.tree);
             pManager.AddTextParameter("Tile Count", "tileCount", "Number of image tiles resulting from Slippy query", GH_ParamAccess.tree);
 
-            pManager.AddTextParameter("Slippy Attribution", "slippyAtt", "Include the slippy word mark and text attribution as required by the service", GH_ParamAccess.list);
+            pManager.AddTextParameter("Slippy Attribution", "slippyAtt", "Credits the service asks to be shown with its imagery.  Connect to the Attribution component to show them in the viewport.", GH_ParamAccess.list);
         }
 
         /// <summary>
@@ -81,22 +84,15 @@ namespace Heron
 
             string prefix = string.Empty;
             DA.GetData(3, ref prefix);
+            if (prefix == string.Empty)
+            {
+                prefix = slippySource;
+            }
+
+            string URL = slippyURL;
 
             string userAgent = string.Empty;
             DA.GetData(4, ref userAgent);
-
-            string URL = "";
-            DA.GetData(5, ref URL);
-            if (!URL.Contains("{z}")|| !URL.Contains("{x}") || !URL.Contains("{y}"))
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The URL does not contain the proper {z} {x} and/or {y} formatting (lower case).  " +
-                    "Make sure the URL looks something like https://tile.openstreetmap.org/{z}/{x}/{y}.png");
-                return;
-            }
-
-            string tileImageFormat = ".png";
-            var finalImageFormat = System.Drawing.Imaging.ImageFormat.Png;
-            int tileImageResolution = 256;
 
             bool run = false;
             DA.GetData<bool>("Run", ref run);
@@ -129,7 +125,7 @@ namespace Heron
                 ///TODO: look into scaling boundary to get buffer tiles
 
                 ///File path for final image
-                string imgPath = Path.Combine(folderPath, prefix + "_" + i + "." + finalImageFormat.ToString().ToLower());
+                string imgPath = Path.Combine(folderPath, prefix + "_" + i + ".jpg");
 
                 if (!tilesOut)
                 {
@@ -171,7 +167,7 @@ namespace Heron
                         ///Add bounding box of tile to list
                         List<Point3d> boxPts = Convert.GetTileAsPolygon(zoom, y, x).ToList();
                         boxPtList.AddRange(Convert.GetTileAsPolygon(zoom, y, x).ToList());
-                        string cacheFilePath = Path.Combine(cacheLoc, prefix.Replace(" ", "") + "Tile" + zoom + "-" + x + "-" + y + tileImageFormat);
+                        string cacheFilePath = Path.Combine(cacheLoc, slippySource.Replace(" ", "") + zoom + "-" + x + "-" + y + ".jpg");
                         cacheFilePaths.Add(cacheFilePath);
 
                         tileTotalCount = tileTotalCount + 1;
@@ -197,6 +193,8 @@ namespace Heron
                     imgFrame.Append(new GH_Rectangle(rect), path);
                 }
 
+                //AddPreviewItem(imgPath, boundary[i], rect);
+
                 ///Tile range as string for (de)serialization of TileCacheMeta
                 string tileRangeString = zoom.ToString()
                     + x_range[0].ToString()
@@ -210,12 +208,34 @@ namespace Heron
                 {
                     if (File.Exists(imgPath) && !tilesOut)
                     {
+                        /*
+                        using (Bitmap imageT = new Bitmap(imgPath))
+                        {
+                            ///getting commments currently only working for JPG
+                            ///TODO: get this to work for any image type or
+                            ///find another way to check if the cached image covers the boundary.
+                            //string imgComment = imageT.GetCommentsFromJPG();
+                            string imgComment = Heron.Convert.GetRangeFromFileName(imgPathCache);
+
+                            imageT.Dispose();
+
+                            ///check to see if tilerange in comments matches current tilerange
+                            if (imgComment == (slippySource.Replace(" ", "") + tileRangeString))
+                            {
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Using existing image.");
+                                AddPreviewItem(imgPath, boundary[i], rect);
+                                continue;
+                            }
+
+                        }
+                        */
+
                         using (StreamReader sr = File.OpenText(slippyImageTileRange))
                         {
                             string imgComment = sr.ReadToEnd();
 
                             ///check to see if tilerange in comments matches current tilerange
-                            if (imgComment == (prefix.Replace(" ", "") + tileRangeString))
+                            if (imgComment == (slippySource.Replace(" ", "") + tileRangeString))
                             {
                                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Using existing image.");
                                 AddPreviewItem(imgPath, boundary[i], rect);
@@ -260,8 +280,8 @@ namespace Heron
 
                 ///Do the work of assembling image
                 ///setup final image container bitmap
-                int fImageW = ((int)x_range.Length + 1) * tileImageResolution;
-                int fImageH = ((int)y_range.Length + 1) * tileImageResolution;
+                int fImageW = ((int)x_range.Length + 1) * 256;
+                int fImageH = ((int)y_range.Length + 1) * 256;
                 Bitmap finalImage = new Bitmap(fImageW, fImageH);
 
 
@@ -276,7 +296,7 @@ namespace Heron
                         for (int x = (int)x_range.Min; x <= (int)x_range.Max; x++)
                         {
                             ///Create tileCache name 
-                            string tileCache = prefix.Replace(" ", "") + "Tile" + zoom + "-" + x + "-" + y + tileImageFormat;
+                            string tileCache = slippySource.Replace(" ", "") + zoom + "-" + x + "-" + y + ".jpg";
                             string tileCacheLoc = Path.Combine(cacheLoc, tileCache);
 
                             ///Check cache folder to see if tile image exists locally
@@ -284,16 +304,16 @@ namespace Heron
                             {
                                 Bitmap tmpImage = new Bitmap(Image.FromFile(tileCacheLoc));
                                 ///Add tmp image to final
-                                g.DrawImage(tmpImage, imgPosW * tileImageResolution, imgPosH * tileImageResolution);
+                                g.DrawImage(tmpImage, imgPosW * 256, imgPosH * 256);
                                 tmpImage.Dispose();
                             }
 
                             else
                             {
                                 tileList.Add(new List<int> { zoom, y, x });
-                                string urlAuth = Convert.GetZoomURL(x, y, zoom, URL);
+                                string urlAuth = Convert.GetZoomURL(x, y, zoom, slippyURL);
 
-                                Bitmap tmpImage = new Bitmap(tileImageResolution, tileImageResolution);
+                                Bitmap tmpImage = new Bitmap(256, 256);
                                 if (run == true)
                                 {
                                     try
@@ -309,7 +329,7 @@ namespace Heron
                                 }
 
                                 ///Add tmp image to final
-                                g.DrawImage(tmpImage, imgPosW * tileImageResolution, imgPosH * tileImageResolution);
+                                g.DrawImage(tmpImage, imgPosW * 256, imgPosH * 256);
                                 tmpImage.Dispose();
                                 tileDownloadedCount = tileDownloadedCount + 1;
                             }
@@ -326,15 +346,16 @@ namespace Heron
                     g.Dispose();
 
                     ///Add tile range meta data to image comments
+                    //finalImage.AddCommentsToJPG(slippySource.Replace(" ", "") + tileRangeString);
                     if (File.Exists(slippyImageTileRange)) File.Delete(slippyImageTileRange);
                     using (StreamWriter sw = File.CreateText(slippyImageTileRange))
                     {
-                        sw.Write((prefix.Replace(" ", "") + tileRangeString));
+                        sw.Write((slippySource.Replace(" ", "") + tileRangeString));
                         sw.Dispose();
                     }
 
                     ///Save the image
-                    finalImage.Save(imgPath, System.Drawing.Imaging.ImageFormat.Png);
+                    finalImage.Save(imgPath, System.Drawing.Imaging.ImageFormat.Jpeg);
                 }
 
                 ///Garbage collection
@@ -376,8 +397,12 @@ namespace Heron
             DA.SetDataTree(0, mapList);
             DA.SetDataTree(1, imgFrame);
             DA.SetDataTree(2, tCount);
-            ///Add copyright info here
-            DA.SetDataList(3, "");
+            // Credits for the service: from the service list if it gives them, otherwise found from its address
+            // (an ArcGIS service is asked for its sources once, when downloading). See SlippyAttribution.cs.
+            string listed = null;
+            try { listed = JObject.Parse(slippySourceList)["Slippy Maps"].SelectToken("[?(@.service == '" + slippySource + "')].attribution")?.ToString(); }
+            catch (Exception) { }
+            DA.SetDataList(3, SlippyAttribution.For(slippyURL, listed, run));
 
         }
 
@@ -391,9 +416,40 @@ namespace Heron
         ///https://www.grasshopper3d.com/forum/topics/closing-component-popup-side-bars-when-clicking-outside-the-form
         ///
 
+        private bool IsServiceSelected(string serviceString)
+        {
+            return serviceString.Equals(slippySource);
+        }
 
         protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
         {
+
+            if (slippySourceList == "")
+            {
+                slippySourceList = Convert.GetEnpoints();
+            }
+
+            JObject slippyJson = JObject.Parse(slippySourceList);
+
+            ToolStripMenuItem root = new ToolStripMenuItem("Pick Slippy Raster Service");
+
+            foreach (var service in slippyJson["Slippy Maps"])
+            {
+                string sName = service["service"].ToString();
+
+                ToolStripMenuItem serviceName = new ToolStripMenuItem(sName);
+                serviceName.Tag = sName;
+                serviceName.Checked = IsServiceSelected(sName);
+                //serviceName.ToolTipText = "Service description goes here";
+                serviceName.Click += ServiceItemOnClick;
+
+                root.DropDownItems.Add(serviceName);
+            }
+
+            menu.Items.Add(root);
+
+            base.AppendAdditionalComponentMenuItems(menu);
+
             ToolStripMenuItem item = Menu_AppendItem(menu, "Tiled output", Menu_TiledOutputChecked, true, TilesOut);
             item.ToolTipText = "If 'Tiled output' is selected, Image File and Image Frame will output each tile " +
                 "that is used to build the assembled image instead of the assembled image itself.  " +
@@ -405,6 +461,27 @@ namespace Heron
             menu.Items.Add(bakePreview);
 
             base.AppendAdditionalComponentMenuItems(menu);
+        }
+
+        private void ServiceItemOnClick(object sender, EventArgs e)
+        {
+            ToolStripMenuItem item = sender as ToolStripMenuItem;
+            if (item == null)
+                return;
+
+            string code = (string)item.Tag;
+            if (IsServiceSelected(code))
+                return;
+
+            RecordUndoEvent("SlippySource");
+            RecordUndoEvent("SlippyURL");
+
+
+            slippySource = code;
+            slippyURL = JObject.Parse(slippySourceList)["Slippy Maps"].SelectToken("[?(@.service == '" + slippySource + "')].url").ToString();
+            Message = slippySource;
+
+            ExpireSolution(true);
         }
 
         private void Menu_TiledOutputChecked(object sender, EventArgs e)
@@ -466,6 +543,9 @@ namespace Heron
         ///
 
         private string tCacheMeta = string.Empty;
+        private string slippySourceList = Convert.GetEnpoints();
+        private string slippySource = JObject.Parse(Convert.GetEnpoints())["Slippy Maps"][0]["service"].ToString();
+        private string slippyURL = JObject.Parse(Convert.GetEnpoints())["Slippy Maps"][0]["url"].ToString();
         private bool tilesOut = false;
 
         public bool TilesOut
@@ -474,8 +554,8 @@ namespace Heron
             set
             {
                 tilesOut = value;
-                if (tilesOut) { Message = "Tiled Output"; }
-                else { Message = ""; }
+                if (tilesOut) { Message = SlippySource + " (tiled output)"; }
+                else { Message = SlippySource; }
             }
         }
 
@@ -489,9 +569,40 @@ namespace Heron
             }
         }
 
+        public string SlippySourceList
+        {
+            get { return slippySourceList; }
+            set
+            {
+                slippySourceList = value;
+            }
+        }
+
+        public string SlippySource
+        {
+            get { return slippySource; }
+            set
+            {
+                slippySource = value;
+                Message = slippySource;
+            }
+        }
+
+        public string SlippyURL
+        {
+            get { return slippyURL; }
+            set
+            {
+                slippyURL = value;
+            }
+        }
+
         public override bool Write(GH_IWriter writer)
         {
             writer.SetString("TileCacheMeta", TileCacheMeta);
+            writer.SetString("SlippySourceList", SlippySourceList);
+            writer.SetString("SlippySource", SlippySource);
+            writer.SetString("SlippyURL", SlippyURL);
             writer.SetBoolean("TilesOut", TilesOut);
             return base.Write(writer);
         }
@@ -499,6 +610,9 @@ namespace Heron
         public override bool Read(GH_IReader reader)
         {
             TileCacheMeta = reader.GetString("TileCacheMeta");
+            SlippySourceList = reader.GetString("SlippySourceList");
+            SlippySource = reader.GetString("SlippySource");
+            SlippyURL = reader.GetString("SlippyURL");
             TilesOut = reader.GetBoolean("TilesOut");
             return base.Read(reader);
         }
@@ -522,9 +636,11 @@ namespace Heron
         /// <summary>
         /// Gets the unique ID for this component. Do not change this ID after release.
         /// </summary>
+        public override GH_Exposure Exposure => GH_Exposure.hidden;
+
         public override Guid ComponentGuid
         {
-            get { return new Guid("CD972333-9375-44C8-A5DE-AB58CA893512"); }
+            get { return new Guid("A81D37B4-F3FE-46F7-A3B4-515A603F46D0"); }
         }
     }
 }
