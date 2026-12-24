@@ -189,7 +189,7 @@ namespace Heron
             var outputs = doc.Objects.OfType<IGH_Component>()
                 .Where(c => c != this)
                 .SelectMany(c => c.Params.Output)
-                .Where(o => o.Name == "Attribution" && !input.Sources.Contains(o))
+                .Where(o => o.Name.EndsWith("Attribution") && !input.Sources.Contains(o)) // also "Slippy Attribution", "Mapbox Attribution"
                 .ToList();
             if (outputs.Count == 0) { Rhino.RhinoApp.WriteLine("Attribution: no new Attribution outputs to connect."); return; }
 
