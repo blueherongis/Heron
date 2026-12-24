@@ -34,6 +34,11 @@ namespace Heron
         public Func<string> Bearer;               // token to send with requests, or null for none
         public Action Unauthorized;               // called once on HTTP 401, to renew the token before a retry
         public string Attribution = "";           // credits to show with the image
+        /// <summary>
+        /// Credits that depend on the place and zoom (Bing names the imagery providers for each area), or null.
+        /// Given the zoom and the boundary (west, south, east, north in degrees); added after Attribution.
+        /// </summary>
+        public Func<int, double, double, double, double, IEnumerable<string>> AttributionFor;
         public List<string> Notes = new List<string>(); // extra Info lines, e.g. logos to show
     }
 
@@ -111,7 +116,10 @@ namespace Heron
             res.ImagePath = Path.Combine(req.Folder, req.OutputName);
             Mosaic(src, z, x0, y0, nx, ny, files, req, res.ImagePath);
 
-            res.Attribution = src.Attribution ?? "";
+            var credits = new List<string>();
+            if (!string.IsNullOrWhiteSpace(src.Attribution)) credits.Add(src.Attribution);
+            if (src.AttributionFor != null) credits.AddRange(src.AttributionFor(z, req.West, req.South, req.East, req.North));
+            res.Attribution = string.Join(Environment.NewLine, credits);
             res.Info.AddRange(src.Notes);
             res.Info.Add($"Completed in {sw.Elapsed.TotalSeconds:0.0} s");
             return res;
