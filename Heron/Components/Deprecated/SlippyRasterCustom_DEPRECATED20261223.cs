@@ -1,4 +1,6 @@
-﻿
+﻿// Slippy Raster Custom as released in v0.5.3. Retired on 2026-12-23: the new Slippy Raster (Components/GIS API/SlippyRaster.cs)
+// takes a tile address in its Service input. Definitions saved with this one still open with it; it is hidden from the menu.
+
 using System;
 using System.IO;
 using System.Linq;
@@ -20,12 +22,12 @@ using Rhino;
 
 namespace Heron
 {
-    public class SlippyRasterCustom : HeronRasterPreviewComponent
+    public class SlippyRasterCustom_DEPRECATED20261223_OBSOLETE : HeronRasterPreviewComponent
     {
         /// <summary>
         /// Initializes a new instance of the SlippyRaster class.
         /// </summary>
-        public SlippyRasterCustom()
+        public SlippyRasterCustom_DEPRECATED20261223_OBSOLETE()
           : base("Slippy Raster Custom", "SRC", "Get raster imagery from a tile-based map service of your choosing. The service URL must include {Z} {X} and {Y} to be valid. ", "GIS API")
         {
         }
@@ -523,6 +525,8 @@ namespace Heron
         /// <summary>
         /// Gets the unique ID for this component. Do not change this ID after release.
         /// </summary>
+        public override GH_Exposure Exposure => GH_Exposure.hidden;
+
         public override Guid ComponentGuid
         {
             get { return new Guid("CD972333-9375-44C8-A5DE-AB58CA893512"); }

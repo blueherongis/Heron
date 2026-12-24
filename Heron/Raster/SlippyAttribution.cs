@@ -1,4 +1,4 @@
-// Credits for the tile services of Slippy Raster and Slippy Raster Custom, found from the service's address.
+// Credits for the tile services of Slippy Raster (a service from the list or a tile address of your own), found from the service's address.
 //   ArcGIS map services (Esri, USGS): the service describes its own sources in its "copyrightText", read once per service
 //     and kept for the session. Esri's own services (arcgisonline.com) also ask for "Powered by Esri".
 //   OpenStreetMap and the services built on it: the credit each one asks for on its website.

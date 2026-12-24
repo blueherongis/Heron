@@ -1,10 +1,11 @@
-// Shared base for Cesium Raster and Google Raster: web map tiles for each boundary, saved as one image per boundary
+// Shared base for Cesium Raster, Google Raster and Slippy Raster: web map tiles for each boundary, saved as one image per boundary
 // and placed in the model as a textured rectangle.
 // The work (tiles, downloads, joining and warping the image) is in Raster/TileRaster.cs; where the tiles come from is
 // decided by each component (MakeSource). This file reads the inputs, runs one background job per boundary (see
 // BackgroundJobs.cs), and shows and bakes the results.
 //
-// Inputs: 0 Boundary, 1 Zoom Level, 2 the service's own input (Asset ID or Map Type), 3 Folder, 4 Prefix, 5 key or token, 6 Run.
+// Inputs: 0 Boundary, 1 Zoom Level, 2 the service's own input (Asset ID, Map Type or Service), 3 Folder, 4 Prefix,
+// 5 key or token (not for Slippy Raster, whose services need none), then Run.
 
 using System;
 using System.Collections.Generic;
@@ -38,11 +39,14 @@ namespace Heron
         /// <summary>Adds the service's own input (position 2).</summary>
         protected abstract void RegisterServiceInput(GH_InputParamManager p);
 
-        /// <summary>Adds the key or token input (position 5).</summary>
-        protected abstract void RegisterCredentialInput(GH_InputParamManager p);
+        /// <summary>False for a service without a key or token: then there is no key input, and Run comes right after Prefix.</summary>
+        protected virtual bool UsesCredential => true;
+
+        /// <summary>Adds the key or token input (position 5). Not called when UsesCredential is false.</summary>
+        protected virtual void RegisterCredentialInput(GH_InputParamManager p) { }
 
         /// <summary>The key or token: the input, or an environment variable. Null (with an error) if there is none.</summary>
-        protected abstract string Credential(string input, out string error);
+        protected virtual string Credential(string input, out string error) { error = null; return ""; }
 
         /// <summary>
         /// Reads the service's own input and returns the work that finds the tiles (run in the background), and a short
@@ -62,7 +66,7 @@ namespace Heron
                 " subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
             p.AddTextParameter("Prefix", "prefix", "Prefix for the image file names, followed by the boundary's number.  " +
                 "Leave empty for names made from the service, zoom and boundary.", GH_ParamAccess.item, "");
-            RegisterCredentialInput(p);
+            if (UsesCredential) RegisterCredentialInput(p);
             p.AddBooleanParameter("Run", "run", "Download the imagery.", GH_ParamAccess.item, false);
             p[4].Optional = true;
         }
@@ -112,8 +116,8 @@ namespace Heron
             if (!DA.GetData(1, ref zoom)) { AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Set a Zoom Level."); return; }
             DA.GetData(3, ref folder);
             DA.GetData(4, ref prefix);
-            DA.GetData(5, ref credentialInput);
-            DA.GetData(6, ref run);
+            if (UsesCredential) DA.GetData(5, ref credentialInput);
+            DA.GetData(UsesCredential ? 6 : 5, ref run);
             if (!run) return;
 
             string credential = Credential(credentialInput, out string credError);
@@ -269,9 +273,9 @@ namespace Heron
         private static string F(double d) => d.ToString("0.#######", CultureInfo.InvariantCulture);
 
         /// <summary>A file name without characters Windows or macOS refuse.</summary>
-        private static string Safe(string s) => string.Concat(s.Select(c => Path.GetInvalidFileNameChars().Contains(c) || c == ' ' ? '_' : c));
+        protected static string Safe(string s) => string.Concat(s.Select(c => Path.GetInvalidFileNameChars().Contains(c) || c == ' ' ? '_' : c));
 
-        private static string ShortHash(string s)
+        protected static string ShortHash(string s)
         {
             using (var md5 = MD5.Create())
                 return string.Concat(md5.ComputeHash(Encoding.UTF8.GetBytes(s)).Take(6).Select(b => b.ToString("x2")));

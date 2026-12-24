@@ -1,4 +1,7 @@
-﻿using System;
+﻿// Slippy Raster as released in v0.5.3. Retired on 2026-12-23 for the new Slippy Raster (Components/GIS API/SlippyRaster.cs), which
+// downloads in the background, warps the image to the Heron SRS with GDAL and has the same outputs as Google Raster.
+// Definitions saved with this one still open with it; it is hidden from the menu.
+using System;
 using System.IO;
 using System.Linq;
 using System.Drawing;
@@ -19,12 +22,12 @@ using Rhino;
 
 namespace Heron
 {
-    public class SlippyRaster : HeronRasterPreviewComponent
+    public class SlippyRaster_DEPRECATED20261223_OBSOLETE : HeronRasterPreviewComponent
     {
         /// <summary>
         /// Initializes a new instance of the SlippyRaster class.
         /// </summary>
-        public SlippyRaster()
+        public SlippyRaster_DEPRECATED20261223_OBSOLETE()
           : base("Slippy Raster", "Slippy Raster", "Get raster imagery from a tile-based map service. Use the component menu to select the service.", "GIS API")
         {
         }
@@ -633,6 +636,8 @@ namespace Heron
         /// <summary>
         /// Gets the unique ID for this component. Do not change this ID after release.
         /// </summary>
+        public override GH_Exposure Exposure => GH_Exposure.hidden;
+
         public override Guid ComponentGuid
         {
             get { return new Guid("A81D37B4-F3FE-46F7-A3B4-515A603F46D0"); }
