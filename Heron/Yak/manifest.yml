@@ -12,7 +12,7 @@ description: >
   
   Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+, including Rhino 9.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
   
-  This release adds Cesium ion components for 3D Tiles, topography and imagery, a Google Raster component, a Point Cloud panel for LAS and LAZ files with LAStools for Windows and Mac, and a Google Street View panorama component.  All of Heron's downloads are now kept in one HeronCache folder.
+  This release adds Cesium ion components for 3D Tiles, topography and imagery, a Google Raster component, a Point Cloud panel for LAS and LAZ files with LAStools for Windows and Mac, a Google Street View panorama component and an Attribution component that shows each service's credits and logo in the viewport.  Slippy Raster is rebuilt to work like Google Raster.  All of Heron's downloads are now kept in one HeronCache folder.
   
 
   Added components
@@ -35,9 +35,11 @@ description: >
 
   -Cesium Topography AOI and POI: download quantized-mesh terrain from Cesium ion, such as Cesium World Terrain, as meshes trimmed to the boundary, with optional skirts.  Give an image and its frame (from Cesium Raster, Google Raster or another source) to drape it over the topography.
 
-  -Cesium Raster: downloads a georeferenced image for a boundary from a Cesium ion imagery asset (Bing Maps, Sentinel-2, Google Maps 2D and others), warped into HeronSRS with GDAL.  Outputs the image, its frame and a textured mesh clipped to the boundary.  The message names the imagery service.
+  -Cesium Raster: downloads a georeferenced image for a boundary from a Cesium ion imagery asset (Bing Maps, Sentinel-2, Google Maps 2D and others), warped into HeronSRS with GDAL.  Outputs the image, its frame and a textured mesh clipped to the boundary.  The message names the imagery service.  Attribution gives the asset's credits; for Bing Maps, the imagery providers for that place and zoom.
 
   -Google Raster: the same for the Google Map Tiles API (satellite, roadmap or terrain).  Requires a Google Maps Platform API key.
+
+  -Attribution: shows the credits from Heron's map and 3D components in a corner of the viewport, with the Google Maps, Cesium ion and Microsoft Bing logos where they are required.  A credit that only repeats a logo's name is shown as the logo alone.  Set the corner, text size and box color.  Right-click > Gather Attribution outputs wires every attribution output in the definition to it in one step.
 
   -Google Street View Panorama: downloads the Street View panorama nearest a point as one 360 degree image, with a textured, adjustable-transparency sphere around the camera for preview and bake.  Step along the street with the neighboring panorama IDs.
   
@@ -45,6 +47,10 @@ description: >
   Updated components
   
   -Export LAZ: a point cloud imported with Keep LAS Data is written back with all of its LAS data, in the original file's format and coordinate system.  Moved to the Point Cloud panel.
+
+  -Slippy Raster: rebuilt on the same base as Google Raster.  Downloads run in the background and the image is warped into HeronSRS with GDAL, with the same outputs as Google Raster (Info, Image, Image Frame, Mesh, Attribution).  The Service input takes a name from the list (right-click > Pick Slippy Raster Service) or any tile address with {z}, {x} and {y}.  Attribution now gives each service's credits.  The userAgent input is gone: Heron names itself to every service, which fixes the 403 error from OpenStreetMap.  The old Slippy Raster and Slippy Raster Custom are deprecated and hidden; existing definitions still open.
+
+  -Google 3D Tiles AOI, POI, AOI Async and POI Async: the Google Logo output is removed (the Attribution component shows the logo).  The old versions are deprecated and hidden; existing definitions still open.
 
   -Import LAZ (old): deprecated and hidden.  Existing definitions still open.
 
