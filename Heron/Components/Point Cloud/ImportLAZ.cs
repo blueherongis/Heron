@@ -5,7 +5,8 @@ namespace Heron
     /// <summary>Imports a LAS or LAZ file as point clouds placed in the model with HeronSRS and the EarthAnchorPoint.</summary>
     ///All of the work is in PointCloud/ImportLazBase.cs, which Import LAZ and Import LAZ Lite share.  This class only gives the
     ///component its name, its ID and whether to place the points with the EarthAnchorPoint.
-    public class ImportLAZ : ImportLazBase
+    ///IUsesHeronSrs: Set SRS recomputes it when the SRS or the vertical datum changes
+    public class ImportLAZ : ImportLazBase, IUsesHeronSrs
     {
         public ImportLAZ()
           : base("Import LAZ", "ImportLAZ",

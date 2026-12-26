@@ -115,7 +115,7 @@ namespace Heron
         /// again and again as points are added), and each part is let go as soon as it is copied, so that with tens of millions of
         /// points no more memory is used than needed.
         /// </summary>
-        ///Used by USGS 3DEP Point Cloud, which reads one buffer per node of the dataset
+        ///Used by Import 3DEP Point Cloud, which reads one buffer per node of the dataset
         public static LasPointBuffer Join(LasPointBuffer[] parts, bool full)
         {
             var all = new LasPointBuffer(full);
@@ -479,12 +479,15 @@ namespace Heron
         }
 
         /// <summary>Records that a cloud's points were reprojected from fileSrs to heronSrs and then placed in the model with toModel.</summary>
-        public static void SetPlacement(PointCloud cloud, string fileSrs, string heronSrs, Transform toModel)
+        /// <remarks>verticalDatum: the heights set in Set SRS that the file's heights were converted to, if the file named its own.</remarks>
+        public static void SetPlacement(PointCloud cloud, string fileSrs, string heronSrs, Transform toModel, int verticalDatum = 0)
         {
             if (!(cloud.UserDictionary.TryGetValue(Key, out object value) && value is ArchivableDictionary data)) return;
             data.Set("Placement", "HeronSRS and EarthAnchorPoint");
             data.Set("FileSRS", fileSrs);
             data.Set("HeronSRS", heronSrs);
+            ///The vertical datum the file's heights were converted to (see VerticalDatums.cs), so Export LAZ can convert them back
+            if (verticalDatum != 0) data.Set("VerticalDatum", verticalDatum);
             ///The 16 numbers of the 4x4 transform, kept as doubles so the placement can be undone exactly
             data.Set("ToModelExact", new[] { toModel.M00, toModel.M01, toModel.M02, toModel.M03, toModel.M10, toModel.M11, toModel.M12, toModel.M13,
                 toModel.M20, toModel.M21, toModel.M22, toModel.M23, toModel.M30, toModel.M31, toModel.M32, toModel.M33 });

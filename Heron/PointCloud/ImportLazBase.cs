@@ -86,6 +86,8 @@ namespace Heron
             public HeaderSummary Header;
             public long Read;
             public long Kept;
+            ///What the heights are, and a warning if some couldn't be converted
+            public string Heights, HeightWarning;
             ///One entry per output branch: the branch number (the class number when splitting, otherwise 0), its cloud, and lines like "2 Ground: 26,107 points"
             public readonly List<(int Branch, PointCloud Cloud, List<string> Classes)> Clouds = new List<(int, PointCloud, List<string>)>();
         }
@@ -108,13 +110,34 @@ namespace Heron
             public string FileSrs;
             public string HeronSrs;
             public Transform ToModel;
+            ///The vertical datum set in Set SRS, to convert the file's heights to (if the file says which datum they are in), or 0 not to
+            public int VerticalDatum;
+            ///Set if some heights couldn't be converted (see HeightConverter.Describe)
+            public volatile string HeightWarning, HeightLine;
             ///A text that changes whenever the placement changes, so a new placement starts a new import
-            public string Key => FileSrs + "|" + HeronSrs + "|" + string.Join(",", ToModel.ToFloatArray(true));
+            public string Key => FileSrs + "|" + HeronSrs + "|" + VerticalDatum + "|" + string.Join(",", ToModel.ToFloatArray(true));
 
             /// <summary>Converts points in place.  Makes its own GDAL transformation, so each thread can use it.</summary>
             public void Apply(double[] x, double[] y, double[] z, int count)
             {
                 if (count == 0) return;
+                ///Step 0: heights from the file's vertical datum to the one set in Set SRS, while the points are still in the file's
+                ///coordinates and height unit (see VerticalDatums.cs).  Nothing changes if the file doesn't say which datum it uses.
+                if (VerticalDatum != 0)
+                {
+                    using (var file = new OSGeo.OSR.SpatialReference(""))
+                    {
+                        file.SetFromUserInput(FileSrs);
+                        using (var heights = new HeightConverter(file, VerticalDatum))
+                        {
+                            heights.Convert(x, y, z, count);
+                            string line = heights.Describe(out string warning);
+                            ///Keep the line that has a warning, if any piece of the file had one
+                            if (warning != null) { HeightWarning = warning; HeightLine = line; }
+                            else if (HeightLine == null) HeightLine = line;
+                        }
+                    }
+                }
                 ///Step 1: reproject from the file's SRS to HeronSRS with GDAL, unless they are the same
                 ///("using" frees GDAL's memory for these objects as soon as the block ends)
                 if (FileSrs != HeronSrs)
@@ -263,6 +286,8 @@ namespace Heron
             {
                 header = ReadHeader(localPath, out string error);
                 if (header == null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, error); return; }
+                ///Kept for the "Set Heron SRS to this data's SRS" menu item (Import LAZ only)
+                if (PlaceWithEap) _dataSrs = SrsToWkt(header.Srs);
             }
 
             Placement placement = null;
@@ -326,6 +351,8 @@ namespace Heron
             {
                 "Read " + import.Read.ToString("N0") + " points and kept " + import.Kept.ToString("N0") + "."
             };
+            if (import.Heights != null) info.Add(import.Heights);
+            if (import.HeightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, import.HeightWarning);
             ///GH_Structure is a Grasshopper data tree: one branch per class when splitting, otherwise one branch {0}
             var clouds = new GH_Structure<GH_PointCloud>();
             var classes = new GH_Structure<GH_String>();
@@ -437,7 +464,7 @@ namespace Heron
                 problem = "The file has no spatial reference system (SRS), so it cannot be placed with HeronSRS and the EarthAnchorPoint.  Use Import LAZ Lite instead.";
                 return null;
             }
-            return new Placement { FileSrs = fileSrs, HeronSrs = heronSrs, ToModel = toModel };
+            return new Placement { FileSrs = fileSrs, HeronSrs = heronSrs, ToModel = toModel, VerticalDatum = HeronSRS.Instance.VerticalDatum };
         }
 
         /// <summary>The box around a file box's corners once they are placed in the model.</summary>
@@ -617,8 +644,18 @@ namespace Heron
                     .Select(g => g.Key + " " + LasFormat.ClassName(g.Key, format) + ": " + g.Count().ToString("N0") + " points").ToList();
                 var cloud = pair.Value.ToPointCloud(fileInfo, colorsAre16Bit);
                 ///Remember the placement in the cloud, so Export LAZ can move the points back to the file's coordinates
-                if (placement != null) LasCloudData.SetPlacement(cloud, placement.FileSrs, placement.HeronSrs, placement.ToModel);
+                if (placement != null) LasCloudData.SetPlacement(cloud, placement.FileSrs, placement.HeronSrs, placement.ToModel, placement.VerticalDatum);
                 result.Clouds.Add((pair.Key, cloud, classLines));
+            }
+            ///What the heights are (see VerticalDatums.cs)
+            if (placement != null && placement.VerticalDatum != 0)
+            {
+                using (var file = new OSGeo.OSR.SpatialReference(""))
+                {
+                    file.SetFromUserInput(placement.FileSrs);
+                    using (var heights = new HeightConverter(file, placement.VerticalDatum)) result.Heights = placement.HeightLine ?? heights.Describe(out _);
+                }
+                result.HeightWarning = placement.HeightWarning;
             }
             return result;
         }
@@ -703,5 +740,18 @@ namespace Heron
         public override BoundingBox ClippingBox => _box.IsValid ? _box : base.ClippingBox;
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+
+        ///The coordinate system of the last file read, as WKT
+        private string _dataSrs;
+
+        protected override void AppendAdditionalComponentMenuItems(System.Windows.Forms.ToolStripDropDown menu)
+        {
+            base.AppendAdditionalComponentMenuItems(menu);
+            ///Import LAZ Lite keeps the file's coordinates, so the Heron SRS doesn't matter to it
+            if (!PlaceWithEap) return;
+            var item = Menu_AppendItem(menu, "Set Heron SRS to this data's SRS", (s, e) => SetSRS.SetFromData(this, _dataSrs, 0, false), !string.IsNullOrEmpty(_dataSrs));
+            item.ToolTipText = "Sets the Heron SRS, and its vertical datum if the data names one, to those of this component's data, so the other Heron components match it.  " +
+                "Any Set SRS component on the canvas is updated too.";
+        }
     }
 }

@@ -1,5 +1,5 @@
 // USGS 3DEP lidar: the U.S. Geological Survey's 3D Elevation Program point clouds, free on Amazon Web Services
-// (the usgs-lidar-public bucket), read for a boundary by the USGS 3DEP Point Cloud component.
+// (the usgs-lidar-public bucket), read for a boundary by the Import 3DEP Point Cloud component.
 //
 // How the data is kept:
 //   - Each lidar project (a "dataset", like CA_SanFrancisco_1_B23) is an Entwine Point Tile (EPT) octree: ept.json says its
@@ -43,6 +43,7 @@ namespace Heron
         public string CacheFolder;
         public string HeronSrs;                      // HeronSRS as WKT
         public Transform ToModel;                    // HeronSRS to the model, from the EarthAnchorPoint
+        public int VerticalDatum = VerticalDatums.Egm2008; // heights to give back, from Set SRS (see VerticalDatums.cs)
         /// <summary>Called with each node's points as they are read, for the preview. May be called from several threads.</summary>
         public Action<PointCloud> NodeRead;
     }
@@ -56,6 +57,7 @@ namespace Heron
         public List<string> Classes = new List<string>();
         public List<string> Info = new List<string>();
         public string Error;
+        public string HeightWarning;
     }
 
     internal static class UsgsLidar
@@ -179,6 +181,17 @@ namespace Heron
             srs = ImportLazBase.SrsToWkt(srs) ?? throw new Exception("Heron can't read the coordinate system of dataset " + name + ".");
             var placement = new ImportLazBase.Placement { FileSrs = srs, HeronSrs = req.HeronSrs, ToModel = req.ToModel };
 
+            // Heights: USGS lidar is surveyed in NAVD88, the US heights.  With EGM2008 set in Set SRS (the default), they are
+            // turned into EGM2008 heights, so they match Google 3D Tiles and Cesium; with the ellipsoid set, into ellipsoid
+            // heights; with NAVD88 set, they stay as they are.  The conversion needs longitude and latitude, worked out from the
+            // Web Mercator coordinates, so it is only done for datasets in Web Mercator (all of them so far) whose heights are
+            // NAVD88 (or not said).  Each download thread gets its own HeightOffsets (GDAL objects must not be shared between threads).
+            string horizontal = (string)ept["srs"]?["horizontal"], vertical = (string)ept["srs"]?["vertical"];
+            bool navdSource = vertical == null || vertical == "5703";
+            bool convert = req.VerticalDatum != VerticalDatums.Navd88 && navdSource && horizontal == "3857";
+            int target = req.VerticalDatum;
+            var offsets = convert ? new ThreadLocal<HeightConversion>(() => new HeightConversion(target), true) : null;
+
             // The boundary in the dataset's coordinates (Web Mercator), with a little extra all round for rounding.
             Mercator(req.West, req.South, out double qx0, out double qy0);
             Mercator(req.East, req.North, out double qx1, out double qy1);
@@ -249,7 +262,7 @@ namespace Heron
                     File.Move(part, path, true);
                     Interlocked.Increment(ref downloaded);
                 }
-                parts[i] = ReadNode(path, req, placement, tester, ref fileInfo, ref format, ref read, ct);
+                parts[i] = ReadNode(path, req, placement, tester, offsets, ref fileInfo, ref format, ref read, ct);
                 // The node's points for the preview, as soon as they are read.
                 if (parts[i].Count > 0 && req.NodeRead != null) req.NodeRead(Preview(parts[i]));
                 int d = Interlocked.Increment(ref done);
@@ -260,6 +273,26 @@ namespace Heron
             });
             ct.ThrowIfCancellationRequested();
             res.Info.Add($"From disk cache: {fromDisk}, downloaded: {downloaded}");
+            if (offsets != null)
+            {
+                bool outside = offsets.Values.Any(o => o.Navd.OutsideGrids);
+                bool targetOutside = offsets.Values.Any(o => o.TargetOutside);
+                foreach (var o in offsets.Values) o.Dispose();
+                offsets.Dispose();
+                string heights = target == VerticalDatums.Ellipsoid ? "above the WGS84 ellipsoid, as GPS gives them"
+                    : target == VerticalDatums.Egm2008 ? "EGM2008 (worldwide sea level)" : VerticalDatums.Name(target);
+                if (!outside && targetOutside)
+                {
+                    heights = "EGM2008 (no " + VerticalDatums.Name(target) + " grid here)";
+                    res.HeightWarning = VerticalDatums.Name(target) + " heights are set in Set SRS, but PROJ has no grid for it here, so heights are EGM2008.";
+                }
+                res.Info.Add(outside
+                    ? "Vertical datum: some of the area is outside the NAVD88 grids, so its heights are left as surveyed"
+                    : "Vertical datum: " + heights + ", from the survey's NAVD88, as set in Set SRS");
+                if (outside) res.HeightWarning = "Some of the area is outside the NAVD88 grids (the lower 48 states and Alaska), so its heights are left as surveyed instead of " + VerticalDatums.Name(target) + ".";
+            }
+            else if (req.VerticalDatum == VerticalDatums.Navd88 && navdSource) res.Info.Add("Vertical datum: NAVD88 (US heights), as surveyed and as set in Set SRS");
+            else res.Info.Add("Vertical datum: as surveyed (" + (vertical == null ? "NAVD88" : "EPSG:" + vertical) + "); not converted to " + VerticalDatums.Name(req.VerticalDatum));
 
             // 4. One point cloud from all the nodes.
             progress?.Invoke("Joining points");
@@ -298,7 +331,7 @@ namespace Heron
 
         /// <summary>Reads one node's LAZ file: its points, placed in the model, that are inside the boundary and of a class to keep.</summary>
         private static LasPointBuffer ReadNode(string path, UsgsLidarRequest req, ImportLazBase.Placement placement, LasClipCore.RingTester tester,
-                                               ref LasFileInfo fileInfo, ref int format, ref long readTotal, CancellationToken ct)
+                                               ThreadLocal<HeightConversion> offsets, ref LasFileInfo fileInfo, ref int format, ref long readTotal, CancellationToken ct)
         {
             var reader = new laszip();
             if (reader.open_reader(path, out bool _) != 0) throw new Exception("Could not read " + path + ": " + reader.get_error());
@@ -326,6 +359,14 @@ namespace Heron
             int count = all.Count;
             var x = new double[count]; var y = new double[count]; var z = new double[count];
             for (int i = 0; i < count; i++) { x[i] = all.Points[i].X; y[i] = all.Points[i].Y; z[i] = all.Points[i].Z; }
+            // NAVD88 to the heights set in Set SRS (see Run), at each point's longitude and latitude, from Web Mercator
+            if (offsets != null)
+            {
+                var conversion = offsets.Value;
+                const double r = 6378137.0, deg = 180 / Math.PI;
+                for (int i = 0; i < count; i++)
+                    z[i] = conversion.Convert(x[i] / r * deg, (2 * Math.Atan(Math.Exp(y[i] / r)) - Math.PI / 2) * deg, z[i]);
+            }
             placement.Apply(x, y, z, count);
             var kept = new LasPointBuffer(req.KeepData);
             for (int i = 0; i < count; i++)
@@ -338,6 +379,28 @@ namespace Heron
         }
 
         // ---- Helpers ----
+
+        /// <summary>
+        /// Turns NAVD88 heights into the heights set in Set SRS: first back to EGM2008 (minus the NAVD88 difference), then, for
+        /// any other datum or the ellipsoid, plus its difference from EGM2008.  Points outside the NAVD88 grids are left as they are.  One per thread.
+        /// </summary>
+        private sealed class HeightConversion : IDisposable
+        {
+            public readonly HeightOffset Navd = new HeightOffset(VerticalDatums.Navd88);
+            private readonly HeightOffset _target;
+            public HeightConversion(int target) { if (target != VerticalDatums.Egm2008) _target = new HeightOffset(target); }
+
+            /// <summary>True if some points had no grid for the heights set in Set SRS, so they are EGM2008 instead.</summary>
+            public bool TargetOutside => _target != null && _target.OutsideGrids;
+
+            public double Convert(double lon, double lat, double navdHeight)
+            {
+                if (!Navd.TryAt(lon, lat, out double navd)) return navdHeight;
+                return navdHeight - navd + (_target?.At(lon, lat) ?? 0);
+            }
+
+            public void Dispose() { Navd.Dispose(); _target?.Dispose(); }
+        }
 
         /// <summary>A plain point cloud of a node's points with their colors, for the preview while loading.</summary>
         private static PointCloud Preview(LasPointBuffer b)
