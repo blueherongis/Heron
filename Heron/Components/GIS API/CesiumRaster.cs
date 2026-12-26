@@ -20,7 +20,7 @@ namespace Heron
 
         // Same GUID as when this was "Cesium Imagery", so definitions made with it still open.
         public override Guid ComponentGuid => new Guid("de402977-dd97-4d7b-8441-6629f27b894f");
-        public override GH_Exposure Exposure => GH_Exposure.quinary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
         protected override string CacheService => "CesiumRaster";
 
         protected override void RegisterServiceInput(GH_InputParamManager p)

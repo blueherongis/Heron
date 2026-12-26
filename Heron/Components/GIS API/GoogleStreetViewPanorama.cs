@@ -274,7 +274,7 @@ namespace Heron
             if (id != Guid.Empty) obj_ids.Add(id);
         }
 
-        public override GH_Exposure Exposure => GH_Exposure.quarternary;
+        public override GH_Exposure Exposure => GH_Exposure.secondary;
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.raster;
 

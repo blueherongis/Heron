@@ -20,7 +20,7 @@ namespace Heron
         { }
 
         public override Guid ComponentGuid => new Guid("3ce98f23-6c7f-4865-b819-dfd5afd4e336");
-        public override GH_Exposure Exposure => GH_Exposure.quinary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.layer;
 
         protected override void RegisterInputParams(GH_InputParamManager p)

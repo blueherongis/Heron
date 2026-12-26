@@ -32,7 +32,7 @@ namespace Heron
         { }
 
         public override Guid ComponentGuid => new Guid("1085682c-2d80-44db-aa22-871612e60e0a");
-        public override GH_Exposure Exposure => GH_Exposure.quarternary;
+        public override GH_Exposure Exposure => GH_Exposure.secondary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 
         // Inputs: 0 POIs, 1 Boundary, 2 LOD, 3 MaxSSE, 4 K, 5 Folder, 6 Key, 7 Run (same as Google 3D Tiles POI)

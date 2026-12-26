@@ -20,7 +20,7 @@ namespace Heron
         { }
 
         public override Guid ComponentGuid => new Guid("45cedbd0-1e5d-4055-bc43-6c0521e133c5");
-        public override GH_Exposure Exposure => GH_Exposure.quarternary;
+        public override GH_Exposure Exposure => GH_Exposure.secondary;
         protected override string CacheService => "GoogleRaster";
         private const string KeyVariable = "HERONGOOGLEAPIKEY";
 
