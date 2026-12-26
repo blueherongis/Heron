@@ -107,6 +107,29 @@ namespace Heron
         }
 
         /// <summary>
+        /// Saves one map tile to disk, like <see cref="DownloadTile"/>, and returns the value of one of the server's response
+        /// headers (all its values, joined with ", "), or null if it didn't send it.  AWS Terrain Tiles name the data each tile
+        /// was made from in a header, which Web Topography uses for the tile's vertical datum and credits.
+        /// </summary>
+        public static string DownloadTileWithHeader(string url, string filename, string headerName)
+        {
+            try
+            {
+                using (var response = Send(url, HttpCompletionOption.ResponseContentRead, CancellationToken.None, ("User-Agent", null)))
+                {
+                    using (var stream = response.Content.ReadAsStream())
+                    using (var file = File.Create(filename))
+                        stream.CopyTo(file);
+                    return response.Headers.TryGetValues(headerName, out var values) ? string.Join(", ", values) : null;
+                }
+            }
+            catch (Exception e) when (!(e is HttpRequestException))
+            {
+                throw new HttpRequestException(e.Message, e);
+            }
+        }
+
+        /// <summary>
         /// Saves a web file to disk without making the caller wait, and without a time limit.
         /// The file only appears, or replaces an older one, once all of it has arrived.
         /// </summary>
