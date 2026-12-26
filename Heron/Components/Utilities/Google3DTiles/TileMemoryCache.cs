@@ -124,7 +124,7 @@ namespace Heron.Utilities.Google3DTiles
             return string.Join("|",
                 e.EarthBasepointLatitude.ToString("R", ci), e.EarthBasepointLongitude.ToString("R", ci), e.EarthBasepointElevation.ToString("R", ci),
                 e.ModelBasePoint.ToString(), e.ModelNorth.ToString(), doc.ModelUnitSystem.ToString(),
-                GeoUtils._heronSrsToModelTransform.ToString(), srs);
+                GeoUtils._heronSrsToModelTransform.ToString(), srs, HeronSRS.Instance.VerticalDatum);
         }
     }
 }

@@ -26,6 +26,16 @@ namespace Heron.Utilities.Google3DTiles
         public static OSGeo.OSR.SpatialReference _wgsLatLonHeightSrs = null;
         public static OSGeo.OSR.SpatialReference _wgsGeoidSrs = null;
         public static OSGeo.OSR.SpatialReference _heronSrs = null;
+        /// <summary>For NAVD88 heights (UI thread only), or null for EGM2008.  See VerticalDatums.cs.</summary>
+        internal static HeightOffset _navdOffset = null;
+        /// <summary>For a Heron SRS on a continent's own datum, such as NAD83 (UI thread only), or null.  See VerticalDatums.cs.</summary>
+        internal static FrameShift _frameShift = null;
+        /// <summary>
+        /// Meters in one unit of the Heron SRS (0.3048 for a state plane system in feet), or 1.  GDAL changes x and y into the
+        /// SRS's units but leaves heights in meters, while the step from the Heron SRS to the model treats all three as in the
+        /// SRS's units.  So heights are divided by this on the way in, and multiplied on the way out.
+        /// </summary>
+        internal static double _heightUnits = 1;
         public static Transform _modelToHeronSrsTransform = new Transform();
         public static Transform _heronSrsToModelTransform = new Transform();
 
@@ -46,13 +56,20 @@ namespace Heron.Utilities.Google3DTiles
             /// Geoid source: https://github.com/OSGeo/proj-datumgrid/blob/master/world/egm08_25.gtx (142mb file)
             /// See also: https://www.unavco.org/software/geodetic-utilities/geoid-height-calculator/geoid-height-calculator.html for geoid vs ellipsoid
 
-            var geoidgridsLocation = Path.Combine(HeronLocation.GetHeronFolder(), "gdal", "share", "egm08_25.gtx");
+            /// The EGM2008 grid is no longer shipped with Heron: it is named as on PROJ's server (cdn.proj.org), and PROJ downloads
+            /// only the pieces it needs and keeps them in its cache (see VerticalDatums.cs and GdalConfiguration.Configure).
             _wgsGeoidSrs = new SpatialReference("");
-            _wgsGeoidSrs.SetFromUserInput("+proj=longlat +datum=WGS84 +no_defs +geoidgrids=\"" + geoidgridsLocation + "\"");
+            _wgsGeoidSrs.SetFromUserInput("+proj=longlat +datum=WGS84 +no_defs +geoidgrids=" + VerticalDatums.Egm2008Grid);
+            /// NAVD88 or ellipsoid heights, if Set SRS asks for them: the difference from EGM2008 is added in EcefToModelPoint
+            try { _navdOffset?.Dispose(); } catch { }
+            _navdOffset = HeronSRS.Instance.VerticalDatum != VerticalDatums.Egm2008 ? new HeightOffset(HeronSRS.Instance.VerticalDatum) : null;
 
             ///Set transform from input spatial reference to Heron spatial reference
             _heronSrs = new OSGeo.OSR.SpatialReference("");
             _heronSrs.SetFromUserInput(HeronSRS.Instance.SRS);
+            try { _frameShift?.Dispose(); } catch { }
+            _frameShift = FrameShift.For(_heronSrs);
+            _heightUnits = HeightUnitsOf(_heronSrs);
 
             ///Apply EAP to HeronSRS
             _modelToHeronSrsTransform = Heron.Convert.GetModelToUserSRSTransform(_heronSrs);
@@ -226,7 +243,17 @@ namespace Heron.Utilities.Google3DTiles
         {
             double[] wgsPoint = new double[] { ecef.X, ecef.Y, ecef.Z };
             _ecefToGeoidTransform.TransformPoint(wgsPoint);
+            // Longitude, latitude and EGM2008 height: for NAVD88 or ellipsoid heights, add the difference here
+            if (_navdOffset != null) wgsPoint[2] += _navdOffset.At(wgsPoint[0], wgsPoint[1]);
+            // Into the Heron SRS's own horizontal datum (such as NAD83), as in TileOrienter.EcefToModel
+            if (_frameShift != null)
+            {
+                var s = _frameShift.At(wgsPoint[0], wgsPoint[1]);
+                wgsPoint[0] += s.lon; wgsPoint[1] += s.lat;
+                if (HeronSRS.Instance.VerticalDatum == VerticalDatums.Ellipsoid) wgsPoint[2] += s.h;
+            }
             _geoidToHeronSrsTransform.TransformPoint(wgsPoint);
+            wgsPoint[2] /= _heightUnits;
 
             var modelPoint = new Point3d(wgsPoint[0], wgsPoint[1], wgsPoint[2]);
             modelPoint.Transform(_heronSrsToModelTransform);
@@ -234,12 +261,24 @@ namespace Heron.Utilities.Google3DTiles
             return modelPoint;
         }
 
+        /// <summary>Meters in one unit of a projected SRS (such as 0.3048 for feet), or 1 for a geographic one.  See _heightUnits.</summary>
+        internal static double HeightUnitsOf(OSGeo.OSR.SpatialReference srs)
+        {
+            try
+            {
+                if (srs == null || srs.IsProjected() == 0) return 1;
+                double u = srs.GetLinearUnits();
+                return u > 0 && !double.IsNaN(u) ? u : 1;
+            }
+            catch (Exception) { return 1; }
+        }
+
         public static Point3d ModelToEcefPoint(Point3d modelPoint)
         {
             var wgsPoint = new Point3d(modelPoint.X, modelPoint.Y, modelPoint.Z);
             wgsPoint.Transform(_modelToHeronSrsTransform);
 
-            double[] ecefPoint = new double[] { wgsPoint.X, wgsPoint.Y, wgsPoint.Z };
+            double[] ecefPoint = new double[] { wgsPoint.X, wgsPoint.Y, wgsPoint.Z * _heightUnits };
             _heronSrsToEcefTransform.TransformPoint(ecefPoint);
 
             var ecef = new Point3d(ecefPoint[0], ecefPoint[1], ecefPoint[2]);

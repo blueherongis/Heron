@@ -39,7 +39,7 @@ namespace Heron
         }
 
         public override Guid ComponentGuid => new Guid("9002864d-1d52-48ba-bd1b-1e3997cc506f");
-        public override GH_Exposure Exposure => GH_Exposure.quinary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.img;
 
         // Input positions, moved by the POI version, which has more inputs.
@@ -171,7 +171,7 @@ namespace Heron
             var eap = doc.EarthAnchorPoint;
             string key = string.Join("|", assetId, level, skirts, folder, token.GetHashCode(),
                 F(req.West), F(req.South), F(req.East), F(req.North), F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude),
-                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.SRS,
+                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.Text,
                 req.Pois == null ? "" : string.Join(";", req.Pois.Select(p => F(p.Lon) + "," + F(p.Lat) + "," + F(p.H))), F(req.MaxSse), F(req.K),
                 string.Join(";", trim.ToPolyline().Select(p => F(p.X) + "," + F(p.Y)))); // the boundary's shape, for trimming
 
@@ -212,7 +212,10 @@ namespace Heron
                     foreach (var m in result.Meshes) { _previewMeshes.Add(m); _previewMats.Add(mat); }
                 }
             }
-            DA.SetDataList(0, result.Info);
+            // What the heights are (EGM2008, or NAVD88 from Set SRS), with a warning outside the NAVD88 grids
+            string heights = VerticalDatums.Describe(out string heightWarning);
+            DA.SetDataList(0, result.Info.Concat(new[] { heights }));
+            if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
             DA.SetDataList(1, result.Meshes);
             DA.SetDataList(2, result.Tiles);
             DA.SetData(3, result.Attribution);

@@ -28,7 +28,7 @@ namespace Heron
         }
 
         public override Guid ComponentGuid => new Guid("5b0c4a8e-3f7d-4d2e-9c61-8a4e2f0b7d13");
-        public override GH_Exposure Exposure => GH_Exposure.quinary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
@@ -121,7 +121,7 @@ namespace Heron
             // Everything that changes the result: inputs, and where the model sits on the Earth.
             var eap = doc.EarthAnchorPoint;
             string key = string.Join("|", assetId, level, seaLevel, folder, token.GetHashCode(), F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude),
-                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.SRS, string.Join(";", outline.Select(p => F(p.X) + "," + F(p.Y))));
+                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.Text, string.Join(";", outline.Select(p => F(p.X) + "," + F(p.Y))));
 
             bool done = _jobs.Get(key,
                 (ct, progress) =>
@@ -144,7 +144,10 @@ namespace Heron
                 DA.SetDataList(0, new[] { "Loading in the background: " + progressText });
                 return;
             }
-            DA.SetDataList(0, result.Info);
+            // What the heights are (EGM2008, or NAVD88 from Set SRS), with a warning outside the NAVD88 grids
+            string heights = VerticalDatums.Describe(out string heightWarning);
+            DA.SetDataList(0, result.Info.Concat(new[] { heights }));
+            if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
             DA.SetData(2, result.Attribution);
             if (result.Error != null) { _anyError = true; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, result.Error); return; }
             // A copy, so changes made downstream don't reach the result kept for the next solve.

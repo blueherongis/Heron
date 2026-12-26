@@ -199,6 +199,20 @@ namespace Heron.Utilities.Google3DTiles
         private OSGeo.OSR.CoordinateTransformation _geoidToHeron;
         // Last step: from the Heron SRS to model units and position, using the EarthAnchorPoint.
         private readonly Transform _heronToModel;
+        // With NAVD88 or ellipsoid heights set in Set SRS: the difference from EGM2008 at each place (see VerticalDatums.cs);
+        // null for EGM2008.
+        private readonly HeightOffset _navd;
+        // With a Heron SRS on a continent's own datum (such as NAD83): the drift from WGS84 at each place (see VerticalDatums.cs);
+        // null for WGS84.
+        private readonly FrameShift _frame;
+        // Meters in one unit of the Heron SRS: heights are put in the SRS's units (feet for state plane) before the model step.
+        private readonly double _heightUnits = 1;
+
+        /// <summary>The heights given back (EPSG code), from Set SRS when this was made.</summary>
+        public int VerticalDatum { get; }
+
+        /// <summary>True if some points were outside the NAVD88 grids, so their heights are EGM2008.</summary>
+        public bool OutsideGrids => _navd != null && _navd.OutsideGrids;
 
         public TileOrienter()
         {
@@ -206,11 +220,16 @@ namespace Heron.Utilities.Google3DTiles
             _geoidSrs = GeoUtils._wgsGeoidSrs.Clone();
             _heronSrs = GeoUtils._heronSrs.Clone();
             _heronToModel = GeoUtils._heronSrsToModelTransform;
+            VerticalDatum = HeronSRS.Instance.VerticalDatum;
+            if (VerticalDatum != VerticalDatums.Egm2008) _navd = new HeightOffset(VerticalDatum);
+            _frame = FrameShift.For(_heronSrs);
+            _heightUnits = GeoUtils.HeightUnitsOf(_heronSrs);
         }
 
         /// <summary>
         /// Changes the mesh from ECEF to model coordinates and returns the same mesh. In order:
-        ///   1. ECEF -> longitude, latitude and height above sea level (EGM2008, a worldwide sea level model)
+        ///   1. ECEF -> longitude, latitude and height above sea level (EGM2008, a worldwide sea level model, or NAVD88
+        ///      if Set SRS says so, see VerticalDatums.cs)
         ///   2. -> the Heron SRS (the coordinate system set in Heron)
         ///   3. -> model coordinates
         /// </summary>
@@ -248,7 +267,20 @@ namespace Heron.Utilities.Google3DTiles
             }
             // One native call per mesh instead of one per vertex.
             _ecefToGeoid.TransformPoints(n, x, y, z);
+            // Now x and y are longitude and latitude and z is the EGM2008 height.  For NAVD88 or ellipsoid heights, add the
+            // difference here.
+            if (_navd != null) for (int i = 0; i < n; i++) z[i] += _navd.At(x[i], y[i]);
+            // Into the horizontal datum of the Heron SRS (NAD83 in the US, for example), which GDAL alone treats as WGS84.  The
+            // height part only matters for heights above the ellipsoid; sea level heights don't depend on the datum.
+            if (_frame != null)
+                for (int i = 0; i < n; i++)
+                {
+                    var s = _frame.At(x[i], y[i]);
+                    x[i] += s.lon; y[i] += s.lat;
+                    if (VerticalDatum == VerticalDatums.Ellipsoid) z[i] += s.h;
+                }
             _geoidToHeron.TransformPoints(n, x, y, z);
+            if (_heightUnits != 1) for (int i = 0; i < n; i++) z[i] /= _heightUnits;
 
             var result = new Point3d[n];
             for (int i = 0; i < n; i++)
@@ -280,6 +312,8 @@ namespace Heron.Utilities.Google3DTiles
         {
             try { _ecefToGeoid?.Dispose(); } catch { }
             try { _geoidToHeron?.Dispose(); } catch { }
+            try { _navd?.Dispose(); } catch { }
+            try { _frame?.Dispose(); } catch { }
             try { _ecefSrs?.Dispose(); _geoidSrs?.Dispose(); _heronSrs?.Dispose(); } catch { }
         }
     }
