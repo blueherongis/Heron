@@ -34,7 +34,10 @@ namespace Heron
                 "Shuttle Radar Topography Mission (SRTM GL3 90m and SRTM GL1 30m), " +
                 "Advanced Land Observing Satellite (ALOS World 3D - 30m) and " +
                 "Global Multi-Resolution Topography (GMRT including bathymetry) " +
-                "and North American coverage from the U.S. Geological Survey 3D Elevation Program (USGS 3DEP). Sources are opentopography.org, gmrt.org and elevation.nationalmap.gov.",
+                "and North American coverage from the U.S. Geological Survey 3D Elevation Program (USGS 3DEP). Sources are opentopography.org, gmrt.org and elevation.nationalmap.gov.  " +
+                "Each file is marked with its service's vertical datum, so Import Topo can give its heights in the vertical datum set in Set SRS.  " +
+                "USGS 3DEP files are labelled as WGS84 but are really in NAD83, the US datum, which is 1-2 m from WGS84.  " +
+                "To line them up exactly with Google 3D Tiles, set Set SRS to a NAD83 system (such as EPSG:26910 in San Francisco).",
                "GIS REST")
         {
             downloads = new BackgroundDownloads(this, ShowProgress, DownloadsFinished);
@@ -67,6 +70,7 @@ namespace Heron
         {
             pManager.AddTextParameter("Topo File", "topoFile", "File location of downloaded topographic data in GeoTIFF format. To be used as input for the ImportTopo component.", GH_ParamAccess.tree);
             pManager.AddTextParameter("Topo Query", "topoQuery", "Full text of REST query.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Attribution", "attribution", "Credit for the selected service's data, to show with the model or in drawings.", GH_ParamAccess.item);
         }
 
         /// <summary>
@@ -203,6 +207,9 @@ namespace Heron
 
                 if (downloads.Done && downloads.IsSaved(demFile))
                 {
+                    ///Write the service's vertical datum (such as NAVD88 for the USGS) into the file, so Import Topo can give its
+                    ///heights in the datum set in Set SRS (see VerticalDatums.cs)
+                    VerticalDatums.WriteToGeoTiff(demFile, VerticalDatums.ForTopoUrl(tQ));
                     demList.Append(new GH_String(demFile), path);
                 }
             }
@@ -210,6 +217,34 @@ namespace Heron
             ///Populate outputs
             DA.SetDataTree(0, demList);
             DA.SetDataTree(1, demQuery);
+            DA.SetData(2, Attribution(topoURL));
+        }
+
+        /// <summary>
+        /// The credit a service asks for, from its address: the providers' own wording where they give one (Copernicus,
+        /// JAXA, GMRT), and the source with the distributor otherwise.  A custom URL gets a reminder to check its terms.
+        /// </summary>
+        internal static string Attribution(string url)
+        {
+            if (string.IsNullOrEmpty(url)) return "";
+            string u = url.ToUpperInvariant();
+            if (u.Contains("NATIONALMAP.GOV")) return "U.S. Geological Survey, 3D Elevation Program (3DEP)";
+            if (u.Contains("GMRT.ORG")) return "Global Multi-Resolution Topography (GMRT) Synthesis, Ryan et al. 2009, gmrt.org";
+            var m = System.Text.RegularExpressions.Regex.Match(url, @"demtype=([A-Za-z0-9_]+)", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (u.Contains("OPENTOPOGRAPHY.ORG") && m.Success)
+            {
+                string dem = m.Groups[1].Value.ToUpperInvariant();
+                const string ot = "; distributed by OpenTopography (opentopography.org)";
+                if (dem.StartsWith("COP"))
+                    return "Copernicus DEM: © DLR e.V. 2010-2014 and © Airbus Defence and Space GmbH 2014-2018, provided under COPERNICUS " +
+                        "by the European Union and ESA; all rights reserved" + ot;
+                if (dem.StartsWith("AW3D")) return "ALOS World 3D-30m (AW3D30), © JAXA" + ot;
+                if (dem.StartsWith("SRTM15PLUS")) return "SRTM15+ V2.1, Tozer et al. 2019, Scripps Institution of Oceanography" + ot;
+                if (dem.StartsWith("NASADEM")) return "NASADEM, NASA JPL" + ot;
+                if (dem.StartsWith("SRTM")) return "Shuttle Radar Topography Mission (SRTM), NASA JPL" + ot;
+                return "OpenTopography (opentopography.org)";
+            }
+            return "Custom service: check its terms for the credit it asks for.";
         }
 
         private readonly BackgroundDownloads downloads;
@@ -283,6 +318,14 @@ namespace Heron
 
                 menu.Items.Add(serviceName);
             }
+
+            ///The vertical datum of the service's heights (NAVD88 for the USGS, EGM96 for SRTM...), if known
+            int datum = VerticalDatums.ForTopoUrl(topoURL);
+            Menu_AppendSeparator(menu);
+            ToolStripMenuItem datumItem = Menu_AppendItem(menu, "Set Heron vertical datum to this data's" + (datum > 0 ? " (" + VerticalDatums.ShortName(datum) + ")" : ""),
+                (s, e) => SetSRS.SetFromData(this, null, datum, true), datum > 0);
+            datumItem.ToolTipText = "Sets the vertical datum in the Heron SRS to the one this service's heights are in, keeping the horizontal SRS, so the other Heron components match it.  " +
+                "Any Set SRS component on the canvas is updated too.";
 
             base.AppendAdditionalComponentMenuItems(menu);
 
@@ -428,7 +471,7 @@ namespace Heron
         /// </summary>
         public override Guid ComponentGuid
         {
-            get { return new Guid("CB3CEA1F-9D17-4CA1-9294-35FF98908858"); }
+            get { return new Guid("7E70931E-7CC5-4B4C-B2A3-B9B0E55541FD"); }
         }
     }
 }

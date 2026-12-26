@@ -20,7 +20,8 @@ namespace Heron
     {
         //Class Constructor
         public ImportVectorSRS() : base("Import Vector", "IV", "Import vector GIS data clipped to a boundary, including SHP, GeoJSON, OSM, KML, MVT and GDB folders.  " +
-            "Use the SetSRS component to set the spatial reference system used by this component.", "GIS Import | Export")
+            "Use the SetSRS component to set the spatial reference system used by this component.  " +
+            "If the file names its vertical datum, 3D heights are converted to the vertical datum set in Set SRS (EGM2008 by default).", "GIS Import | Export")
         {
 
         }
@@ -29,7 +30,8 @@ namespace Heron
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for clipping the vector data.  " +
                 "Curves on the same branch will be considered as one polygon for clipping.", GH_ParamAccess.tree);
-            pManager.AddTextParameter("File Path", "filepath", "File path(s) for the vector data source(s).", GH_ParamAccess.tree);
+            pManager.AddTextParameter("File Path", "filepath", "File path(s) for the vector data source(s).  Branches of File Path are matched one to one with branches of Boundary; " +
+                "a single branch of either is used with every branch of the other.  Several files on one branch each get their own sub-branch.", GH_ParamAccess.tree);
             pManager[0].Optional = true;
             Message = HeronSRS.Instance.SRS;
         }
@@ -84,12 +86,22 @@ namespace Heron
             Transform userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 
-            ///Loop through boundary inputs
-            int boundaryCount = 1; ///Allow entry into boundary loop without a boundary
-            if (boundaryTree.Branches.Count > 0) { boundaryCount = boundaryTree.Branches.Count; }
+            ///Pair the branches of Boundary and File Path the way Grasshopper components usually do: branch 1 with branch 1,
+            ///branch 2 with branch 2 and so on.  A tree with fewer branches (such as a single boundary for many files, or no
+            ///boundary at all) repeats its last branch for the rest.  Outputs follow the paths of the tree with more branches.
+            int boundaryCount = boundaryTree.Branches.Count;
+            int fileBranchCount = shpFilePathTree.Branches.Count;
+            int pairCount = Math.Max(Math.Max(boundaryCount, 1), fileBranchCount);
 
-            for (int boundaryBranch = 0; boundaryBranch < boundaryCount; boundaryBranch++)
+            for (int pair = 0; pair < pairCount; pair++)
             {
+                int boundaryBranch = Math.Min(pair, boundaryCount - 1);   // -1 when there is no boundary
+                int fileBranch = Math.Min(pair, fileBranchCount - 1);
+                var files = fileBranch >= 0 ? shpFilePathTree.get_Branch(fileBranch) : new List<GH_String>();
+                GH_Path pairPath = fileBranchCount >= boundaryCount
+                    ? (fileBranch >= 0 ? shpFilePathTree.get_Path(fileBranch) : new GH_Path(pair))
+                    : boundaryTree.get_Path(boundaryBranch);
+
                 ///Cast a list GH_Curves to Curves
                 List<Curve> boundaryList = new List<Curve>();
 
@@ -97,7 +109,7 @@ namespace Heron
                 Mesh boundaryMesh = new Mesh();
                 bool boundaryNotNull = true, boundaryValid = true, boundaryClosed = true;
 
-                if (boundaryTree.Count() > 0)
+                if (boundaryBranch >= 0)
                 {
                     foreach (var boundary in boundaryTree.get_Branch(boundaryBranch))
                     {
@@ -143,14 +155,13 @@ namespace Heron
                     }
                 }
 
-                ///Loop through each datasource filepath.  Flatten source tree to a list
-                for (int index = 0; index < shpFilePathTree.DataCount; index++)
+                ///Loop through the files on this pair's File Path branch, each in its own sub-branch of the pair's path
+                for (int index = 0; index < files.Count; index++)
                 {
-                    ///Setup paths to allow no boundary input and clip without boundary
-                    var path = new GH_Path(0).AppendElement(index);
-                    if (boundaryTree.Count() > 0) { path = boundaryTree.get_Path(boundaryBranch).AppendElement(index); }
+                    var path = pairPath.AppendElement(index);
+                    if (files[index] == null) continue;
 
-                    string dataSourceString = shpFilePathTree.get_DataItem(index).ToString();
+                    string dataSourceString = files[index].ToString();
 
 
                     ///TODO: Look into translating data to HeronSRS first with Ogr2Ogr
@@ -191,6 +202,11 @@ namespace Heron
                         OSGeo.OSR.SpatialReference sourceSRS = new SpatialReference(Osr.SRS_WKT_WGS84_LAT_LONG);
                         string spatialReference = GetSpatialReferenceSRS(ogrLayer, iLayer, dataSource, sourceSRS);
                         sourceSRS.SetFromUserInput(spatialReference);
+                        ///Kept for the "Set Heron SRS to this data's SRS" menu item: the first layer's
+                        if (iLayer == 0) sourceSRS.ExportToWkt(out _dataSrs, null);
+
+                        ///Heights: from the file's vertical datum, if it names one, to the one set in Set SRS (see VerticalDatums.cs)
+                        var heights = new HeightConverter(sourceSRS, HeronSRS.Instance.VerticalDatum);
 
                         ///Get OGR envelope of the data in the layer in the sourceSRS
                         OSGeo.OGR.Envelope envelopeOgr = new OSGeo.OGR.Envelope();
@@ -326,6 +342,9 @@ namespace Heron
                                 OSGeo.OGR.Geometry sub_geomUser;
 
                                 if (geomUser.GetSpatialReference() == null) { geomUser.AssignSpatialReference(sourceSRS); }
+
+                                ///Heights first, while the points are still in the file's coordinate system
+                                heights.Convert(geomUser);
 
                                 ///Transforming each feature is a bottleneck
                                 ///TODO: Look into transforming the datasource instead of each feature
@@ -470,6 +489,13 @@ namespace Heron
 
                         } ///End clipped layer else statement
 
+                        ///Say what the heights are once, after the features, so it can say if some couldn't be converted
+                        if (heights.Source != 0)
+                        {
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} " + heights.Describe(out string heightWarning));
+                            if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
+                        }
+                        heights.Dispose();
                         ogrLayer.Dispose();
 
                     } ///End loop through layers
@@ -627,7 +653,13 @@ namespace Heron
             clipItItem.ToolTipText = "When checked, the vector data is clipped to the boundary input.";
             ToolStripMenuItem pointsOnlyItem = Menu_AppendItem(menu, "Output points only", Menu_PointsOnlyClicked, true, PointsOnly);
             pointsOnlyItem.ToolTipText = "By default, vector geometery is converted to Rhino equivalents.  Uncheck to output only the points associated with the vector geometry.";
+            ToolStripMenuItem srsItem = Menu_AppendItem(menu, "Set Heron SRS to this data's SRS", (s, e) => SetSRS.SetFromData(this, _dataSrs, 0, false), !string.IsNullOrEmpty(_dataSrs));
+            srsItem.ToolTipText = "Sets the Heron SRS, and its vertical datum if the data names one, to those of this component's data, so the other Heron components match it.  " +
+                "Any Set SRS component on the canvas is updated too.";
         }
+
+        ///The coordinate system of the first layer last read, as WKT
+        private string _dataSrs;
         private void Menu_ClippedClicked(object sender, EventArgs e)
         {
             RecordUndoEvent("ClipIt");
@@ -651,7 +683,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("{F7064191-9C68-4EBC-BC60-7F0627F489B0}"); }
+            get { return new Guid("{E8C435E1-058D-421C-AE5B-9F35F03FDAE7}"); }
         }
     }
 }

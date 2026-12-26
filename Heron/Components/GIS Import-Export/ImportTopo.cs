@@ -14,7 +14,8 @@ namespace Heron
 {
     public class ImportTopo : HeronComponent
     {
-        public ImportTopo() : base("Import Topo", "ImportTopo", "Create a topographic mesh from a raster file (IMG, HGT, ASCII, DEM, TIF, etc) clipped to a boundary", "GIS Import | Export")
+        public ImportTopo() : base("Import Topo", "ImportTopo", "Create a topographic mesh from a raster file (IMG, HGT, ASCII, DEM, TIF, etc) clipped to a boundary.  " +
+            "If the file names its vertical datum (as REST Topo's downloads do), the heights are converted to the vertical datum set in Set SRS (EGM2008 by default).", "GIS Import | Export")
         {
 
         }
@@ -23,7 +24,14 @@ namespace Heron
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for vector data", GH_ParamAccess.list);
             pManager.AddTextParameter("Topography Raster File", "topoFile", "Filepath(s) for the raster topography input", GH_ParamAccess.list);
+            pManager.AddTextParameter("Image", "image", "Optional image file(s) to drape on the meshes in the preview and when baked, such as the Image " +
+                "output of Slippy Raster, Cesium Raster or Google Raster.  One per boundary; the last is used for any boundaries after it.", GH_ParamAccess.list);
+            pManager.AddCurveParameter("Image Frame", "imageFrame", "Optional rectangle(s) each image covers, such as the Image Frame output of a raster " +
+                "component.  Without it, the frame a raster component would make for the same boundary is used.  The meshes always get " +
+                "texture coordinates from the frame, so an image lines up when mapped or rendered.", GH_ParamAccess.list);
             pManager[0].Optional = true;
+            pManager[2].Optional = true;
+            pManager[3].Optional = true;
         }
 
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
@@ -41,6 +49,12 @@ namespace Heron
 
             List<string> IMG_files = new List<string>();
             DA.GetDataList<string>(1, IMG_files);
+
+            ///Images to drape, and the frames they cover (see DrapedImage.cs)
+            var images = new List<string>();
+            DA.GetDataList(2, images);
+            var frames = new List<Curve>();
+            DA.GetDataList(3, frames);
 
             if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
@@ -118,6 +132,9 @@ namespace Heron
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: EPSG:" + sr.GetAttrValue("AUTHORITY", 1));
                 }
             }
+            ///Kept for the "Set Heron SRS to this data's SRS" menu item
+            sr.ExportToWkt(out _dataSrs, null);
+
             ///Get HeronSRS
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
@@ -168,6 +185,9 @@ namespace Heron
             GH_Structure<GH_Integer> rCount = new GH_Structure<GH_Integer>();
             GH_Structure<GH_Integer> cCount = new GH_Structure<GH_Integer>();
             GH_Structure<GH_Mesh> tMesh = new GH_Structure<GH_Mesh>();
+
+            ///Heights: from the file's vertical datum, if it names one, to the one set in Set SRS (see VerticalDatums.cs)
+            var heights = new HeightConverter(sr, HeronSRS.Instance.VerticalDatum);
 
             ///Ensure there is a boundary for the for loop when clip is false and no boundaries are input
             if (!clip && boundary.Count == 0) { boundary.Add(dsbox.ToNurbsCurve()); }
@@ -232,9 +252,11 @@ namespace Heron
                 using (Dataset clippedDataset = Gdal.wrapper_GDALTranslate(clippedTopoFile, datasource, new GDALTranslateOptions(translateOptions.ToArray()), null, null))
                 {
                     ///Correct vertical units. Typically, vertical datum is in meters even if horizontal is feet.
+                    ///If the file names its vertical datum, that says the height unit (feet in some US files)
                     var linearUnits = sr.GetLinearUnits();
                     var verticalCorrection = 1.0;
                     if (sr.IsVertical() == 0) { verticalCorrection = 1 / linearUnits; }
+                    else if (sr.IsCompound() == 1) { VerticalDatums.FromSrs(sr, out double heightUnits); verticalCorrection = heightUnits / linearUnits; }
                      
                     Band band = clippedDataset.GetRasterBand(1);
                     width = clippedDataset.RasterXSize;
@@ -257,7 +279,8 @@ namespace Heron
                         {
                             // equivalent to bits[col][row] if bits is 2-dimension array
                             double pixel = bits[col + row * width];
-                            if (pixel < -9998 || Double.IsNaN(pixel) || pixel > 1000000)
+                            bool noData = pixel < -9998 || Double.IsNaN(pixel) || pixel > 1000000;
+                            if (noData)
                             {
                                 if (fillNoData) { pixel = 0; }
                                 else { pixel = -9999; }
@@ -266,6 +289,9 @@ namespace Heron
 
                             double gcol = adfGeoTransform[0] + adfGeoTransform[1] * col + adfGeoTransform[2] * row;
                             double grow = adfGeoTransform[3] + adfGeoTransform[4] * col + adfGeoTransform[5] * row;
+
+                            ///Height in the datum set in Set SRS (no-data stays as it is)
+                            if (heights.Converts && !noData) pixel = heights.Convert(gcol, grow, pixel);
 
                             ///convert to WGS84
                             double[] wgsPT = new double[3] { gcol, grow, pixel };
@@ -332,6 +358,14 @@ namespace Heron
 
                     mesh.Flip(true, true, true);
                     mesh.Compact();
+
+                    ///Texture coordinates from the image frame (given, or the one a raster component makes for this boundary),
+                    ///and the image to drape, if any
+                    var frame = DrapedImage.Frame(frames.Count == 0 ? null : frames[Math.Min(i, frames.Count - 1)], clippingBoundary, out string frameError);
+                    if (frameError != null && (images.Count > 0 || frames.Count > 0)) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, frameError);
+                    string imageWarning = _drape.Add(mesh, frame, images.Count == 0 ? null : images[Math.Min(i, images.Count - 1)]);
+                    if (imageWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, imageWarning);
+
                     tMesh.Append(new GH_Mesh(mesh), path);
 
                     band.Dispose();
@@ -344,6 +378,10 @@ namespace Heron
             /// End clipping boundary loop
             
             datasource.Dispose();
+            ///What the heights are, after converting them, so it can say if some had no grid
+            srcInfo = heights.Describe(out string heightWarning) + Environment.NewLine + srcInfo;
+            if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
+            heights.Dispose();
             ///Clean up
             Gdal.Unlink("/vsimem/combined.tif");
 
@@ -353,6 +391,29 @@ namespace Heron
         }
 
 
+
+        // ---- Draped image: textured preview and bake (only when an Image is given; otherwise Grasshopper's own preview) ----
+        private readonly DrapedImage _drape = new DrapedImage();
+
+        protected override void BeforeSolveInstance()
+        {
+            _drape.Clear();
+            base.BeforeSolveInstance();
+        }
+
+        public override void DrawViewportMeshes(IGH_PreviewArgs args)
+        {
+            if (!_drape.Any) { base.DrawViewportMeshes(args); return; }
+            if (Hidden || Locked) return;
+            _drape.Draw(args);
+        }
+
+        public override void BakeGeometry(Rhino.RhinoDoc doc, Rhino.DocObjects.ObjectAttributes att, List<Guid> obj_ids)
+        {
+            if (!_drape.Any) { base.BakeGeometry(doc, att, obj_ids); return; }
+            if (doc == null || obj_ids == null) return;
+            _drape.Bake(doc, att, obj_ids);
+        }
 
         private bool clip = true;
         private bool fillNoData = false;
@@ -384,7 +445,13 @@ namespace Heron
             item.ToolTipText = "Clip topography with the boundary curve input.  If unchecked, the entire raster topography dataset will be created.";
             ToolStripMenuItem fillItem = Menu_AppendItem(menu, "Fill no-data values with 0", Menu_FillNoDataClicked, true, FillNoData);
             fillItem.ToolTipText = "If there are no-data values in the source data, select Fill no data values with 0 to set those pixels to a 0 height.";
+            ToolStripMenuItem srsItem = Menu_AppendItem(menu, "Set Heron SRS to this data's SRS", (s, e) => SetSRS.SetFromData(this, _dataSrs, 0, false), !string.IsNullOrEmpty(_dataSrs));
+            srsItem.ToolTipText = "Sets the Heron SRS, and its vertical datum if the data names one, to those of this component's data, so the other Heron components match it.  " +
+                "Any Set SRS component on the canvas is updated too.";
         }
+
+        ///The coordinate system of the last file read, as WKT
+        private string _dataSrs;
 
         private void Menu_ClipClicked(object sender, EventArgs e)
         {
@@ -423,7 +490,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("{48DC69A0-DA95-4629-A6F5-A813D87D9187}"); }
+            get { return new Guid("{ECD33DB6-4148-42EF-94D7-C012E8175847}"); }
         }
     }
 }
