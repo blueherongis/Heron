@@ -30,11 +30,16 @@ namespace Heron
         {
             pManager.AddTextParameter("SRS", "SRS", "A string describing the SRS for use with Heron SRS-enabled components.  " +
                 "This can be a well-known SRS such as 'WGS84' " +
-                "or an EPSG code such as 'EPSG:4326 or be in WKT format.", GH_ParamAccess.item);
+                "or an EPSG code such as 'EPSG:4326 or be in WKT format.  " +
+                "To choose the vertical datum Heron gives heights in, add a '+' and its name or EPSG code: 'EPSG:26910+NAVD88' (or '+5703') gives NAVD88 heights (the US heights used by USGS data).  " +
+                "Other countries' vertical datums work too, such as '+AHD' (Australia), '+ODN' (Great Britain) or '+DHHN2016' (Germany), where PROJ has a grid for them.  " +
+                "'+Ellipsoid' (or '+4979') gives heights above the WGS84 ellipsoid, as GPS gives them (no sea level), " +
+                "and no '+' (or '+3855') gives EGM2008 heights (worldwide sea level, the default).  Google 3D Tiles, Cesium Topography, Cesium Point Cloud " +
+                "and Import 3DEP Point Cloud follow this.", GH_ParamAccess.item);
             pManager.AddBooleanParameter("Update", "Update", "Set to true to recompute Heron SRS-enabled components.  " +
                 "Use with a button type boolean toggle only.", GH_ParamAccess.item, false);
             pManager[0].Optional = true;
-            Message = HeronSRS.Instance.SRS;
+            Message = HeronSRS.Instance.Text;
         }
 
         /// <summary>
@@ -56,22 +61,40 @@ namespace Heron
             OSGeo.OGR.Ogr.RegisterAll();
 
 
-            string heronSRSstring = HeronSRS.Instance.SRS;
+            string heronSRSstring = HeronSRS.Instance.Text;
             DA.GetData(0, ref heronSRSstring);
+            ///Say that the SRS was set from another component, as long as the input still holds what it was given
+            if (_setFromNote != null)
+            {
+                if (heronSRSstring == _setFromText) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, _setFromNote);
+                else _setFromNote = _setFromText = null;
+            }
+            ///The text may end with a vertical datum, as in "EPSG:26910+5703": the horizontal part is checked and kept as the SRS,
+            ///and the vertical part only says which heights to give back (see VerticalDatums.cs)
+            HeronSRS.Split(heronSRSstring, out string horizontal, out int vertical);
+            if (!VerticalDatums.IsSupported(vertical))
+            {
+                string given = heronSRSstring.Substring(heronSRSstring.LastIndexOf('+')).Trim();
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, given + " isn't a vertical datum PROJ knows.  Use the name or EPSG code of a vertical datum, such as +NAVD88 or +5703 (US), +AHD or +5711 (Australia) " +
+                    "or +ODN or +5701 (Great Britain), +Ellipsoid or +4979 for heights above the WGS84 ellipsoid, or no '+' for EGM2008 (the default).");
+                return;
+            }
+            ///The same setting written the same way every time, such as "EPSG:26910+5703", to tell whether it changed
+            string normalized = vertical == VerticalDatums.Egm2008 ? horizontal : horizontal + "+" + vertical;
 
             bool update = false;
             DA.GetData(1, ref update);
 
-            if (!String.IsNullOrEmpty(heronSRSstring))
+            if (!String.IsNullOrEmpty(horizontal))
             {
                 OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
-                heronSRS.SetFromUserInput(heronSRSstring);
+                heronSRS.SetFromUserInput(horizontal);
                 heronSRS.ExportToPrettyWkt(out string wkt, 0);
 
                 try
                 {
                     int sourceSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-                    Message = "EPSG:" + sourceSRSInt;
+                    Message = "EPSG:" + sourceSRSInt + (vertical == VerticalDatums.Egm2008 ? "" : " + " + VerticalDatums.Name(vertical));
                 }
                 catch
                 {
@@ -85,7 +108,7 @@ namespace Heron
 
                 else
                 {
-                    if (string.Equals(HeronSRS.Instance.SRS, heronSRSstring))
+                    if (string.Equals(HeronSRS.Instance.Text, normalized))
                     {
                         ///This location of update allows for only the button type of boolean toggle
                         ///https://discourse.mcneel.com/t/recompute-button/82094/8
@@ -97,7 +120,8 @@ namespace Heron
                         return;
                     }
                     
-                    HeronSRS.Instance.SRS = heronSRSstring;
+                    HeronSRS.Instance.SRS = horizontal;
+                    HeronSRS.Instance.VerticalDatum = vertical;
                     // A new SRS with Update on: recompute the components that use the SRS straight away, so they don't
                     // keep results made with the old one.
                     if (update) this.OnPingDocument().ScheduleSolution(500, UpdateHeronComponents);
@@ -110,6 +134,82 @@ namespace Heron
             }
 
 
+        }
+
+        /// <summary>
+        /// A note saying the SRS was set from another component's right-click menu, shown as a remark while the SRS input still
+        /// holds the text it was given (SetFromText).  Saved with the definition.
+        /// </summary>
+        private string _setFromNote, _setFromText;
+
+        public override bool Write(GH_IO.Serialization.GH_IWriter writer)
+        {
+            if (_setFromNote != null) { writer.SetString("SetFromNote", _setFromNote); writer.SetString("SetFromText", _setFromText); }
+            return base.Write(writer);
+        }
+
+        public override bool Read(GH_IO.Serialization.GH_IReader reader)
+        {
+            if (reader.ItemExists("SetFromNote")) { _setFromNote = reader.GetString("SetFromNote"); _setFromText = reader.GetString("SetFromText"); }
+            return base.Read(reader);
+        }
+
+        /// <summary>
+        /// Sets the Heron SRS from a component's data, for the "Set Heron SRS to this data's SRS" item in its right-click menu.
+        /// srsWkt is the data's coordinate system; its vertical datum is used too if it names one (otherwise the current one is
+        /// kept).  With verticalOnly, only the vertical datum changes.  Every Set SRS component on the canvas is given the new
+        /// text, with any wire into its SRS input disconnected (it would put the old SRS back), and a note saying why.
+        /// </summary>
+        internal static void SetFromData(GH_Component source, string srsWkt, int vertical, bool verticalOnly)
+        {
+            string horizontal = HeronSRS.Instance.SRS;
+            if (!verticalOnly)
+            {
+                if (!GdalConfiguration.Configure(source)) return;
+                using (var srs = new OSGeo.OSR.SpatialReference(""))
+                {
+                    if (string.IsNullOrEmpty(srsWkt) || srs.SetFromUserInput(srsWkt) != 0)
+                    {
+                        System.Windows.Forms.MessageBox.Show("This component's data has no spatial reference system to set the Heron SRS from.", "Heron");
+                        return;
+                    }
+                    int fromFile = VerticalDatums.FromSrs(srs, out _);
+                    if (fromFile != 0) vertical = fromFile;
+                    ///The horizontal part on its own: without the vertical datum, and EPSG:4979 (3D) becomes EPSG:4326
+                    if (srs.IsCompound() == 1) srs.StripVertical();
+                    if (srs.GetAuthorityCode(null) == "4979") srs.ImportFromEPSG(4326);
+                    string code = srs.GetAuthorityCode(null);
+                    if (srs.GetAuthorityName(null) == "EPSG" && !string.IsNullOrEmpty(code)) horizontal = "EPSG:" + code;
+                    else { srs.ExportToWkt(out string wkt, null); horizontal = wkt; }
+                }
+            }
+            if (vertical == 0) vertical = HeronSRS.Instance.VerticalDatum;
+            string text = vertical == VerticalDatums.Egm2008 ? horizontal : horizontal + "+" + VerticalDatums.ShortName(vertical);
+
+            HeronSRS.Instance.SRS = horizontal;
+            HeronSRS.Instance.VerticalDatum = vertical;
+            var doc = source.OnPingDocument();
+            if (doc == null) return;
+            foreach (var setter in doc.Objects.OfType<SetSRS>())
+            {
+                var input = setter.Params.Input[0];
+                input.RecordUndoEvent("Set SRS from " + source.NickName);
+                bool wired = input.SourceCount > 0;
+                input.RemoveAllSources();
+                input.ClearData();
+                if (input is Grasshopper.Kernel.Parameters.Param_String strings)
+                {
+                    strings.PersistentData.Clear();
+                    strings.PersistentData.Append(new Grasshopper.Kernel.Types.GH_String(text));
+                }
+                setter._setFromText = text;
+                setter._setFromNote = "The SRS was set to " + text + " from the right-click menu of " + source.Name + "." +
+                    (wired ? "  The wire into SRS was disconnected so it doesn't set the SRS back." : "");
+                setter.ExpireSolution(false);
+            }
+            Rhino.RhinoApp.WriteLine("Heron SRS set to " + text + " from " + source.Name + ".");
+            ///Recompute everything that uses the SRS, the component itself included
+            doc.ScheduleSolution(5, ExpireSrsComponents);
         }
 
         /// <summary>

@@ -142,12 +142,60 @@ namespace Heron
             // cert.pem comes with macOS
             Gdal.SetConfigOption("GDAL_CURL_CA_BUNDLE", IsWindows ? Path.Combine(gdalPath, "curl-ca-bundle.crt") : "/etc/ssl/cert.pem");
 
+            // PROJ downloads grid pieces with its own copy of curl, and doesn't read GDAL's option above.  On Windows that curl
+            // uses OpenSSL, which has no certificates of its own, so without this every download from cdn.proj.org fails and
+            // heights can't be converted (see VerticalDatums.cs).
+            string caBundle = Path.Combine(gdalPath, "curl-ca-bundle.crt");
+            if (IsWindows && File.Exists(caBundle)) PointProjAtCertificates(projSharePath, caBundle);
+
             ///Custom configuration options
             Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
             ///To be backwards compatible with the way Heron uses coordinate order
             Gdal.SetConfigOption("OSR_DEFAULT_AXIS_MAPPING_STRATEGY", "TRADITIONAL_GIS_ORDER"); //or use AUTHORITY_COMPLIANT
             Gdal.SetConfigOption("SHAPE_RESTORE_SHX", "YES");
         }
+
+        /// <summary>
+        /// Tells PROJ where Heron's list of trusted certificates is, two ways.  PROJ reads proj.ini in Heron's gdal\share folder
+        /// (Heron's own copy, which other plugins don't use), so ca_bundle_path is filled in there and network turned on.  PROJ
+        /// also reads the PROJ_CURL_CA_BUNDLE environment variable, but through the C runtime's own copy of the environment,
+        /// which .NET's Environment.SetEnvironmentVariable doesn't change; _putenv_s does.  Each step may fail (a read-only
+        /// folder, a different C runtime) without stopping the other.
+        /// </summary>
+        private static void PointProjAtCertificates(string projSharePath, string caBundle)
+        {
+            try
+            {
+                string ini = Path.Combine(projSharePath, "proj.ini");
+                if (File.Exists(ini))
+                {
+                    var lines = File.ReadAllLines(ini);
+                    bool changed = false;
+                    for (int i = 0; i < lines.Length; i++)
+                    {
+                        string t = lines[i].TrimStart();
+                        // The commented example line, or a line Heron wrote before for a different folder
+                        if (t.StartsWith("; ca_bundle_path") || (t.StartsWith("ca_bundle_path") && !t.EndsWith(caBundle)))
+                        { lines[i] = "ca_bundle_path = " + caBundle; changed = true; }
+                        else if (t.StartsWith("network") && t.Contains("off")) { lines[i] = "network = on"; changed = true; }
+                    }
+                    if (changed) File.WriteAllLines(ini, lines);
+                }
+            }
+            catch (Exception) { }
+            try
+            {
+                if (string.IsNullOrEmpty(Environment.GetEnvironmentVariable("PROJ_CURL_CA_BUNDLE")))
+                {
+                    Environment.SetEnvironmentVariable("PROJ_CURL_CA_BUNDLE", caBundle);
+                    _putenv_s("PROJ_CURL_CA_BUNDLE", caBundle);
+                }
+            }
+            catch (Exception) { }
+        }
+
+        [DllImport("ucrtbase.dll", CharSet = CharSet.Ansi, CallingConvention = CallingConvention.Cdecl)]
+        private static extern int _putenv_s(string name, string value);
 
         /// <summary>
         /// Loads GDAL and its dependencies by full path, so that Heron's copies are used rather than ones found on the search path.
@@ -282,6 +330,9 @@ namespace Heron
             // Register drivers
             Gdal.AllRegister();
             Ogr.RegisterAll();
+            // Let PROJ download the pieces of grids it needs (such as the EGM2008 and GEOID18 height grids) from its official
+            // server, cdn.proj.org, and keep them in its cache, instead of Heron shipping whole grids.  See VerticalDatums.cs.
+            try { OSGeo.OSR.Osr.SetPROJEnableNetwork(true); } catch (Exception) { }
             _configured = true;
 
             PrintDriversGdal();

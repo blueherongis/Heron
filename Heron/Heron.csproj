@@ -290,20 +290,11 @@
 		<Copy SourceFiles="@(MacProjSupport)" DestinationFolder="$(OutputPath)gdal/share" SkipUnchangedFiles="true" />
 	</Target>
 
-	<!-- Ensure availability of Geoid file-->
-	<Target Name="DownloadGeoidFile" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
-		<!-- Define the source URL as a property. This avoids large gtx files being checked into source control -->
-		<PropertyGroup>
-			<GeoidUrl>https://github.com/OSGeo/proj-datumgrid/raw/refs/heads/master/world/egm08_25.gtx</GeoidUrl>
-			<TargetGtxPath>$(OutputPath)gdal\share\egm08_25.gtx</TargetGtxPath>
-		</PropertyGroup>
-		<!-- Ensure the directory exists first -->
-		<MakeDir Directories="$(OutputPath)gdal\share" Condition="!Exists('$(OutputPath)gdal\share')" />
-		<!-- Use a condition to check for file existence -->
-		<Exec Command="powershell -Command &quot;Invoke-WebRequest -Uri '$(GeoidUrl)' -OutFile '$(TargetGtxPath)'&quot;" Condition="!Exists('$(TargetGtxPath)') And '$(OS)' == 'Windows_NT'" />
-		<Exec Command="curl -fL -o &quot;$(TargetGtxPath)&quot; &quot;$(GeoidUrl)&quot;" Condition="!Exists('$(TargetGtxPath)') And '$(OS)' != 'Windows_NT'" />
+	<!-- The EGM2008 geoid grid (egm08_25.gtx, 149 MB) is no longer shipped: PROJ downloads the pieces it needs from cdn.proj.org
+	     (see VerticalDatums.cs). Remove a copy left in the output by older builds, so it isn't packaged. -->
+	<Target Name="RemoveOldGeoidFile" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
+		<Delete Files="$(OutputPath)gdal\share\egm08_25.gtx" />
 	</Target>
-	<!-- End ensure availability of Geoid file-->
 
 	<!-- Remove ogr_MSSQLSpatial.dll after build since it requires ODBC Driver 18 for SQL Server -->
 	<Target Name="RemoveMSSQLSpatialPlugin" AfterTargets="Build">
