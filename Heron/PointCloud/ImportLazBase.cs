@@ -103,7 +103,7 @@ namespace Heron
         }
 
         /// <summary>How file coordinates become model coordinates: a reprojection to HeronSRS, then the EarthAnchorPoint's transform.</summary>
-        private sealed class Placement
+        internal sealed class Placement
         {
             public string FileSrs;
             public string HeronSrs;
