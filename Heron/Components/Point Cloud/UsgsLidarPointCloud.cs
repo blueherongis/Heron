@@ -1,4 +1,4 @@
-// USGS 3DEP Point Cloud component: lidar from the U.S. Geological Survey's 3D Elevation Program within a boundary, as a
+// Import 3DEP Point Cloud component: lidar from the U.S. Geological Survey's 3D Elevation Program within a boundary, as a
 // point cloud placed with HeronSRS and the EarthAnchorPoint. Free, with no key; covers the United States.
 // The work (finding the dataset, picking the nodes, downloading and reading them) is in PointCloud/UsgsLidar.cs. This file
 // reads the inputs, runs that work in the background, one job per boundary (see BackgroundJobs.cs), and sets the outputs.
@@ -21,10 +21,12 @@ namespace Heron
     public class UsgsLidarPointCloud : HeronComponent, IUsesHeronSrs
     {
         public UsgsLidarPointCloud()
-          : base("USGS 3DEP Point Cloud", "3DEPPointCloud",
+          : base("Import 3DEP Point Cloud", "Import3DEP",
                  "Download USGS 3D Elevation Program (3DEP) lidar within a boundary, as a point cloud with its classification, intensity " +
                  "and (where the survey has it) color, placed with HeronSRS and the EarthAnchorPoint.  The newest survey over the boundary is used " +
-                 "unless you pick one.  Points appear as they load, coarse first.  Free, with no key; covers the United States.",
+                 "unless you pick one.  Points appear as they load, coarse first.  Free, with no key; covers the United States.  " +
+                 "USGS serves the points labelled as WGS84, but they are really in NAD83, the US datum, which is 1-2 m from WGS84.  " +
+                 "To line them up with Google 3D Tiles, set Set SRS to a NAD83 system (such as EPSG:26910 in San Francisco).",
                  "Point Cloud")
         {
             _jobs = new BackgroundJobs<UsgsLidarResult>(this);
@@ -33,6 +35,15 @@ namespace Heron
         public override Guid ComponentGuid => new Guid("9711c734-c01e-42a1-8f85-40363aa4b715");
         public override GH_Exposure Exposure => GH_Exposure.primary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+
+        protected override void AppendAdditionalComponentMenuItems(System.Windows.Forms.ToolStripDropDown menu)
+        {
+            base.AppendAdditionalComponentMenuItems(menu);
+            ///3DEP heights are NAVD88.  Its horizontal SRS (Web Mercator) isn't one to model in, so only the vertical datum is set.
+            var item = Menu_AppendItem(menu, "Set Heron vertical datum to this data's (NAVD88)", (s, e) => SetSRS.SetFromData(this, null, VerticalDatums.Navd88, true));
+            item.ToolTipText = "Sets the vertical datum in the Heron SRS to NAVD88, the US heights 3DEP lidar is surveyed in, keeping the horizontal SRS, so the other Heron components match it.  " +
+                "Any Set SRS component on the canvas is updated too.";
+        }
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {
@@ -152,7 +163,7 @@ namespace Heron
             }
 
             // Everything that changes the result.
-            string key = string.Join("|", level, (dataset ?? "").Trim(), string.Join(",", classes), keepData, folder, heronSrs.GetHashCode(),
+            string key = string.Join("|", level, (dataset ?? "").Trim(), string.Join(",", classes), keepData, folder, heronSrs.GetHashCode(), HeronSRS.Instance.VerticalDatum,
                 string.Join(",", toModel.ToFloatArray(true)), string.Join(";", outline.Select(pt => F(pt.X) + "," + F(pt.Y))));
             _usedKeys.Add(key);
             if (!_live.TryGetValue(key, out var live)) _live[key] = live = new Live();
@@ -162,6 +173,7 @@ namespace Heron
                 Dataset = dataset, West = wgs.minLon, South = wgs.minLat, East = wgs.maxLon, North = wgs.maxLat,
                 Ring = outline.SelectMany(pt => new[] { pt.X, pt.Y }).ToArray(),
                 MaxLevel = level, KeepClass = keepClass, KeepData = keepData, CacheFolder = folder, HeronSrs = heronSrs, ToModel = toModel,
+                VerticalDatum = HeronSRS.Instance.VerticalDatum,
                 // Each node's points, as soon as they are read: kept for the preview (the job's progress messages redraw it).
                 NodeRead = pc => { lock (live) { live.Parts.Add(pc); live.Box.Union(pc.GetBoundingBox(false)); } RedrawSoon(); }
             };
@@ -180,6 +192,7 @@ namespace Heron
             DA.SetDataList(0, result.Info);
             DA.SetDataList(3, result.Datasets);
             DA.SetData(4, UsgsLidar.Attribution);
+            if (result.HeightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, result.HeightWarning);
             if (result.Error != null) { _anyError = true; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, result.Error); return; }
             if (result.Cloud.Count == 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "No points were found inside the boundary.  Check the classes, or try another dataset.");
             // Handed out as it is, without a copy (as Import LAZ does): copying tens of millions of points, and their LAS data,

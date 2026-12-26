@@ -23,7 +23,7 @@ namespace Heron
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
-            get { return GH_Exposure.secondary; }
+            get { return GH_Exposure.quarternary; }
         }
 
         /// <summary>

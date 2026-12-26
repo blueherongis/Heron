@@ -301,7 +301,7 @@ namespace Heron
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
-            get { return GH_Exposure.quarternary; }
+            get { return GH_Exposure.secondary; }
         }
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
@@ -1527,6 +1527,9 @@ namespace Heron
                     pipe.Lod, _lastJobLod < 0 ? "none" : _lastJobLod.ToString(), sameLod));
                 _lastJobLod = pipe.Lod;
             }
+            // What the heights are (EGM2008, or NAVD88 from Set SRS)
+            info.Add(VerticalDatums.Describe(out string heightWarning));
+            if (heightWarning != null) { info.Add("Warning: " + heightWarning); AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning); }
             if (TileMemoryCache.Invalidations > 0) info.Add(string.Format("Memory cache cleared {0} time(s) because the geolocation (EarthAnchorPoint/units/SRS) changed.", TileMemoryCache.Invalidations));
             if (pipe != null)
                 info.Add(string.Format("GLB reader: SharpGLTF {0} tiles ({1} ms on download threads), Rhino importer fallback: {2}{3}; UI material setup {4} ms",
@@ -1720,6 +1723,9 @@ namespace Heron
             }
             
             Message = $"Complete: {meshCount} meshes (cached)"; info.Add($"Loaded {meshCount} meshes from cache.");
+            // What the heights are (EGM2008, or another datum from Set SRS)
+            info.Add(VerticalDatums.Describe(out string heightWarning));
+            if (heightWarning != null) { info.Add("Warning: " + heightWarning); AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning); }
             System.Threading.Thread.Sleep(60); Grasshopper.Instances.RedrawCanvas();
             SetOutputs(da, info, outs, attribution);
         }

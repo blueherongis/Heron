@@ -32,7 +32,7 @@ namespace Heron
         protected Cesium3DTilesAoi(string name, string nickname, string description) : base(name, nickname, description) { }
 
         public override Guid ComponentGuid => new Guid("d32ff72d-49e3-4b40-9410-00fff13b74e5");
-        public override GH_Exposure Exposure => GH_Exposure.quinary;
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 
         // Inputs: 0 Boundary, 1 LOD, 2 Asset ID, 3 Cache Folder, 4 Token, 5 Run

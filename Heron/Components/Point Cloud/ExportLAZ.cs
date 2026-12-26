@@ -150,6 +150,19 @@ namespace Heron.Components.GIS_Import_Export
                         if (zScale != 1) for (int i = 0; i < z.Length; i++) z[i] *= zScale;
                     }
                 }
+                ///Heights back to the file's vertical datum, if Import LAZ converted them to the one set in Set SRS (see VerticalDatums.cs)
+                int importDatum = fileData.GetInteger("VerticalDatum", 0);
+                if (importDatum != 0 && locations.Length > 0)
+                {
+                    using (var to = new OSGeo.OSR.SpatialReference(""))
+                    {
+                        to.SetFromUserInput(targetSrs);
+                        int fileDatum = VerticalDatums.FromSrs(to, out double units);
+                        if (fileDatum != 0)
+                            using (var heights = new HeightConverter(to, importDatum, units, fileDatum))
+                                heights.Convert(x, y, z, locations.Length);
+                    }
+                }
                 for (int i = 0; i < locations.Length; i++) locations[i] = new Point3d(x[i], y[i], z[i]);
                 newCoordinates = !string.IsNullOrEmpty(pcSrsWkt);
                 if (string.IsNullOrEmpty(pcSrsWkt)) pcSrsWkt = ImportLazBase.SrsToWkt(fileSrs) ?? "";
