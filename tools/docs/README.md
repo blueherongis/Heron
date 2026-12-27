@@ -20,3 +20,5 @@ current build of Heron:
 3. Preview the site, then commit the changes.
 
 **Add your own text to a component's page** in `docs/_data/notes/<component>.md`, such as `decimate-topography.md`.
+
+**Writing a page or tutorial?** Follow the [style guide](STYLE.md).
