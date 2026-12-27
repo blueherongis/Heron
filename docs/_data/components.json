@@ -2743,7 +2743,7 @@
     {
      "name": "Text Size",
      "nickname": "size",
-     "description": "Height of the credit text in the viewport, in pixels.",
+     "description": "Height of the credit text in the viewport, in pixels.  The logos grow and shrink with it.  In a layout it is the size on paper instead, on screen and in prints: 12 is like 9 point text.  At 12, the default, each logo has the size its service recommends or uses.  Google asks for its logo to be 16 to 19 pixels high, which is a text size of 11 or 12.",
      "type": "Integer",
      "access": "item",
      "optional": false,
@@ -2794,7 +2794,7 @@
     {
      "name": "Logo Images",
      "nickname": "logoImages",
-     "description": "Each logo as an image with a transparent background, in the order of Logos: the official Google Maps, Cesium ion and Microsoft Bing logos.  Mapbox's is a stand-in with its name.",
+     "description": "Each logo as an image with a transparent background, in the order of Logos: the official Google Maps, Cesium ion, Microsoft Bing and Mapbox logos.  Mapbox's is white for satellite images or a dark box color, and black otherwise.",
      "type": "Generic Data",
      "access": "list",
      "optional": false,
