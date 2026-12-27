@@ -5,14 +5,14 @@ Topography meshes are often much heavier than a model needs. In this tutorial yo
 gets lighter with distance.
 
 ![The Matterhorn as a mesh. As Max Tolerance rises from 1 to 60 m, the triangles away from the summit get larger, while the
-summit inside the red square keeps every point](../assets/tutorials/decimate-topography.gif)
+summit inside the red square keeps every point](../assets/tutorials/decimate-topography.webp){ .canvas }
 
 [Download the Grasshopper file](decimate-topography.gh){ .md-button .md-button--primary download="decimate-topography.gh" }
 
 It uses free data from AWS, so you don't need an account or a key.
 
 [![The Grasshopper definition, in three groups: Location, Topography and
-Decimate](../assets/tutorials/decimate-topography-definition.png)](../assets/tutorials/decimate-topography-definition.png)
+Decimate](../assets/tutorials/decimate-topography-definition.png){ .canvas }](../assets/tutorials/decimate-topography-definition-large.png)
 
 <small>Click the picture to enlarge it.</small>
 

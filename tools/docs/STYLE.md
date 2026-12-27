@@ -10,20 +10,19 @@ copy.
 |---|---|---|
 | **Heron blue**, in the logo | `#0084B4` | `docs/assets/heron-icon.png` |
 | **Icon blues**, in the component icons | about `#30C0F0` to `#90D8F0` | the add-in's icons |
-| Site header | `#546D78` (the theme's *blue grey*) | `primary` in `mkdocs.yml` |
-| Links in dark mode | `#5E8BDE` | comes with the theme's *blue grey* |
-| Links in light mode | `#4051B5` | the theme's own |
-| Links under the mouse | `#0091EB` (the theme's *light blue*) | `accent` in `mkdocs.yml` |
-| Behind component pictures and definitions | `#E9E9E4` | `docs/assets/heron.css`; drawn into the definition pictures |
-| Groups in Grasshopper | `#78A0BE`, alpha 60 | each example file |
+| Site header and buttons | `#00658A`, a darker Heron blue | `docs/assets/heron.css` |
+| Links in dark mode | `#5CC4EC` | `docs/assets/heron.css` |
+| Links in light mode | `#00719A` | `docs/assets/heron.css` |
+| Links under the mouse | `#0084B4`, or `#90D8F0` in dark mode | `docs/assets/heron.css` |
+| Canvas behind animations and pictures of Grasshopper | `#F1F1EC`, or `#8C9BA3` in dark mode | `docs/assets/heron.css` |
+| Groups in Grasshopper | `#0084B4`, alpha 50 | each example file |
 | Note panels in Grasshopper | `#FAEBB4` | each example file |
 | Input panels in Grasshopper | white | each example file |
-| Mesh edges in GIFs | `#788A96` | drawn into the GIF |
-| The thing to look at in a GIF | red, `#D71919` | drawn into the GIF |
-| Caption bar in GIFs | `#263238`, white text | drawn into the GIF |
+| Mesh edges in animations | `#467D94` | drawn into the animation |
+| The thing to look at in an animation | red, `#FF0000` | drawn into the animation |
+| Caption bar in animations | `#00384E`, white text | drawn into the animation |
 
-**To decide:** the bright icon blues may clash with the grayer blues of the header, links and groups. One way to settle it
-is to build the site's colors from Heron blue.
+The blues are all shades of Heron blue, so they go with the logo and the icons. Pick any new blue the same way.
 
 ## Writing
 
@@ -41,7 +40,7 @@ About one or two screens long, in this order:
 
 1. A title that says what you will do, such as *Lighten a topography mesh*.
 2. Two sentences: the problem, and what you will make.
-3. The GIF.
+3. The animation.
 4. The download button, then whether an account or key is needed.
 5. A picture of the whole definition, which opens larger when clicked.
 6. Numbered steps, matching the numbered groups in the file.
@@ -60,12 +59,22 @@ About one or two screens long, in this order:
 - No keys or tokens, no paths from your own computer, and free data where possible.
 - State the Rhino units the file needs, in the first note and on the page.
 
-## Pictures and GIFs
+## Pictures and animations
 
-- **GIFs** are 960 × 600 pixels: a 960 × 540 picture with a 60 pixel caption bar *below* it, never over it.
+- **Animations** are animated WebP files, which work like GIFs in every current browser. A GIF pixel is either fully
+  transparent or not at all, so its edges look jagged. WebP edges are smooth, and it has full color.
+- They are 1600 x 1000 pixels: a 1600 x 900 picture with a 100 pixel caption bar *below* it, never over it. That is about
+  twice the size they show at, so lines stay sharp.
+- Capture the frames from Rhino at 4800 x 2700 with a transparent background and scaled lines, then shrink them. That
+  smooths the mesh edges.
+- The background is transparent, and the `.canvas` style puts the same canvas color behind it as the Grasshopper pictures.
+  Check it in light and dark mode.
 - Everything shown fits inside the picture, with a margin of about 7%. The view doesn't move between frames.
 - The caption gives the setting on the left and the result on the right.
 - About 0.9 s per frame, longer on the first and last. Keep the file under about 2 MB.
-- Show one idea per GIF, with Grasshopper's own red preview turned off.
-- **Definition pictures** are drawn by Grasshopper at 1.5 times size. **Component pictures** come from the export script.
+- Show one idea per animation, with Grasshopper's own red preview turned off.
+- **Definition pictures** have a transparent background and the `.canvas` style, because black wires would disappear on a
+  dark page. Clicking one opens a larger copy with a solid background.
+- **Component pictures** come from the export script, and get the same canvas color.
+- Pictures and buttons have the same rounded corners, set once as `--heron-radius` in `docs/assets/heron.css`.
 - Every picture has alt text that says what it shows.

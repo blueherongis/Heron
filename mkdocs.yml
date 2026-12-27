@@ -22,13 +22,13 @@ theme:
   palette:
     - media: "(prefers-color-scheme: light)"
       scheme: default
-      primary: blue grey
-      accent: light blue
+      primary: custom   # set in docs/assets/heron.css
+      accent: custom
       toggle: {icon: material/weather-night, name: Dark mode}
     - media: "(prefers-color-scheme: dark)"
       scheme: slate
-      primary: blue grey
-      accent: light blue
+      primary: custom   # set in docs/assets/heron.css
+      accent: custom
       toggle: {icon: material/weather-sunny, name: Light mode}
 
 extra_css: [assets/heron.css]
