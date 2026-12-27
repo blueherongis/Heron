@@ -338,8 +338,26 @@ namespace Heron
                             using var toHeronSRS = new SharedTransform(heronSRS);
 
                             int m = 0;
+                            int noGeometry = 0;
                             while ((feat = clipped_layer.GetNextFeature()) != null)
                             {
+                                ///A feature can have attributes but no geometry (issue #52).  Keep its attributes,
+                                ///leave its branch in Feature Geometry empty so the branches still line up, and count it
+                                if (feat.GetGeometryRef() == null)
+                                {
+                                    var emptyPath = layerPath.AppendElement(m);
+                                    featureGoo.EnsurePath(emptyPath);
+                                    for (int iField = 0; iField < feat.GetFieldCount(); iField++)
+                                    {
+                                        if (feat.IsFieldSet(iField)) fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), emptyPath);
+                                        else fieldValues.Append(new GH_String("null"), emptyPath);
+                                    }
+                                    noGeometry++;
+                                    m++;
+                                    feat.Dispose();
+                                    continue;
+                                }
+
                                 OSGeo.OGR.Geometry geomUser = feat.GetGeometryRef().Clone();
                                 OSGeo.OGR.Geometry sub_geomUser;
 
@@ -488,6 +506,12 @@ namespace Heron
                                 geomUser.Dispose();
                                 feat.Dispose();
                             } ///End while loop through features
+
+                            if (noGeometry > 0)
+                            {
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} has {noGeometry} feature" + (noGeometry == 1 ? "" : "s") +
+                                    " with no geometry. Their attributes are in Values, and their branches in Feature Geometry are empty.");
+                            }
 
                         } ///End clipped layer else statement
 
