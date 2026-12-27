@@ -12,7 +12,7 @@ description: >
   
   Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+, including Rhino 9.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
   
-  This release adds Cesium ion components for 3D Tiles, topography and imagery, a Google Raster component, a Point Cloud panel for LAS and LAZ files with LAStools for Windows and Mac, a Google Street View panorama component and an Attribution component that shows each service's credits and logo in the viewport.  Slippy Raster is rebuilt to work like Google Raster.  All of Heron's downloads are now kept in one HeronCache folder.
+  This release adds Cesium ion components for 3D Tiles, topography, imagery and point clouds, a Google Raster component, a Point Cloud panel for LAS and LAZ files with LAStools for Windows and Mac, USGS 3DEP lidar, free AWS topography, a new Decimate Topography, a Google Street View panorama component and an Attribution component that shows each service's credits and logo in the viewport.  Heights now follow a vertical datum set in Set SRS (EGM2008 by default), so data from different sources lines up.  Slippy Raster and Mapbox Raster are rebuilt to work like Google Raster, and images can be draped on topography.  All of Heron's downloads are now kept in one HeronCache folder.
   
 
   Added components
@@ -41,6 +41,14 @@ description: >
 
   -Attribution: shows the credits from Heron's map and 3D components in a corner of the viewport, with the Google Maps, Cesium ion and Microsoft Bing logos where they are required.  A credit that only repeats a logo's name is shown as the logo alone.  Set the corner, text size and box color.  Right-click > Gather Attribution outputs wires every attribution output in the definition to it in one step.
 
+  -Cesium Point Cloud: downloads the points of a Cesium ion point cloud asset, such as the Melbourne Point Cloud or your own uploaded LAS or LAZ files, within a boundary as a colored point cloud placed with the EarthAnchorPoint.  Choose how many levels of detail to load.  Requires a Cesium ion token.
+
+  -Import 3DEP Point Cloud: downloads USGS 3D Elevation Program lidar within a boundary as a point cloud with classification and intensity.  The newest survey over the boundary is used unless you pick one.  Points appear as they load, coarse first, and Keep LAS Data works with Color Point Cloud and Export LAZ.  Free, with no key; covers the United States.
+
+  -AWS Topography: mesh topography from the free Terrain Tiles on AWS (open data, no key): USGS 3DEP in the US, SRTM and national data elsewhere, downloaded in the background.  Heights are converted from each tile's own vertical datum, and an image can be draped on it.
+
+  -Decimate Topography: makes a lighter copy of a topography mesh.  Every point inside the Keep Regions (curves or points) is kept as it is; away from them the detail fades over a Falloff Distance, from Tolerance to Max Tolerance, shaped by an optional Falloff Curve.  Ridges, banks and breaks of slope are kept first (greedy insertion), so flat ground gets large triangles.  Keep Outline keeps the mesh's edges whole, texture coordinates and vertex colors carry over, and an image can be draped on the result.  It runs in the background, with an optional progress preview; 2.5 million points take about 5 to 10 s.  Replaces Decimate Topography From Point, which is deprecated and hidden.
+
   -Google Street View Panorama: downloads the Street View panorama nearest a point as one 360 degree image, with a textured, adjustable-transparency sphere around the camera for preview and bake.  Step along the street with the neighboring panorama IDs.
   
 
@@ -52,11 +60,21 @@ description: >
 
   -Google 3D Tiles AOI, POI, AOI Async and POI Async: the Google Logo output is removed (the Attribution component shows the logo).  The old versions are deprecated and hidden; existing definitions still open.
 
+  -Mapbox Raster: rebuilt on the same base as Slippy Raster: downloads in the background, warps the image into HeronSRS cut to each boundary, and picks its style from a Service input.  The old version is deprecated and hidden.
+
+  -Mapbox Topography: downloads in the background, follows the vertical datum and can drape an image.  The old version is deprecated and hidden.
+
+  -Import Topo: converts heights to the vertical datum and can drape an image.  REST Topo writes the service's vertical datum into its files and gains an Attribution output.  Import Vector and Import Vector Lite convert heights and match boundaries to file paths branch by branch.  The old versions are deprecated and hidden.
+
+  -GIS API tab: regrouped into Slippy, Google, Cesium, Mapbox, Yelp and AWS, and Attribution.
+
   -Import LAZ (old): deprecated and hidden.  Existing definitions still open.
 
   -Google 3D Tiles AOI Async and POI Async: take a list or tree of boundaries.  One job loads them all, tiles the boundaries share are downloaded once, and each boundary's meshes go to its own branch.  A single boundary works as before.
 
   -Cache folders: all of Heron's downloads (tiles, rasters, 3D tiles, Street View images, point clouds) are kept in one HeronCache folder in the system temp folder, with a subfolder for each service.  A folder given as input becomes the parent of those subfolders.
+
+  -Set SRS: add a '+' and a vertical datum to choose the heights Heron gives: 'EPSG:26910+NAVD88' for US heights, '+AHD', '+ODN' and others elsewhere, '+Ellipsoid' for GPS heights, and no '+' for EGM2008 (worldwide sea level, the default).  Google 3D Tiles, Cesium, Mapbox and AWS Topography, REST Topo, Import Topo, Import Vector, Import LAZ and Import 3DEP Point Cloud follow it, and Export LAZ converts heights back to the file's datum.  The height grids are not shipped with Heron: PROJ downloads only the pieces a place needs the first time, and keeps them.  Google 3D Tiles also follow the horizontal datum (NAD83 in the US), so they line up with USGS data.
 
   -Set SRS: with Update on, changing the SRS recomputes the components that use it straight away, including the new Cesium and Google components.
   
@@ -68,6 +86,10 @@ description: >
   -Windows: GDAL's libraries are loaded without changing Rhino's DLL search path.  If another plugin has already loaded a conflicting copy, the error names it and suggests loading Heron first.
 
   -Heron no longer stops when a Grasshopper library folder listed in the developer settings has been removed.
+
+  -Mac: background work (topography, point clouds, 3D tiles, decimation) no longer slows down 7 to 25 times when macOS App Nap throttles Rhino.
+
+  -Large point clouds are built in pieces of a million points, so tens of millions of points no longer pause Rhino while memory is found.
 
   -All web requests share one connection pool, and the build is free of compiler warnings.
 
