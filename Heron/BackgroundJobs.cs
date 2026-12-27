@@ -56,6 +56,8 @@ namespace Heron
                 Task.Run(() =>
                 {
                     T res;
+                    // While the job runs, macOS is told Rhino is busy, so App Nap doesn't slow it when Rhino isn't in front
+                    using var busy = new MacActivity("Heron is working in the background");
                     try
                     {
                         res = work(ct, s =>
