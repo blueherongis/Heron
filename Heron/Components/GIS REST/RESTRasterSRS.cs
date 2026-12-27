@@ -120,8 +120,12 @@ namespace Heron
                 imageBox.Transform(heronToUserSRSTransform);
 
                 double proportion = imageBox.Diagonal.X / imageBox.Diagonal.Y;
-                if (proportion > 1) { size = "&size=" + Res + "%2C" + Res / proportion; }
-                else { size = "&size=" + Res * proportion + "%2C" + Res; }
+                double askedWidth = proportion > 1 ? Res : Res * proportion;
+                double askedHeight = proportion > 1 ? Res / proportion : Res;
+                double width = askedWidth, height = askedHeight;
+
+                string limitReason = null;
+                size = "&size=" + width + "%2C" + height;
 
                 ///Make sure to have a rect for output
                 Rectangle3d rect = new Rectangle3d();
@@ -147,17 +151,68 @@ namespace Heron
                     ///Get extent of image from arcgis rest service as JSON
                     try
                     {
-                        result = Heron.Convert.HttpToJson(restqueryJSON);
+                        result = ServiceAnswer(restqueryJSON);
 
                         JObject jObj = JsonConvert.DeserializeObject<JObject>(result);
-                        if (!jObj.ContainsKey("href"))
+                        ///No "href": the URL may be an image service's, which uses exportImage.  Not when the answer is a
+                        ///"no image at this size", which is handled below
+                        if (!jObj.ContainsKey("href") && !NoImageAtThisSize(jObj))
                         {
                             restqueryJSON = restqueryJSON.Replace("export?", "exportImage?");
                             restqueryImage = restqueryImage.Replace("export?", "exportImage?");
                             mapquery.RemovePath(path);
                             mapquery.Append(new GH_String(restqueryImage), path);
-                            result = Heron.Convert.HttpToJson(restqueryJSON);
+                            result = ServiceAnswer(restqueryJSON);
                             jObj = JsonConvert.DeserializeObject<JObject>(result);
+                        }
+
+                        ///Issue #49: a service answers with no image (width 0), or an HTTP 500 error, when asked for finer imagery
+                        ///than it has at this spot.  Then ask again for the finest image it can give
+                        void AskAgain(double newWidth, double newHeight)
+                        {
+                            string oldSize = "&size=" + width + "%2C" + height;
+                            width = newWidth; height = newHeight;
+                            string newSize = "&size=" + width + "%2C" + height;
+                            restqueryJSON = restqueryJSON.Replace(oldSize, newSize);
+                            restqueryImage = restqueryImage.Replace(oldSize, newSize);
+                            mapquery.RemovePath(path);
+                            mapquery.Append(new GH_String(restqueryImage), path);
+                            jObj = JsonConvert.DeserializeObject<JObject>(ServiceAnswer(restqueryJSON));
+                        }
+
+                        ///First from the service's tilemap, which says how fine its imagery is here (see RestRasterLimits.cs)
+                        if (Res > 0 && NoImageAtThisSize(jObj))
+                        {
+                            var limit = RestRasterLimits.FinestSize(URL, imageBox, heronSRS, width, height);
+                            if (limit.Reason != null && limit.Width >= 16 && limit.Height >= 16)
+                            {
+                                AskAgain(limit.Width, limit.Height);
+                                limitReason = limit.Reason;
+                            }
+                        }
+
+                        ///Then, for services without a tilemap, or if that still didn't work: 80% of the size, up to 8 times
+                        for (int tries = 0; tries < 8 && Res > 0 && NoImageAtThisSize(jObj); tries++)
+                        {
+                            if (Math.Floor(width * 0.8) < 16 || Math.Floor(height * 0.8) < 16) break;
+                            AskAgain(Math.Floor(width * 0.8), Math.Floor(height * 0.8));
+                            limitReason = "the service had no image at the size asked for";
+                        }
+
+                        ///A size larger than the service's largest image: it gives its largest instead
+                        double gotWidth = (double?)jObj["width"] ?? 0, gotHeight = (double?)jObj["height"] ?? 0;
+                        if (limitReason == null && gotWidth > 0 && gotHeight > 0 && (gotWidth < Math.Floor(width) || gotHeight < Math.Floor(height)))
+                        {
+                            width = gotWidth; height = gotHeight;
+                            limitReason = "the service's largest image is smaller than that";
+                        }
+
+                        ///Say so when the image is smaller than asked for
+                        if (limitReason != null)
+                        {
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i}: the service couldn't provide the resolution asked for " +
+                                $"({Math.Round(askedWidth)} x {Math.Round(askedHeight)} pixels), because {limitReason}.  " +
+                                $"Downloaded the finest image it has instead: {Math.Round(width)} x {Math.Round(height)} pixels.");
                         }
 
                         if (jObj["extent"] != null)
@@ -244,6 +299,30 @@ namespace Heron
 
 
 
+
+        /// <summary>
+        /// The service's answer to a query, as JSON text.  An HTTP 500 error comes back as the JSON error ArcGIS uses, so
+        /// it can be handled like one: some services answer a size that is too fine with a 500 error (issue #49).
+        /// </summary>
+        private static string ServiceAnswer(string url)
+        {
+            try { return Heron.Convert.HttpToJson(url); }
+            catch (System.Net.Http.HttpRequestException e) when (e.StatusCode == HttpStatusCode.InternalServerError)
+            {
+                return "{\"error\":{\"code\":500,\"message\":\"" + e.Message.Replace("\"", "'") + "\"}}";
+            }
+        }
+
+        /// <summary>
+        /// True when the service's answer means it has no image at the size asked for: an export answer with no image
+        /// (width 0), or an HTTP 500 error from the service.
+        /// </summary>
+        private static bool NoImageAtThisSize(JObject answer)
+        {
+            if (answer == null) return false;
+            if (answer["width"] != null && (double)answer["width"] == 0) return true;
+            return (int?)answer["error"]?["code"] == 500;
+        }
 
         private JObject rasterJson = JObject.Parse(Heron.Convert.GetEnpoints());
 
