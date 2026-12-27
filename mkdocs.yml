@@ -52,6 +52,8 @@ nav:
   - Tutorials:
       - tutorials/index.md
       - Lighten a topography mesh: tutorials/decimate-topography.md
+      - Credit your data: tutorials/credit-your-data.md
+      - Import buildings at true size and true north: tutorials/import-vector-data.md
   - Guides:
       - Datums primer: datums-primer.md
       - How Decimate Topography works: decimate-walkthrough.md
