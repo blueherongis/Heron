@@ -303,9 +303,11 @@ namespace Heron
                                         geomDict[featurePath] = geomUser.Clone();
 
                                         /// Get Feature Values
-                                        if (fieldValues.PathExists(new GH_Path(iLayer, m)))
+                                        ///Clear this feature's values before adding them, so a feature with several points or parts lists them once.
+                                        ///This used to check a path without the boundary branch, so nothing was cleared and values repeated (fixed with #52)
+                                        if (fieldValues.PathExists(layerPath.AppendElement(m)))
                                         {
-                                            fieldValues.get_Branch(new GH_Path(iLayer, m)).Clear();
+                                            fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
                                         }
                                         for (int iField = 0; iField < feat.GetFieldCount(); iField++)
                                         {
@@ -402,9 +404,9 @@ namespace Heron
                                             sub_geomUser.Dispose();
 
                                             /// Get Feature Values
-                                            if (fieldValues.PathExists(new GH_Path(iLayer, m)))
+                                            if (fieldValues.PathExists(layerPath.AppendElement(m)))
                                             {
-                                                fieldValues.get_Branch(new GH_Path(iLayer, m)).Clear();
+                                                fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
                                             }
                                             for (int iField = 0; iField < feat.GetFieldCount(); iField++)
                                             {
