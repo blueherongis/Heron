@@ -236,14 +236,37 @@ namespace Heron
         {
             private readonly Attribution _owner;
             public CreditsConduit(Attribution owner) { _owner = owner; }
-            protected override void DrawForeground(DrawEventArgs e) => _owner.DrawCredits(e.Display, e.Viewport.Size);
+            protected override void DrawForeground(DrawEventArgs e)
+            {
+                // A layout draws its page and each detail on it. The data is in the details, so the credits go there, not on
+                // the page around them.
+                if (e.Viewport.ViewportType == ViewportType.PageViewMainViewport) return;
+
+                // The size of the whole picture being drawn, and the part of it being drawn now. On screen both are the
+                // viewport. In a capture, the picture can be any size, and Rhino makes a large one in tiles, one at a time.
+                // (Viewport.Size is always the size on screen, so it can't be used here.)
+                e.Display.IsInTiledDraw(out Size picture, out Rectangle tile);
+                System.Drawing.Point corner = tile.Location;
+
+                // A detail is measured from its own top left corner, even when the layout around it is drawn in tiles.
+                if (e.Viewport.ViewportType == ViewportType.DetailViewport)
+                {
+                    picture = e.Viewport.Bounds.Size;
+                    corner = System.Drawing.Point.Empty;
+                }
+                _owner.DrawCredits(e.Display, picture, corner);
+            }
         }
 
         // The credit text wrapped for a viewport width, kept until the width or the credits change
         private List<string> _wrapped = new List<string>();
         private int _wrapFor = -1;
 
-        private void DrawCredits(DisplayPipeline d, Size view)
+        /// <summary>
+        /// Draws the credits in the chosen corner of the picture. view: size of the whole picture, in pixels. tile: top left
+        /// corner of the part being drawn now, which is 0,0 unless Rhino draws the picture in tiles.
+        /// </summary>
+        private void DrawCredits(DisplayPipeline d, Size view, System.Drawing.Point tile)
         {
             // Hiding the component's preview, or disabling it, also hides the credits.
             if (Hidden || Locked || (_drawLines.Count == 0 && _logos.Count == 0)) return;
@@ -265,6 +288,9 @@ namespace Heron
             int logosW = _logos.Sum(b => b.Width) + Math.Max(0, _logos.Count - 1) * logoGap;
             int logosH = _logos.Count > 0 ? _logos.Max(b => b.Height) : 0;
 
+            // Everything is placed in the whole picture first. Taking off the tile's corner when drawing puts each piece where it
+            // belongs in the tile, and the pieces outside the tile are cut off.
+
             // Text box in the corner, against the edges; the logos stacked beyond it (or in the corner when there is
             // no text), with clear space all round. No text box at all when the logos give every credit.
             int boxW = textW + 2 * pad, boxH = textH > 0 ? textH + 2 * pad : 0;
@@ -279,7 +305,7 @@ namespace Heron
                 int cx = right ? view.Width - logoGap - logosW : logoGap;
                 for (int i = 0; i < _logoDisplay.Count; i++)
                 {
-                    d.DrawBitmap(_logoDisplay[i], cx, logosY + (logosH - _logos[i].Height) / 2);
+                    d.DrawBitmap(_logoDisplay[i], cx - tile.X, logosY + (logosH - _logos[i].Height) / 2 - tile.Y);
                     cx += _logos[i].Width + logoGap;
                 }
             }
@@ -288,7 +314,7 @@ namespace Heron
             if (boxH > 0)
             {
                 int bx = right ? view.Width - boxW : 0;
-                d.Draw2dRectangle(new Rectangle(bx, boxY, boxW, boxH), Color.Transparent, 0, _box);
+                d.Draw2dRectangle(new Rectangle(bx - tile.X, boxY - tile.Y, boxW, boxH), Color.Transparent, 0, _box);
                 // Dark text, or white on a box that is dark and solid enough to show through it
                 double lum = 0.299 * _box.R + 0.587 * _box.G + 0.114 * _box.B;
                 Color textColor = _box.A >= 100 && lum < 128 ? Color.White : Color.FromArgb(40, 40, 40);
@@ -298,7 +324,7 @@ namespace Heron
                     int lw = Width(d, l);
                     int lx = right ? bx + boxW - pad - lw : bx + pad;
                     // Drawn centered on the middle of its line, so the text sits in the middle of the box, not at its top
-                    d.Draw2dText(l, textColor, new Point2d(lx + lw / 2.0, cy + lineH / 2.0), true, _size, "Arial");
+                    d.Draw2dText(l, textColor, new Point2d(lx + lw / 2.0 - tile.X, cy + lineH / 2.0 - tile.Y), true, _size, "Arial");
                     cy += lineH;
                 }
             }
