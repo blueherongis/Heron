@@ -238,23 +238,37 @@ namespace Heron
             public CreditsConduit(Attribution owner) { _owner = owner; }
             protected override void DrawForeground(DrawEventArgs e)
             {
-                // A layout draws its page and each detail on it. The data is in the details, so the credits go there, not on
-                // the page around them.
-                if (e.Viewport.ViewportType == ViewportType.PageViewMainViewport) return;
+                // A layout draws each detail, and then its page on top. The credits belong to the details, because the data is
+                // in them, but they are drawn with the page. While a detail is drawn, where 0,0 is changes: it can be the
+                // corner of the detail, of the page, or of the tile being drawn (see below), depending on the kind of print.
+                if (e.Viewport.ViewportType == ViewportType.DetailViewport) return;
+                if (e.Viewport.ViewportType == ViewportType.PageViewMainViewport)
+                {
+                    foreach (var frame in DetailFrames(e.Viewport, e.RhinoDoc)) _owner.DrawCredits(e.Display, e.Viewport, frame);
+                    return;
+                }
 
                 // The size of the whole picture being drawn, and the part of it being drawn now. On screen both are the
                 // viewport. In a capture, the picture can be any size, and Rhino makes a large one in tiles, one at a time.
                 // (Viewport.Size is always the size on screen, so it can't be used here.)
                 e.Display.IsInTiledDraw(out Size picture, out Rectangle tile);
-                System.Drawing.Point corner = tile.Location;
+                _owner.DrawCredits(e.Display, e.Viewport, new Rectangle(-tile.X, -tile.Y, picture.Width, picture.Height));
+            }
 
-                // A detail is measured from its own top left corner, even when the layout around it is drawn in tiles.
-                if (e.Viewport.ViewportType == ViewportType.DetailViewport)
+            /// <summary>Where the visible details of a layout are, in pixels of the part of the page being drawn now.</summary>
+            private static IEnumerable<Rectangle> DetailFrames(RhinoViewport page, Rhino.RhinoDoc doc)
+            {
+                var view = page.ParentView as RhinoPageView
+                    ?? doc?.Views.GetPageViews().FirstOrDefault(v => v.MainViewport.Id == page.Id);
+                if (view == null) yield break;
+                foreach (var detail in view.GetDetailViews())
                 {
-                    picture = e.Viewport.Bounds.Size;
-                    corner = System.Drawing.Point.Empty;
+                    if (!detail.Visible) continue;
+                    var box = detail.Geometry.GetBoundingBox(true);
+                    var a = page.WorldToClient(new Point3d(box.Min.X, box.Max.Y, 0)); // top left
+                    var b = page.WorldToClient(new Point3d(box.Max.X, box.Min.Y, 0)); // bottom right
+                    yield return Rectangle.FromLTRB((int)Math.Round(a.X), (int)Math.Round(a.Y), (int)Math.Round(b.X), (int)Math.Round(b.Y));
                 }
-                _owner.DrawCredits(e.Display, picture, corner);
             }
         }
 
@@ -263,10 +277,11 @@ namespace Heron
         private int _wrapFor = -1;
 
         /// <summary>
-        /// Draws the credits in the chosen corner of the picture. view: size of the whole picture, in pixels. tile: top left
-        /// corner of the part being drawn now, which is 0,0 unless Rhino draws the picture in tiles.
+        /// Draws the credits in the chosen corner of the view. view: where the whole view (or a layout's detail) is, in pixels
+        /// of the part being drawn now. It starts at 0,0 unless it is a detail, or Rhino draws the picture in tiles. The pieces
+        /// outside the tile are cut off.
         /// </summary>
-        private void DrawCredits(DisplayPipeline d, Size view, System.Drawing.Point tile)
+        private void DrawCredits(DisplayPipeline d, RhinoViewport viewport, Rectangle view)
         {
             // Hiding the component's preview, or disabling it, also hides the credits.
             if (Hidden || Locked || (_drawLines.Count == 0 && _logos.Count == 0)) return;
@@ -283,29 +298,36 @@ namespace Heron
                 _wrapFor = maxW + 1000 * _size;
             }
             int lineH = (int)Math.Ceiling(_size * 1.3);
-            int textW = _wrapped.Count > 0 ? _wrapped.Max(l => Width(d, l)) : 0;
-            int textH = _wrapped.Count * lineH;
+            // Only the lines there is room for, so the credits don't run out of a small detail onto the page
+            var lines = _wrapped.Take(Math.Max(0, (view.Height - 2 * pad) / lineH)).ToList();
+            int textW = lines.Count > 0 ? lines.Max(l => Width(d, l)) : 0;
+            int textH = lines.Count * lineH;
             int logosW = _logos.Sum(b => b.Width) + Math.Max(0, _logos.Count - 1) * logoGap;
             int logosH = _logos.Count > 0 ? _logos.Max(b => b.Height) : 0;
 
-            // Everything is placed in the whole picture first. Taking off the tile's corner when drawing puts each piece where it
-            // belongs in the tile, and the pieces outside the tile are cut off.
+            // A vector print (a PDF, for example) is made of lines, areas and text, so text and logos are drawn another way there.
+            // Rhino prints a layout with shaded details twice, as an image and then as vectors on top, and says the same about
+            // the image as it does about any other print. So every print gets the same text, and the two land on each other.
+            bool vector = !d.SupportsShading, print = vector || d.IsPrinting;
 
             // Text box in the corner, against the edges; the logos stacked beyond it (or in the corner when there is
             // no text), with clear space all round. No text box at all when the logos give every credit.
             int boxW = textW + 2 * pad, boxH = textH > 0 ? textH + 2 * pad : 0;
-            if (_wrapped.Count > 1) boxW = view.Width; // wrapped text: the box spans the whole viewport, edge to edge
-            int boxY = top ? 0 : view.Height - boxH;
-            int logosY = top ? boxH + logoGap : view.Height - boxH - logoGap - logosH;
+            if (lines.Count > 1) boxW = view.Width; // wrapped text: the box spans the whole viewport, edge to edge
+            int boxY = top ? view.Top : view.Bottom - boxH;
+            int logosY = top ? view.Top + boxH + logoGap : view.Bottom - boxH - logoGap - logosH;
 
-            // Logos: drawn as they are, with their transparent backgrounds (no box behind them)
-            if (_logos.Count > 0)
+            // Logos: drawn as they are, with their transparent backgrounds (no box behind them), if there is room for them
+            if (_logos.Count > 0 && logosW + 2 * logoGap <= view.Width && boxH + logosH + 2 * logoGap <= view.Height)
             {
                 if (_logoDisplay == null) _logoDisplay = _logos.Select(b => new DisplayBitmap(b)).ToList();
-                int cx = right ? view.Width - logoGap - logosW : logoGap;
+                int cx = right ? view.Right - logoGap - logosW : view.Left + logoGap;
                 for (int i = 0; i < _logoDisplay.Count; i++)
                 {
-                    d.DrawBitmap(_logoDisplay[i], cx - tile.X, logosY + (logosH - _logos[i].Height) / 2 - tile.Y);
+                    int cy = logosY + (logosH - _logos[i].Height) / 2;
+                    if (vector) DrawLogoAsAreas(d, _logos[i], cx, cy);
+                    // On a Mac, Rhino puts the bottom of the bitmap at the height it is given, not the top
+                    else d.DrawBitmap(_logoDisplay[i], cx, Rhino.Runtime.HostUtils.RunningOnOSX ? cy + _logos[i].Height : cy);
                     cx += _logos[i].Width + logoGap;
                 }
             }
@@ -313,21 +335,70 @@ namespace Heron
             // Text: on a light box so it can be read over any image
             if (boxH > 0)
             {
-                int bx = right ? view.Width - boxW : 0;
-                d.Draw2dRectangle(new Rectangle(bx - tile.X, boxY - tile.Y, boxW, boxH), Color.Transparent, 0, _box);
+                int bx = right ? view.Right - boxW : view.Left;
+                d.Draw2dRectangle(new Rectangle(bx, boxY, boxW, boxH), Color.Transparent, 0, _box);
                 // Dark text, or white on a box that is dark and solid enough to show through it
                 double lum = 0.299 * _box.R + 0.587 * _box.G + 0.114 * _box.B;
                 Color textColor = _box.A >= 100 && lum < 128 ? Color.White : Color.FromArgb(40, 40, 40);
                 int cy = boxY + pad;
-                foreach (var l in _wrapped)
+                foreach (var l in lines)
                 {
                     int lw = Width(d, l);
                     int lx = right ? bx + boxW - pad - lw : bx + pad;
                     // Drawn centered on the middle of its line, so the text sits in the middle of the box, not at its top
-                    d.Draw2dText(l, textColor, new Point2d(lx + lw / 2.0 - tile.X, cy + lineH / 2.0 - tile.Y), true, _size, "Arial");
+                    if (print) DrawTextAsGeometry(d, viewport, l, textColor, lx, cy + lineH / 2.0);
+                    else d.Draw2dText(l, textColor, new Point2d(lx + lw / 2.0, cy + lineH / 2.0), true, _size, "Arial");
                     cy += lineH;
                 }
             }
+        }
+
+        /// <summary>
+        /// Draws a logo in a vector print, which leaves out bitmaps: each row of pixels as thin filled rectangles, one for each
+        /// stretch of the same color. See-through pixels are mixed with white, the color of paper, because not every print
+        /// can draw see-through colors.
+        /// </summary>
+        private static void DrawLogoAsAreas(DisplayPipeline d, Bitmap logo, int left, int top)
+        {
+            for (int y = 0; y < logo.Height; y++)
+                for (int x = 0, n; x < logo.Width; x += n)
+                {
+                    var c = logo.GetPixel(x, y);
+                    for (n = 1; x + n < logo.Width && logo.GetPixel(x + n, y).ToArgb() == c.ToArgb();) n++;
+                    if (c.A < 8) continue;
+                    int Mix(int v) => (v * c.A + 255 * (255 - c.A)) / 255;
+                    d.Draw2dRectangle(new Rectangle(left + x, top + y, n, 1), Color.Transparent, 0, Color.FromArgb(Mix(c.R), Mix(c.G), Mix(c.B)));
+                }
+        }
+
+        /// <summary>
+        /// Draws a line of text in a print. In a vector print, Rhino makes 2D text bigger than asked for (1.6 times on a Mac). Text
+        /// placed in the model has an exact size, so it is put on a plane facing the camera, as big as it should look.
+        /// left and middle: the left end and the middle of the line, in pixels.
+        /// </summary>
+        private void DrawTextAsGeometry(DisplayPipeline d, RhinoViewport viewport, string text, Color color, double left, double middle)
+        {
+            // The plane is halfway between the nearest and the farthest things the camera sees, so the text isn't cut off
+            if (!viewport.GetFrustum(out _, out _, out _, out _, out double near, out double far)) return;
+            var forward = viewport.CameraDirection;
+            if (!forward.Unitize()) return;
+            var plane = new Plane(viewport.CameraLocation + forward * (near + far) / 2, viewport.CameraX, viewport.CameraY);
+
+            // The left end of the baseline, and how big a pixel is there. Arial's capitals are 0.716 of the text size.
+            double baseline = middle + 0.358 * _size;
+            if (!OnPlane(viewport, plane, left, baseline, out Point3d origin) || !OnPlane(viewport, plane, left + 100, baseline, out Point3d along)) return;
+            plane.Origin = origin;
+            using (var text3d = new Text3d(text, plane, 0.716 * _size * origin.DistanceTo(along) / 100) { FontFace = "Arial" })
+                d.Draw3dText(text3d, color);
+        }
+
+        /// <summary>The point of a plane seen at a pixel of the viewport.</summary>
+        private static bool OnPlane(RhinoViewport viewport, Plane plane, double x, double y, out Point3d point)
+        {
+            var ray = viewport.ClientToWorld(new Point2d(x, y));
+            bool hit = Rhino.Geometry.Intersect.Intersection.LinePlane(ray, plane, out double t);
+            point = hit ? ray.PointAt(t) : Point3d.Unset;
+            return hit;
         }
 
         /// <summary>
