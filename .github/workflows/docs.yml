@@ -1,0 +1,31 @@
+# Builds the documentation site and publishes it to GitHub Pages on every push to master.
+# Needs Settings > Pages > Source set to "GitHub Actions".
+name: Docs
+on:
+  push:
+    branches: [master]
+  workflow_dispatch:        # also lets it be run by hand from the Actions tab
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r tools/docs/requirements.txt
+      - run: mkdocs build --strict     # a broken link stops the build, so a bad page is never published
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: publish
+        uses: actions/deploy-pages@v4

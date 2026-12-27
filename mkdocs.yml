@@ -1,0 +1,61 @@
+# The Heron documentation site: https://blueherongis.github.io/Heron/
+# Preview it with "mkdocs serve". Pushing to master publishes it (.github/workflows/docs.yml).
+site_name: Heron
+site_description: GIS data in Rhino and Grasshopper
+site_url: https://blueherongis.github.io/Heron/
+repo_url: https://github.com/blueherongis/Heron
+repo_name: blueherongis/Heron
+edit_uri: ""
+
+theme:
+  name: material
+  logo: assets/heron-icon.png
+  favicon: assets/heron-favicon.png
+  font: false            # use the reader's own system font, so no requests go to Google Fonts
+  features:
+    - navigation.tabs
+    - navigation.indexes
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom   # set in docs/assets/heron.css
+      accent: custom
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom   # set in docs/assets/heron.css
+      accent: custom
+      toggle: {icon: material/weather-sunny, name: Light mode}
+
+extra_css: [assets/heron.css]
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc: {permalink: true}
+
+# Makes the component pages from docs/_data/components.json, and fills in the Components section of the menu.
+hooks: [tools/docs/component_pages.py]
+# Underscore folders hold the data the pages are made from, and are not published as pages.
+exclude_docs: |
+  _data/
+
+nav:
+  - Home: index.md
+  - Install: install.md
+  - Components: []       # filled in by the hook
+  - Tutorials:
+      - tutorials/index.md
+      - Lighten a topography mesh: tutorials/decimate-topography.md
+  - Guides:
+      - Datums primer: datums-primer.md
+      - How Decimate Topography works: decimate-walkthrough.md
+
+validation:
+  links:
+    anchors: warn
