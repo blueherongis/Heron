@@ -1,4 +1,9 @@
-﻿using Grasshopper.Kernel;
+// Decimate Topography From Point as released in v0.4.2 to v0.5.3. Retired on 2026-12-26 for Decimate Topography
+// (Components/Utilities/DecimateTopography.cs), which keeps every point inside any number of keep regions, lets the detail
+// fade smoothly with distance from them, chooses the points to keep by how much the terrain needs them (ridges and breaks
+// of slope first) rather than at random, and runs in the background.
+// Kept so that definitions saved with it open unchanged; it is hidden from the menu.
+using Grasshopper.Kernel;
 using Grasshopper.Kernel.Geometry;
 using Rhino.Geometry;
 using System;
@@ -8,12 +13,12 @@ using System.Runtime;
 
 namespace Heron.Components.Utilities
 {
-    public class DecimateTopoFromPoint : HeronComponent
+    public class DecimateTopoFromPoint_DEPRECATED20261224_OBSOLETE : HeronComponent
     {
         /// <summary>
-        /// Initializes a new instance of the DecimateTopoFromPoint class.
+        /// Initializes a new instance of the old Decimate Topography From Point component.
         /// </summary>
-        public DecimateTopoFromPoint()
+        public DecimateTopoFromPoint_DEPRECATED20261224_OBSOLETE()
           : base("Decimate Topography From Point", "DTP",
               "Reduce the number of vertexes of a topo mesh the farther they are from a given point.",
               "Utilities")
@@ -22,7 +27,7 @@ namespace Heron.Components.Utilities
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
-            get { return GH_Exposure.tertiary; }
+            get { return GH_Exposure.hidden; }
         }
 
         /// <summary>
