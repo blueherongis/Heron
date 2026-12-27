@@ -267,8 +267,26 @@ namespace Heron
                             def = ogrLayer.GetLayerDefn();
 
                             int m = 0;
+                            int noGeometry = 0;
                             while ((feat = ogrLayer.GetNextFeature()) != null)
                             {
+                                ///A feature can have attributes but no geometry (issue #52).  Keep its attributes,
+                                ///leave its branch in Feature Geometry empty so the branches still line up, and count it
+                                if (feat.GetGeometryRef() == null)
+                                {
+                                    var emptyPath = layerPath.AppendElement(m);
+                                    featureGoo.EnsurePath(emptyPath);
+                                    for (int iField = 0; iField < feat.GetFieldCount(); iField++)
+                                    {
+                                        if (feat.IsFieldSet(iField)) fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), emptyPath);
+                                        else fieldValues.Append(new GH_String("null"), emptyPath);
+                                    }
+                                    noGeometry++;
+                                    m++;
+                                    feat.Dispose();
+                                    continue;
+                                }
+
                                 if (feat.GetGeometryRef() != null)
                                 {
                                     OSGeo.OGR.Geometry geomUser = feat.GetGeometryRef().Clone();
@@ -285,9 +303,11 @@ namespace Heron
                                         geomDict[featurePath] = geomUser.Clone();
 
                                         /// Get Feature Values
-                                        if (fieldValues.PathExists(new GH_Path(iLayer, m)))
+                                        ///Clear this feature's values before adding them, so a feature with several points or parts lists them once.
+                                        ///This used to check a path without the boundary branch, so nothing was cleared and values repeated (fixed with #52)
+                                        if (fieldValues.PathExists(layerPath.AppendElement(m)))
                                         {
-                                            fieldValues.get_Branch(new GH_Path(iLayer, m)).Clear();
+                                            fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
                                         }
                                         for (int iField = 0; iField < feat.GetFieldCount(); iField++)
                                         {
@@ -384,9 +404,9 @@ namespace Heron
                                             sub_geomUser.Dispose();
 
                                             /// Get Feature Values
-                                            if (fieldValues.PathExists(new GH_Path(iLayer, m)))
+                                            if (fieldValues.PathExists(layerPath.AppendElement(m)))
                                             {
-                                                fieldValues.get_Branch(new GH_Path(iLayer, m)).Clear();
+                                                fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
                                             }
                                             for (int iField = 0; iField < feat.GetFieldCount(); iField++)
                                             {
@@ -414,6 +434,12 @@ namespace Heron
                                 /// End if feat.GetGeometryRef() != null
                             }
                             /// End while loop through features
+
+                            if (noGeometry > 0)
+                            {
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} has {noGeometry} feature" + (noGeometry == 1 ? "" : "s") +
+                                    " with no geometry. Their attributes are in Values, and their branches in Feature Geometry are empty.");
+                            }
                         }
                         /// End clipped layer else statement
 

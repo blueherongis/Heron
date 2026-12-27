@@ -139,8 +139,25 @@ namespace Heron
                         def = ogrLayer.GetLayerDefn();
 
                         int m = 0;
+                        int noGeometry = 0;
                         while ((feat = ogrLayer.GetNextFeature()) != null)
                         {
+                            ///A feature can have attributes but no geometry (issue #52).  Keep its attributes,
+                            ///leave its branch in Feature Geometry empty so the branches still line up, and count it
+                            if (feat.GetGeometryRef() == null)
+                            {
+                                var emptyPath = new GH_Path(i, iLayer, m);
+                                gGoo.EnsurePath(emptyPath);
+                                for (int iField = 0; iField < feat.GetFieldCount(); iField++)
+                                {
+                                    if (feat.IsFieldSet(iField)) fset.Append(new GH_String(feat.GetFieldAsString(iField)), emptyPath);
+                                    else fset.Append(new GH_String("null"), emptyPath);
+                                }
+                                noGeometry++;
+                                m++;
+                                feat.Dispose();
+                                continue;
+                            }
 
                             OSGeo.OGR.Geometry geomUser = feat.GetGeometryRef().Clone();
                             OSGeo.OGR.Geometry sub_geomUser;
@@ -284,6 +301,12 @@ namespace Heron
                             geomUser.Dispose();
                             feat.Dispose();
                         }///end while loop through features
+
+                        if (noGeometry > 0)
+                        {
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} has {noGeometry} feature" + (noGeometry == 1 ? "" : "s") +
+                                " with no geometry. Their attributes are in Field Values, and their branches in Feature Geometry are empty.");
+                        }
 
                     }
                     dataSource.Dispose();
