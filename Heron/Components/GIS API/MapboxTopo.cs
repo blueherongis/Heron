@@ -38,7 +38,8 @@ namespace Heron
             Read = ReadTerrainRgb,
             // Heights above sea level, taken as EGM2008 (Heron's default)
             Datum = sources => VerticalDatums.Egm2008,
-            Credit = sources => "© Mapbox",
+            // With the address Mapbox asks to give. The Attribution component also knows by it that Mapbox's logo is needed.
+            Credit = sources => "© Mapbox" + Environment.NewLine + "https://www.mapbox.com/about/maps/",
         };
 
         protected override void RegisterCredentialInput(GH_InputParamManager p)
