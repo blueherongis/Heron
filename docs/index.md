@@ -6,6 +6,7 @@ built on the [GDAL](https://gdal.org) libraries.
 
 - **[Install Heron](install.md)** from Rhino's Package Manager.
 - **[Browse the components](components/index.md)**, with every input and output explained.
+- **[Follow a tutorial](tutorials/index.md)**, with an example file to download.
 - **[Read the datums primer](datums-primer.md)** if data from different sources doesn't line up.
 
 ## How Heron places data

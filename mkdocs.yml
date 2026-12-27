@@ -49,6 +49,9 @@ nav:
   - Home: index.md
   - Install: install.md
   - Components: []       # filled in by the hook
+  - Tutorials:
+      - tutorials/index.md
+      - Lighten a topography mesh: tutorials/decimate-topography.md
   - Guides:
       - Datums primer: datums-primer.md
       - How Decimate Topography works: decimate-walkthrough.md
