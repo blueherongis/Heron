@@ -169,6 +169,8 @@
 		<EmbeddedResource Include="Resources\GoogleMaps_Logo_WithLightOutline_1x.png" LogicalName="Heron.Logos.GoogleMaps_1x.png" />
 		<EmbeddedResource Include="Resources\CesiumIon_Logo.png" LogicalName="Heron.Logos.CesiumIon.png" />
 		<EmbeddedResource Include="Resources\MicrosoftBing_Logo.png" LogicalName="Heron.Logos.MicrosoftBing.png" />
+		<EmbeddedResource Include="Resources\Mapbox_Logo_Black.png" LogicalName="Heron.Logos.MapboxBlack.png" />
+		<EmbeddedResource Include="Resources\Mapbox_Logo_White.png" LogicalName="Heron.Logos.MapboxWhite.png" />
 
 		<Content Include="appsettings.json">
 			<CopyToOutputDirectory>Always</CopyToOutputDirectory>

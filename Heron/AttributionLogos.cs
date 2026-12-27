@@ -4,6 +4,8 @@
 //   Cesium ion: the credit logo Cesium ion's own asset endpoints link to (assets.ion.cesium.com/ion-credit.png).
 //   Microsoft Bing: the brand logo Bing's imagery metadata names (brandLogoUri,
 //     dev.virtualearth.net/Branding/logo_powered_by.png), used with Bing Maps imagery from Cesium ion.
+//   Mapbox: the official logo for digital use, in black and in white, from the "Download logo" link on
+//     https://www.mapbox.com/brand-guidelines  (don't change it, its colors or its proportions).
 // All have transparent backgrounds.
 
 using System.Drawing;
@@ -24,6 +26,9 @@ namespace Heron
 
         /// <summary>Microsoft Bing logo, 64 x 21 pixels.</summary>
         public static Bitmap MicrosoftBing() => Load("Heron.Logos.MicrosoftBing.png");
+
+        /// <summary>Mapbox logo, 800 x 180 pixels, in black for light backgrounds or in white for dark ones.</summary>
+        public static Bitmap Mapbox(bool white) => Load(white ? "Heron.Logos.MapboxWhite.png" : "Heron.Logos.MapboxBlack.png");
 
         /// <summary>A new copy of an embedded image (the caller may dispose it), or null if it is missing.</summary>
         private static Bitmap Load(string name)
