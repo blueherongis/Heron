@@ -75,9 +75,12 @@ namespace Heron
                     MaxZoom = 22,
                     Extension = url.Contains(".jpg") ? "jpg" : "png",
                     Url = (z, x, y) => url.Replace("{z}", z.ToString()).Replace("{x}", x.ToString()).Replace("{y}", y.ToString()) + credential,
-                    Attribution = url.Contains("satellite") ? "© Mapbox © OpenStreetMap contributors © Maxar" : "© Mapbox © OpenStreetMap contributors",
+                    // The text Mapbox asks for where there can't be links, and the addresses it asks to give with it. The
+                    // Attribution component also knows by them that Mapbox's logo is needed.
+                    Attribution = (url.Contains("satellite") ? "© Mapbox, © OpenStreetMap, © Maxar" : "© Mapbox, © OpenStreetMap") + Environment.NewLine +
+                        "https://www.mapbox.com/about/maps/" + Environment.NewLine + "http://www.openstreetmap.org/copyright",
                 };
-                src.Notes.Add("Mapbox asks that its wordmark (logo) is shown with its maps: see docs.mapbox.com/help/getting-started/attribution.");
+                src.Notes.Add("Mapbox asks that its logo is shown with its maps.  The Attribution component adds it: see docs.mapbox.com/help/dive-deeper/attribution.");
                 return (src, new List<string> { "Service: " + name });
             };
         }
