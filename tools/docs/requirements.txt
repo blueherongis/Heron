@@ -1,0 +1,3 @@
+# What the documentation site is built with. Fixed versions, so the site builds the same way every time.
+mkdocs==1.6.1
+mkdocs-material==9.8.3

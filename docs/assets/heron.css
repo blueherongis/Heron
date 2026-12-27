@@ -1,0 +1,21 @@
+/* Small additions to the Material theme for the component pages. */
+
+/* The icon beside a component's name in its page title. */
+.md-typeset h1 img.icon { width: 1.4rem; height: 1.4rem; vertical-align: -0.15rem; margin-right: .2rem; }
+
+/* Which ribbon panel the component is on. */
+.md-typeset p.tab { margin-top: -1rem; color: var(--md-default-fg-color--light); }
+
+/* The component's picture sits on a light canvas in both colour modes, because its wire grips are black. */
+.md-typeset img.component { display: block; box-sizing: content-box; padding: 1rem 1.5rem; margin: 1rem 0;
+  background: #e9e9e4; border-radius: .3rem; }
+
+/* Lists of components: icon and name, in columns. */
+.md-typeset .components p { display: grid; grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: .3rem .8rem; padding-bottom: .8rem; border-bottom: 1px solid var(--md-default-fg-color--lightest); }
+.md-typeset .components img { width: 1.2rem; height: 1.2rem; vertical-align: middle; margin-right: .3rem; }
+
+/* Input and output tables. */
+.md-typeset .params { overflow-x: auto; }
+.md-typeset .params table:not([class]) { display: table; width: 100%; }
+.md-typeset .params td:nth-child(1), .md-typeset .params td:nth-child(2) { white-space: nowrap; }
