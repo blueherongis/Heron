@@ -210,8 +210,8 @@ namespace Heron
     /// </summary>
     public class HeronVersion
     {
-        public const string AssemblyVer = "0.5.3";
-        public const string AssemblyFileVer = "0.5.3";
+        public const string AssemblyVer = "0.6.0";
+        public const string AssemblyFileVer = "0.6.0";
     }
 
     public class HeronLocation
