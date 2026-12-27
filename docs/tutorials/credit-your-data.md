@@ -56,8 +56,8 @@ outputs** to connect every one on the canvas.
 - **Drag Corner.** `0` is bottom left, `1` bottom right, `2` top left and `3` top right.
 - **Use the text elsewhere.** The **credits** output has everything in one line, ready for a caption or a drawing.
 
-Google and Cesium ion also ask for their logo. When you use their components, Attribution draws the logo next to the
-credits. For Mapbox it draws the name as a stand-in. The **logoImages** output has the logos to use elsewhere.
+Google, Cesium ion and Mapbox also ask for their logo. When you use their components, Attribution draws the logo next to
+the credits. The **logoImages** output has the logos to use elsewhere.
 
 <small>Terrain Tiles on AWS (Mapzen/Tilezen). United States 3DEP (formerly NED) and global GMTED2010 and SRTM terrain data
 courtesy of the U.S. Geological Survey. Esri World Imagery: Esri, Vantor, Earthstar Geographics, and the GIS User Community;
