@@ -1,13 +1,13 @@
 ---
 name: Heron
-version: 0.5.3
+version: 0.6.0
 authors:
 - Brian Washburn; featuring K.Zhu, A.Heumann, C.Connock, N.Azel
 description: >
   Heron is an add-on which enables the import of GIS data from various sources into the Rhino/Grasshopper environment, located, scaled and cropped based on an Earth Anchor Point and a clipping polygon. It is an open source project at https://github.com/blueherongis/Heron
   
   
-  Heron vX.Y.Z Release Notes (draft: set the version before release)
+  Heron v0.6.0 Release Notes
   
   
   Heron is compiled with RhinoCommon v8+ and .NET8 and will only work with Rhino 8+, including Rhino 9.  The last release to work with Rhino 6 or 7 was Heron v0.4.5.
