@@ -335,6 +335,8 @@ namespace Heron
                             OSGeo.OGR.Feature feat;
                             def = clipped_layer.GetLayerDefn();
 
+                            using var toHeronSRS = new SharedTransform(heronSRS);
+
                             int m = 0;
                             while ((feat = clipped_layer.GetNextFeature()) != null)
                             {
@@ -346,9 +348,9 @@ namespace Heron
                                 ///Heights first, while the points are still in the file's coordinate system
                                 heights.Convert(geomUser);
 
-                                ///Transforming each feature is a bottleneck
-                                ///TODO: Look into transforming the datasource instead of each feature
-                                geomUser.TransformTo(heronSRS);
+                                ///From the file's coordinate system to the one in Set SRS.  The conversion is set up once and
+                                ///used again for every feature: setting it up is the slow part (see SharedTransform.cs)
+                                toHeronSRS.Convert(geomUser);
 
 
                                 if (feat.GetGeometryRef() != null)
@@ -508,7 +510,8 @@ namespace Heron
 
             ///Multi thread conversion of ogr geometry to gh geometry
             Parallel.ForEach(geomDict, new ParallelOptions
-            { MaxDegreeOfParallelism = totalMaxConcurrancy - 1 },
+            ///At least 1: a computer with only 2 processors would otherwise get 0, which .NET doesn't accept
+            { MaxDegreeOfParallelism = Math.Max(1, totalMaxConcurrancy - 1) },
             geomItem =>
             {
                 gooDict[geomItem.Key] = Heron.Convert.OgrGeomToGHGoo(geomItem.Value, userSRSToHeronSRSTransform);
