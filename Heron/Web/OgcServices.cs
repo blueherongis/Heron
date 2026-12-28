@@ -15,6 +15,7 @@
 // Nothing here uses Grasshopper or the Rhino document, so it can all run in the background.
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
@@ -22,6 +23,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Xml;
 using System.Xml.Linq;
 
@@ -63,6 +65,9 @@ namespace Heron
         /// <summary>Limits the service states, such as "Largest image: 4096 x 4096 pixels".</summary>
         public List<string> Limits = new List<string>();
         public List<OgcLayer> Layers = new List<OgcLayer>();
+
+        /// <summary>The largest image the service makes, in pixels, or null if it doesn't say (WMS only).</summary>
+        public int? MaxWidth, MaxHeight;
     }
 
     public static class OgcServices
@@ -128,12 +133,13 @@ namespace Heron
             var (baseUrl, type, version) = ParseAddress(address);
             var services = new List<OgcService>();
             var errors = new List<string>();
+            bool noAnswer = false;
             foreach (string t in type != null ? new[] { type } : new[] { "WMS", "WFS" })
             {
                 progress("Asking for " + t + " layers...");
                 try { services.Add(ReadOne(baseUrl, t, version, cancel)); }
                 catch (OperationCanceledException) { throw; }
-                catch (TimeoutException e) { errors.Add(t + ": " + e.Message); break; } // the other type is on the same server, so don't wait again
+                catch (TimeoutException e) { errors.Add(t + ": " + e.Message); noAnswer = true; break; } // the other type is on the same server, so don't wait again
                 catch (Exception e) { errors.Add(t + ": " + e.Message); }
             }
             if (services.Count > 0) return services;
@@ -141,6 +147,7 @@ namespace Heron
             string message = "No layers could be read.  " + string.Join("  ", errors);
             if (baseUrl.IndexOf("/rest/services", StringComparison.OrdinalIgnoreCase) >= 0)
                 message += "  This looks like an ArcGIS REST address, which Get REST Service Layers can read.";
+            if (noAnswer) throw new TimeoutException(message);
             throw new InvalidOperationException(message);
         }
 
@@ -149,8 +156,57 @@ namespace Heron
             string url = AddParts(baseUrl, "SERVICE=" + type, version == null ? null : "VERSION=" + version, "REQUEST=GetCapabilities");
             XDocument xml = Download(url, cancel);
             var service = type == "WMS" ? ParseWms(xml) : ParseWfs(xml, baseUrl);
-            if (type == "WMS") AddWmsSources(service, xml);
+            if (type == "WMS")
+            {
+                AddWmsSources(service, xml);
+                // Keep it for Get WMS Raster. The address in the Layer Sources comes from the service itself and can differ from
+                // the one typed in, so it is kept under both.
+                _wmsRead[SameAddress(baseUrl)] = service;
+                string source = service.Layers.Select(l => l.Source).FirstOrDefault(s => !string.IsNullOrEmpty(s));
+                if (source != null) _wmsRead[SameAddress(ParseAddress(source).BaseUrl)] = service;
+            }
             return service;
+        }
+
+        /// <summary>Descriptions of the WMS services read since Rhino started, by address. Reading one again replaces it.</summary>
+        private static readonly ConcurrentDictionary<string, OgcService> _wmsRead = new ConcurrentDictionary<string, OgcService>();
+
+        /// <summary>Descriptions being read right now for Get WMS Raster.</summary>
+        private static readonly ConcurrentDictionary<string, Lazy<Task<OgcService>>> _wmsReading = new ConcurrentDictionary<string, Lazy<Task<OgcService>>>();
+
+        /// <summary>
+        /// The description of the WMS a Layer Source belongs to. If it was already read since Rhino started, usually by Get OGC
+        /// Service Layers, it isn't downloaded again. If several boundaries or components ask at once, they share one download.
+        /// A failed one isn't kept, so the next try downloads it again.
+        /// </summary>
+        internal static OgcService WmsDescription(string layerSource, CancellationToken cancel)
+        {
+            string address = ParseAddress(layerSource).BaseUrl, key = SameAddress(address);
+            if (_wmsRead.TryGetValue(key, out OgcService known)) return known;
+            var reading = _wmsReading.GetOrAdd(key, k => new Lazy<Task<OgcService>>(() => Task.Run(() =>
+            {
+                // Not cancelled with the one that asked first, because others may be waiting for it. It has its own time limit.
+                try { return Read("WMS:" + address, s => { }, CancellationToken.None)[0]; }
+                finally { _wmsReading.TryRemove(k, out _); }
+            })));
+            try { reading.Value.Wait(cancel); }
+            catch (AggregateException) { } // the next line gives the error itself
+            return reading.Value.GetAwaiter().GetResult();
+        }
+
+        /// <summary>
+        /// The same text for addresses that only differ in upper and lower case of the server or the parameter names, or in the
+        /// parameters' order. All other parameters count, such as a key or map=.
+        /// </summary>
+        private static string SameAddress(string baseUrl)
+        {
+            var uri = new Uri(baseUrl);
+            var parts = uri.Query.TrimStart('?').Split('&').Where(p => p != "").Select(p =>
+            {
+                int equals = p.IndexOf('=');
+                return equals < 0 ? p.ToLowerInvariant() : p.Substring(0, equals).ToLowerInvariant() + p.Substring(equals);
+            });
+            return uri.GetLeftPart(UriPartial.Path) + "?" + string.Join("&", parts.OrderBy(p => p, StringComparer.Ordinal));
         }
 
         private static string AddParts(string url, params string[] parts)
@@ -225,6 +281,8 @@ namespace Heron
             };
             string width = Text(info, "MaxWidth"), height = Text(info, "MaxHeight"), layerLimit = Text(info, "LayerLimit");
             if (width != "" && height != "") service.Limits.Add("Largest image: " + width + " x " + height + " pixels");
+            service.MaxWidth = (int?)Number(width);
+            service.MaxHeight = (int?)Number(height);
             if (layerLimit != "") service.Limits.Add("Most layers in one image: " + layerLimit);
 
             var formats = Children(Child(Child(capability, "Request"), "GetMap"), "Format").Select(f => Clean(f.Value)).ToList();
@@ -337,7 +395,7 @@ namespace Heron
         }
 
         /// <summary>The value of one part of an address, such as LAYERS, or null.</summary>
-        private static string Part(string url, string name)
+        internal static string Part(string url, string name)
         {
             int question = url.IndexOf('?');
             foreach (string part in url.Substring(question + 1).Split('&'))
