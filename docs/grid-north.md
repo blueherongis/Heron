@@ -17,7 +17,7 @@ It depends on the coordinate system in [Set SRS](components/set-spatial-referenc
 | UTM, State Plane or another flat grid | Tiles, images and terrain turn slightly around the EarthAnchorPoint |
 | Web Mercator | Only Slippy Tiles, Mapbox Vector, Mapbox Isochrone and Google Street View move, and they move a lot |
 
-You are most likely to notice it in models made before v0.6.0 with a Slippy or Mapbox component. They didn't follow Set
+You are most likely to notice it in models made before v0.6.1 with a Slippy or Mapbox component. They didn't follow Set
 SRS, so the farther you were from the EarthAnchorPoint, the more they drifted from your vectors. Near the edge of a UTM zone,
 that was about 39 m at 1 km.
 
