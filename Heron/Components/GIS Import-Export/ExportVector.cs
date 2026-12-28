@@ -13,7 +13,9 @@ using OSGeo.GDAL;
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
+using System.Text.RegularExpressions;
 using System.Windows.Forms;
 using System.Linq;
 
@@ -47,7 +49,7 @@ namespace Heron
             pManager.AddTextParameter("Fields", "fields", "Fields of data associated with the vector data features.  " +
                 "A field type can be appended to each field name by adding a semicolon and field type where: " + Environment.NewLine +
                 "0 = String " + Environment.NewLine +
-                "1 = Integer (32-bit) " + Environment.NewLine +
+                "1 = Integer " + Environment.NewLine +
                 "2 = Double (real double-precision floating point number) " + Environment.NewLine +
                 "3 = Date (YYYY-MM-DD hh:mm:ss) " + Environment.NewLine +
                 ///Shapfiles are limited to just date fields, see https://desktop.arcgis.com/en/arcmap/latest/map/time/supported-field-formats.htm
@@ -158,6 +160,15 @@ namespace Heron
                     transform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
                 }
 
+                ///Heights are in the units of Set SRS, for example feet.  Files with longitude and latitude need them in meters: KML always, and the
+                ///other formats when Set SRS has no number (see extraOptions below)
+                bool isKml = drvExtension == ".kml";
+                bool toLonLat = isKml || (drvType != "ESRI Shapefile" && string.IsNullOrEmpty(heronSRS.GetAuthorityCode(null)));
+                if (toLonLat && heronSRS.IsGeographic() == 0)
+                {
+                    transform = Transform.Scale(Plane.WorldXY, 1, 1, heronSRS.GetLinearUnits()) * transform;
+                }
+
 
                 ///Use OGR catch-all for geometry types
                 var gtype = wkbGeometryType.wkbGeometryCollection;
@@ -175,6 +186,9 @@ namespace Heron
                 OSGeo.OGR.Layer splitLayer = isShapefile ? splitDs.CreateLayer(filename, dst, gtype, null) : null;
                 var splitKinds = new HashSet<string>(); ///the kinds of geometry in the second file
                 List<string> missingValues = new List<string>();
+                List<string> notNumbers = new List<string>();
+                var blankFields = new Dictionary<string, string>(); ///number fields without a single number so far, with their type
+                var splitBlankFields = new Dictionary<string, string>(); ///the same for the second file
 
                 ///Add fields to layer
                 for (int f = 0; f < fields.Count; f++)
@@ -193,7 +207,8 @@ namespace Heron
                                 fType = FieldType.OFTString;
                                 break;
                             case "1":
-                                fType = FieldType.OFTInteger;
+                                ///Has room for numbers above 2,147,483,647.  Smaller numbers still end up in an ordinary integer field
+                                fType = FieldType.OFTInteger64;
                                 break;
                             case "2":
                                 fType = FieldType.OFTReal; 
@@ -223,11 +238,16 @@ namespace Heron
                     OSGeo.OGR.FieldDefn fname = new OSGeo.OGR.FieldDefn(fieldName, fType);
                     layer.CreateField(fname, f);
                     if (isShapefile) splitLayer.CreateField(fname, f);
+                    if (fType == FieldType.OFTInteger64 || fType == FieldType.OFTReal)
+                    {
+                        blankFields[fieldName] = splitBlankFields[fieldName] = fType == FieldType.OFTReal ? "Real" : "Integer";
+                    }
                 }
 
                 ///Specific fields for LIBKML for use in Google Earth
                 ///See LIBMKL driver for more info https://gdal.org/drivers/vector/libkml.html
-                if (drvType == "LIBKML")
+                bool addAltitudeMode = isKml && !fields.Any(name => name.Trim().Equals("altitudeMode", StringComparison.OrdinalIgnoreCase));
+                if (addAltitudeMode)
                 {
                     OSGeo.OGR.FieldDefn kmlFieldAltitudeMode = new OSGeo.OGR.FieldDefn("altitudeMode", OSGeo.OGR.FieldType.OFTString);
                     layer.CreateField(kmlFieldAltitudeMode, fields.Count());
@@ -242,7 +262,8 @@ namespace Heron
                     OSGeo.OGR.Feature feature = new OSGeo.OGR.Feature(def);
 
                     ///Set LIBKML specific fields for use in Google Earth, defaulting to 'relativeToGround'.  Consider setting to 'absolute'.
-                    if (drvType == "LIBKML")
+                    ///Without it, Google Earth ignores the heights and puts everything on the ground
+                    if (addAltitudeMode)
                     {
                         feature.SetField("altitudeMode", "relativeToGround");
                         //feature.SetField("altitudeMode", "absolute");
@@ -343,7 +364,7 @@ namespace Heron
                             geomList.First().CastTo<Mesh>(out mesh);
                             var meshPolygons = Heron.Convert.MeshToMultiPolygon(mesh, transform);
                             ///In KML, a mesh with one face is a plain polygon
-                            bool oneFace = drvExtension == ".kml" && meshPolygons.GetGeometryCount() == 1;
+                            bool oneFace = isKml && meshPolygons.GetGeometryCount() == 1;
                             feature.SetGeometry(oneFace ? meshPolygons.GetGeometryRef(0) : meshPolygons);
                             if (!shpTypeList.Contains("MULTIPOLYGON")) { shpTypeList.Add("MULTIPOLYGON"); }
                             break;
@@ -419,7 +440,12 @@ namespace Heron
                             val = item.Value;
                         }
                         
-                        feature.SetField(fields[vInt], val);
+                        SetFieldValue(feature, fields[vInt], val, notNumbers);
+                        if (feature.IsFieldSetAndNotNull(feature.GetFieldIndex(fields[vInt])))
+                        {
+                            blankFields.Remove(fields[vInt]);
+                            if (geomType == "Mixed") splitBlankFields.Remove(fields[vInt]);
+                        }
                     }
 
                     ///Save feature to layer
@@ -441,6 +467,11 @@ namespace Heron
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Some fields were left empty, because these branches have fewer values than there are fields, or null values: " +
                         ShortList(missingValues));
                 }
+                if (notNumbers.Count > 0)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Some values in number fields aren't plain numbers. The field is left empty, or only has the number at the start: " +
+                        ShortList(notNumbers));
+                }
                 if (isShapefile && shpTypeList.Count == 0)
                 {
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "There is no geometry to export. Geometry must be points, polylines or meshes.");
@@ -453,10 +484,11 @@ namespace Heron
                 ///For KML set 'altitudeMode' to 'relativeToGround' or 'absolute'
 
                 ///Set base options for all export types
-                if (drvType == "KML") { drvType = "LIBKML"; }
+                ///GDAL's better KML writer is called LIBKML
+                string gdalDriver = isKml ? "LIBKML" : drvType;
                 List<string> ogr2ogrOptions = new List<string> {
                     "-overwrite",
-                    "-f", drvType,
+                    "-f", gdalDriver,
                     "-dim", "XYZ",
                     "-skipfailures",
 
@@ -468,15 +500,15 @@ namespace Heron
 
                 ///The GeoJSON in memory can only name a system by its number.  Without one GDAL would take the coordinates for longitude and
                 ///latitude, so say what they are.  A shapefile can describe any system.  The other formats get longitude and latitude
-                var srsOptions = new List<string>();
+                var extraOptions = new List<string>();
                 if (string.IsNullOrEmpty(heronSRS.GetAuthorityCode(null)))
                 {
                     heronSRS.ExportToWkt(out string heronWkt, null);
-                    if (drvType == "ESRI Shapefile") srsOptions.AddRange(new[] { "-a_srs", heronWkt });
-                    else srsOptions.AddRange(new[] { "-s_srs", heronWkt, "-t_srs", "EPSG:4326" });
+                    if (drvType == "ESRI Shapefile") extraOptions.AddRange(new[] { "-a_srs", heronWkt });
+                    else extraOptions.AddRange(new[] { "-s_srs", heronWkt, "-t_srs", "EPSG:4326" });
                 }
 
-                Dataset src = Gdal.OpenEx("/vsimem/out.geojson", 0, null, null, null);
+                Dataset src = OpenInMemory("/vsimem/out.geojson", blankFields);
 
                 if (drvType != "ESRI Shapefile")
                 {
@@ -485,7 +517,7 @@ namespace Heron
                     Gdal.SetConfigOption("LIBKML_STRICT_COMPLIANCE", "FALSE");
                     try
                     {
-                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
+                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(extraOptions).ToArray()), null, null);
                         destDataset.Dispose();
                     }
                     finally { Gdal.SetConfigOption("LIBKML_STRICT_COMPLIANCE", null); }
@@ -497,7 +529,9 @@ namespace Heron
                 else
                 {
 
-                    ///
+                    ///UTF-8 can hold the letters of any language.  The .cpg file next to the shapefile tells other programs about it
+                    extraOptions.AddRange(new[] { "-lco", "ENCODING=UTF-8" });
+
                     if (shpTypeList.Count <= 1 && shpTypeList.First() != "GEOMETRYCOLLECTION")
                     {
                         if (shpTypeList.First() == "POLYGON" || shpTypeList.First() == "MULTIPOLYGON")
@@ -508,7 +542,7 @@ namespace Heron
                         {
                             ogr2ogrOptions.AddRange(new List<string> { "-lco", "SHPT=ARCZ" });
                         }
-                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
+                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(extraOptions).ToArray()), null, null);
                         destDataset.Dispose();
                         shpPathList.Add(shpPath);
                     }
@@ -529,7 +563,7 @@ namespace Heron
                                 "-lco", "SHPT=" + shapeType,
                                 "-nlt", "PROMOTE_TO_MULTI"
                                 };
-                            Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, from, new GDALVectorTranslateOptions(options.Concat(srsOptions).ToArray()), null, null);
+                            Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, from, new GDALVectorTranslateOptions(options.Concat(extraOptions).ToArray()), null, null);
                             destDataset.Dispose();
                             shpPathList.Add(shpFileName);
                         }
@@ -543,7 +577,7 @@ namespace Heron
                         if (shpTypeList.Contains("GEOMETRYCOLLECTION"))
                         {
                             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "One or more branches contain a mix of geometry types.");
-                            using Dataset split = Gdal.OpenEx("/vsimem/out_split.geojson", 0, null, null, null);
+                            using Dataset split = OpenInMemory("/vsimem/out_split.geojson", splitBlankFields);
                             if (splitKinds.Contains("POINT")) WriteShapefile(split, "_gc-points.shp", "POINT", "MULTIPOINTZ");
                             if (splitKinds.Contains("LINESTRING")) WriteShapefile(split, "_gc-lines.shp", "LINESTRING", "ARCZ");
                             if (splitKinds.Contains("POLYGON")) WriteShapefile(split, "_gc-polygons.shp", "POLYGON", "MULTIPATCH");
@@ -629,6 +663,54 @@ namespace Heron
                 }
                 geometry.Dispose();
             }
+        }
+
+        /// <summary>
+        /// Opens one of the GeoJSON files in memory.  GeoJSON doesn't list the types of its fields, so GDAL works them out from the values.
+        /// A number field with only blanks would become text, so GDAL gets the types of those fields in a small extra file.
+        /// </summary>
+        private static Dataset OpenInMemory(string path, Dictionary<string, string> blankFields)
+        {
+            if (blankFields.Count == 0) return Gdal.OpenEx(path, 0, null, null, null);
+
+            const string schemaPath = "/vsimem/out_schema.json";
+            var schemaFields = blankFields.Select(f => new { name = f.Key, type = f.Value });
+            string schema = System.Text.Json.JsonSerializer.Serialize(new { layers = new[] { new { name = "*", fields = schemaFields } } });
+            Gdal.FileFromMemBuffer(schemaPath, System.Text.Encoding.UTF8.GetBytes(schema));
+            try { return Gdal.OpenEx(path, 0, null, new[] { "OGR_SCHEMA=" + schemaPath }, null); }
+            finally { Gdal.Unlink(schemaPath); }
+        }
+
+        /// <summary>
+        /// Puts one value in a field.  In a number field, a blank value leaves the field empty instead of making it 0.
+        /// </summary>
+        private static void SetFieldValue(OSGeo.OGR.Feature feature, string field, string val, List<string> notNumbers)
+        {
+            int index = feature.GetFieldIndex(field);
+            FieldType type = feature.GetFieldType(index);
+            if (type != FieldType.OFTInteger64 && type != FieldType.OFTReal)
+            {
+                feature.SetField(index, val);
+                return;
+            }
+
+            string text = val.Trim();
+            bool plain = double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out double number);
+            if (!plain)
+            {
+                ///"5 m" still gives 5
+                Match start = Regex.Match(text, @"^[+-]?(\d+\.?\d*|\.\d+)");
+                number = start.Success ? double.Parse(start.Value, CultureInfo.InvariantCulture) : double.NaN;
+            }
+            ///Whole numbers are read a second time as whole numbers, because a double rounds the very large ones
+            bool whole = long.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out long wholeNumber);
+            bool usable = double.IsFinite(number) && (type == FieldType.OFTReal || whole || Math.Abs(number) < long.MaxValue);
+
+            if (!usable) feature.SetFieldNull(index);
+            else if (type == FieldType.OFTReal) feature.SetField(index, number);
+            else feature.SetFieldInteger64(index, whole ? wholeNumber : (long)number);
+
+            if (text.Length > 0 && (!plain || !usable) && !notNumbers.Contains("\"" + text + "\"")) notNumbers.Add("\"" + text + "\"");
         }
 
         /// <summary>
@@ -794,6 +876,7 @@ namespace Heron
         public override bool Read(GH_IO.Serialization.GH_IReader reader)
         {
             DriverType = reader.GetString("DriverType");
+            if (DriverType == "LIBKML") DriverType = "KML"; ///saved this way before v0.6.1, once a KML had been exported
             DriverExtension = reader.GetString("DriverExtension");
             ExportCurveAsPolygon = reader.GetBoolean("ExportCurveAsPolygon");
             //ModelIsInHeronSRS = reader.GetBoolean("ModelIsInHeronSRS");
