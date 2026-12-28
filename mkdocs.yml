@@ -56,6 +56,7 @@ nav:
       - Import buildings at true size and true north: tutorials/import-vector-data.md
   - Guides:
       - Datums primer: datums-primer.md
+      - How Import Topo reads a GeoTIFF: import-topo-geotiff.md
       - How Decimate Topography works: decimate-walkthrough.md
 
 validation:
