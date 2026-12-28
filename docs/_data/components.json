@@ -1,5 +1,5 @@
 {
- "version": "0.6.0",
+ "version": "0.6.1",
  "components": [
   {
    "slug": "slippy-raster",
@@ -3161,7 +3161,7 @@
    "nickname": "ITL",
    "tab": "GIS Import | Export",
    "description": "This is a basic version of the Import Topo component which creates a topographic mesh from a raster file (IMG, HGT, ASCII, DEM, TIF, etc).  The data will be imported in the source's units and spatial reference system, Heron's SetSRS and Rhino's EarthAnchorPoint will have no effect and the data could be far from Rhino's origin.  Furthermore, a source's vertical units are typically in meters, so geodetic coordinate systems like WGS84 where horizontal units are in degrees, will produce a wildly scaled mesh in the z dimension.  It is recommended to use a projected coordinate system like UTM.  You can reproject your source's data from a geodetic to projected coordinate system using the GdalWarp component.",
-   "guid": "72f1c308-adb9-4638-87e6-d5cc0b4d4260",
+   "guid": "2f21e3ec-cb67-4d48-8a76-61170a5cb50c",
    "exposure": 2,
    "class": "Heron.ImportTopoLite",
    "image_size": [
@@ -3367,7 +3367,7 @@
    "name": "Export Vector",
    "nickname": "ExportVector",
    "tab": "GIS Import | Export",
-   "description": "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the WGS84 (EPSG:4326) spatial reference system. Inputs should adhere to the Simple Features Data Model where each feature, containing point(s), polyline(s), mesh(es) or a combination of these has data values for each field. Note exporting multiple goemetry types on the same branch (a geometry collection) may cause a shapefile export to fail.",
+   "description": "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the spatial reference system from Set SRS. KML is always in WGS84 (EPSG:4326), with heights above the ground, or above sea level if you choose that in the right-click menu. Inputs should adhere to the Simple Features Data Model where each feature, containing point(s), polyline(s), mesh(es) or a combination of these has data values for each field. Note a shapefile can only hold one type of geometry, so a mix of points, polylines and meshes is saved as several shapefiles.",
    "guid": "2a19f1f7-7630-4dd8-a58c-a45c8f22377c",
    "exposure": 4,
    "class": "Heron.ExportVector",
@@ -3397,7 +3397,7 @@
     {
      "name": "Fields",
      "nickname": "fields",
-     "description": "Fields of data associated with the vector data features.  A field type can be appended to each field name by adding a semicolon and field type where: \n0 = String \n1 = Integer (32-bit) \n2 = Double (real double-precision floating point number) \n3 = Date (YYYY-MM-DD hh:mm:ss) \nFor example 'Street; 0' would be a field named Street whose values are strings. And 'Address Number; 1' would be a field named Address Number whose values are integers.  If no type is specified the field type will default to a string.  \n\nFor KML exports, consider adding an 'altitudeMode' field with possible values of 'relativeToGround' or 'absolute' and an 'OGR_STYLE' field to control color and transparency via hexidicemal values (see ColorToHex component).",
+     "description": "Fields of data associated with the vector data features.  A field type can be appended to each field name by adding a semicolon and field type where: \n0 = String \n1 = Integer \n2 = Double (real double-precision floating point number) \n3 = Date (YYYY-MM-DD hh:mm:ss) \nFor example 'Street; 0' would be a field named Street whose values are strings. And 'Address Number; 1' would be a field named Address Number whose values are integers.  If no type is specified the field type will default to a string.  \n\nFor KML exports, consider adding an 'altitudeMode' field with possible values of 'relativeToGround' or 'absolute' and an 'OGR_STYLE' field to control color and transparency via hexidicemal values (see ColorToHex component).",
      "type": "Text",
      "access": "list",
      "optional": false,
@@ -3593,6 +3593,105 @@
      "description": "Longitude",
      "type": "Text",
      "access": "tree",
+     "optional": false,
+     "defaults": []
+    }
+   ]
+  },
+  {
+   "slug": "get-ogc-service-layers",
+   "name": "Get OGC Service Layers",
+   "nickname": "OGCLayers",
+   "tab": "GIS REST",
+   "description": "Discover the layers of a WMS (map images) or WFS (vector data) service.  These are standards of the Open Geospatial Consortium (OGC), used by many public agencies.  For ArcGIS REST services, use Get REST Service Layers.",
+   "guid": "cf855b58-bdfa-437b-be57-1b484a3b3213",
+   "exposure": 2,
+   "class": "Heron.OgcLayers",
+   "image_size": [
+    416,
+    320
+   ],
+   "inputs": [
+    {
+     "name": "Service URL",
+     "nickname": "serviceURL",
+     "description": "Address of the service, with or without the GetCapabilities part.  If it doesn't say whether it's a WMS or a WFS, both are tried.  Put WMS: or WFS: in front to choose one.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Search",
+     "nickname": "search",
+     "description": "Only list layers with these words in their name, title or description.",
+     "type": "Text",
+     "access": "item",
+     "optional": true,
+     "defaults": []
+    }
+   ],
+   "outputs": [
+    {
+     "name": "Service Info",
+     "nickname": "serviceInfo",
+     "description": "The service's type, title, description, provider, terms and limits.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Titles",
+     "nickname": "layerTitles",
+     "description": "Readable names of the layers.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Names",
+     "nickname": "layerNames",
+     "description": "Names the service uses for the layers.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Descriptions",
+     "nickname": "layerDescriptions",
+     "description": "What the service says about each layer.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Details",
+     "nickname": "layerDetails",
+     "description": "Each layer's type, coordinate systems, styles, formats, times and scales.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Extents",
+     "nickname": "layerExtents",
+     "description": "Outline of the area each layer covers, in the Heron SRS.  Empty for a layer whose area is unknown or doesn't fit in the Heron SRS.",
+     "type": "Curve",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Sources",
+     "nickname": "layerSources",
+     "description": "Text that GDAL opens each layer with.  WMS: is an image layer and WFS: is a vector layer.",
+     "type": "Text",
+     "access": "list",
      "optional": false,
      "defaults": []
     }
@@ -3818,7 +3917,7 @@
    "nickname": "RESTLayer",
    "tab": "GIS REST",
    "description": "Discover ArcGIS REST Service Layers",
-   "guid": "8f33d7b4-ff14-438a-b49b-7df895890bdd",
+   "guid": "988be60a-bb70-4da1-beb3-4e5128c42fc7",
    "exposure": 2,
    "class": "Heron.RESTLayer",
    "image_size": [
@@ -4053,6 +4152,277 @@
    ]
   },
   {
+   "slug": "get-wfs-vector",
+   "name": "Get WFS Vector",
+   "nickname": "WFSVector",
+   "tab": "GIS REST",
+   "description": "Download the features of a WFS (Web Feature Service) layer that are in each boundary, with their field values, in the Heron SRS.  Find layers with Get OGC Service Layers.  Downloads run in the background.",
+   "guid": "24cbf046-4eff-4c33-beec-3240241b2aa6",
+   "exposure": 2,
+   "class": "Heron.WfsVectorComponent",
+   "image_size": [
+    426,
+    280
+   ],
+   "inputs": [
+    {
+     "name": "Boundary",
+     "nickname": "boundary",
+     "description": "Boundary curve(s) in model coordinates.  Features that touch a boundary's bounding rectangle are downloaded whole.",
+     "type": "Curve",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Source",
+     "nickname": "layerSource",
+     "description": "The layer to download: a WFS: text from the Layer Sources output, or the Layer List, of Get OGC Service Layers.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Maximum Features",
+     "nickname": "maxFeatures",
+     "description": "The most features to download for each boundary.  A warning says when there are more.",
+     "type": "Integer",
+     "access": "item",
+     "optional": false,
+     "defaults": [
+      "10000"
+     ]
+    },
+    {
+     "name": "Filter",
+     "nickname": "filter",
+     "description": "Only download features whose values match, such as POPULATION > 50000 or NAME = 'Victoria'.  Uses the names in Field Names.  Empty for all.",
+     "type": "Text",
+     "access": "item",
+     "optional": true,
+     "defaults": []
+    },
+    {
+     "name": "Run",
+     "nickname": "run",
+     "description": "Download the features.",
+     "type": "Boolean",
+     "access": "item",
+     "optional": false,
+     "defaults": [
+      "False"
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "Info",
+     "nickname": "info",
+     "description": "Status messages, one branch for each boundary.",
+     "type": "Text",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Field Names",
+     "nickname": "fieldNames",
+     "description": "Names of the layer's data fields.",
+     "type": "Text",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Field Values",
+     "nickname": "fieldValues",
+     "description": "Data values, one branch for each feature: {boundary;layer;feature}.",
+     "type": "Text",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Feature Geometry",
+     "nickname": "featureGeometry",
+     "description": "Points, curves and meshes, one branch for each feature, with the same paths as Field Values.",
+     "type": "Geometry",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Query",
+     "nickname": "query",
+     "description": "What was asked of the service.",
+     "type": "Text",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Attribution",
+     "nickname": "attribution",
+     "description": "Credits for the data, to show with it.  Empty if the service doesn't give any.",
+     "type": "Text",
+     "access": "tree",
+     "optional": false,
+     "defaults": []
+    }
+   ]
+  },
+  {
+   "slug": "get-wms-raster",
+   "name": "Get WMS Raster",
+   "nickname": "WMSRaster",
+   "tab": "GIS REST",
+   "description": "Download a layer of a WMS (Web Map Service) for each boundary, as one image in the Heron SRS cut to the boundary.  Find layers with Get OGC Service Layers.  Outputs the image file, its frame and a textured mesh.  Downloads run in the background.",
+   "guid": "3923fd9e-80c0-41cb-b670-82614d41cbbf",
+   "exposure": 2,
+   "class": "Heron.WmsRasterComponent",
+   "image_size": [
+    372,
+    360
+   ],
+   "inputs": [
+    {
+     "name": "Boundary",
+     "nickname": "boundary",
+     "description": "Boundary (planar) in model coordinates.  Only its bounding rectangle is used.  Several boundaries give one image each.",
+     "type": "Curve",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Layer Source",
+     "nickname": "layerSource",
+     "description": "The layer to download: a WMS: text from the Layer Sources output, or the Layer List, of Get OGC Service Layers.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Resolution",
+     "nickname": "resolution",
+     "description": "Size of the image's longest side in pixels.  Many services draw different things at different scales, so this can also change what is shown.",
+     "type": "Integer",
+     "access": "item",
+     "optional": false,
+     "defaults": [
+      "1024"
+     ]
+    },
+    {
+     "name": "Style",
+     "nickname": "style",
+     "description": "Name of the layer's style, if it has several (see Layer Details).  Empty for the default.",
+     "type": "Text",
+     "access": "item",
+     "optional": true,
+     "defaults": []
+    },
+    {
+     "name": "Time",
+     "nickname": "time",
+     "description": "Time of the data, for a layer that has several (see Layer Details), such as 2024-06-01.  Empty for the default.",
+     "type": "Text",
+     "access": "item",
+     "optional": true,
+     "defaults": []
+    },
+    {
+     "name": "Folder",
+     "nickname": "folder",
+     "description": "Parent folder for the images.  They go in its WMSRaster subfolder.  Default: HeronCache in the system temp folder.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": [
+      "HeronCache in the temporary folder"
+     ]
+    },
+    {
+     "name": "Prefix",
+     "nickname": "prefix",
+     "description": "Prefix for the image file names, followed by the boundary's number.  Leave empty for names made from the inputs.",
+     "type": "Text",
+     "access": "item",
+     "optional": true,
+     "defaults": []
+    },
+    {
+     "name": "Run",
+     "nickname": "run",
+     "description": "Download the image.",
+     "type": "Boolean",
+     "access": "item",
+     "optional": false,
+     "defaults": [
+      "False"
+     ]
+    }
+   ],
+   "outputs": [
+    {
+     "name": "Info",
+     "nickname": "info",
+     "description": "Status messages.",
+     "type": "Text",
+     "access": "list",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Image",
+     "nickname": "image",
+     "description": "The image file (PNG).  Parts the service leaves empty are transparent.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Image Frame",
+     "nickname": "imageFrame",
+     "description": "Rectangle the image covers in the model, for mapping it onto geometry.",
+     "type": "Curve",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Mesh",
+     "nickname": "mesh",
+     "description": "A flat mesh of the boundary, with texture coordinates placing the image on it.",
+     "type": "Mesh",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Query",
+     "nickname": "query",
+     "description": "What was asked of the service, as the XML description GDAL opens.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    },
+    {
+     "name": "Attribution",
+     "nickname": "attribution",
+     "description": "Credits for the image, to show with it.  Empty if the service doesn't give any.",
+     "type": "Text",
+     "access": "item",
+     "optional": false,
+     "defaults": []
+    }
+   ]
+  },
+  {
    "slug": "coordinate-transformation",
    "name": "Coordinate Transformation",
    "nickname": "CT",
@@ -4235,7 +4605,7 @@
     {
      "name": "Set EAP",
      "nickname": "set",
-     "description": "Set the EarthAnchorPoint",
+     "description": "Set to true to set the EarthAnchorPoint.  Turning this on, or changing the location while it is on, also updates the other Heron components that use the location, like Update on Set SRS does.  Components with Run on will download again.",
      "type": "Boolean",
      "access": "item",
      "optional": false,
