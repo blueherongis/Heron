@@ -131,7 +131,7 @@ namespace Heron
         /// </summary>
         private static OgcService Service(string source, RasterResult result, CancellationToken cancel)
         {
-            try { return OgcServices.WmsDescription(source, cancel); }
+            try { return OgcServices.Description(source, cancel); }
             catch (Exception e) when (e is InvalidOperationException || e is TimeoutException)
             {
                 result.Info.Add("The service's description couldn't be read, so its credits and limits are unknown.  " + e.Message);

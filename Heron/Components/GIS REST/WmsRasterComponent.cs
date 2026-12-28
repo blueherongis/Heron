@@ -75,7 +75,7 @@ namespace Heron
             source = (source ?? "").Trim();
             if (source == "") { Fail("Layer Source is required.  Get one from Get OGC Service Layers."); return; }
             if (source.StartsWith("WFS:", StringComparison.OrdinalIgnoreCase))
-            { Fail("This is a layer of a WFS, which gives vector data, not images.  GdalOgr2Ogr can save it as a file for Import Vector."); return; }
+            { Fail("This is a layer of a WFS, which gives vector data, not images.  Use Get WFS Vector for it."); return; }
             if (!source.StartsWith("WMS:", StringComparison.OrdinalIgnoreCase))
             { Fail("The Layer Source should start with WMS:.  Get one from the Layer Sources output of Get OGC Service Layers."); return; }
             if (resolution < 16 || resolution > LargestResolution) { Fail("Resolution should be from 16 to " + LargestResolution + " pixels."); return; }

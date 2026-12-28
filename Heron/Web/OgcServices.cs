@@ -156,38 +156,37 @@ namespace Heron
             string url = AddParts(baseUrl, "SERVICE=" + type, version == null ? null : "VERSION=" + version, "REQUEST=GetCapabilities");
             XDocument xml = Download(url, cancel);
             var service = type == "WMS" ? ParseWms(xml) : ParseWfs(xml, baseUrl);
-            if (type == "WMS")
-            {
-                AddWmsSources(service, xml);
-                // Keep it for Get WMS Raster. The address in the Layer Sources comes from the service itself and can differ from
-                // the one typed in, so it is kept under both.
-                _wmsRead[SameAddress(baseUrl)] = service;
-                string source = service.Layers.Select(l => l.Source).FirstOrDefault(s => !string.IsNullOrEmpty(s));
-                if (source != null) _wmsRead[SameAddress(ParseAddress(source).BaseUrl)] = service;
-            }
+            if (type == "WMS") AddWmsSources(service, xml);
+
+            // Keep it for Get WMS Raster and Get WFS Vector. The address in the Layer Sources comes from the service itself and can
+            // differ from the one typed in, so it is kept under both.
+            _read[SameAddress(type, baseUrl)] = service;
+            foreach (string source in service.Layers.Select(l => l.Source).Where(s => !string.IsNullOrEmpty(s)).Take(1))
+                _read[SameAddress(type, ParseAddress(source).BaseUrl)] = service;
             return service;
         }
 
-        /// <summary>Descriptions of the WMS services read since Rhino started, by address. Reading one again replaces it.</summary>
-        private static readonly ConcurrentDictionary<string, OgcService> _wmsRead = new ConcurrentDictionary<string, OgcService>();
+        /// <summary>Descriptions of the services read since Rhino started, by address. Reading one again replaces it.</summary>
+        private static readonly ConcurrentDictionary<string, OgcService> _read = new ConcurrentDictionary<string, OgcService>();
 
-        /// <summary>Descriptions being read right now for Get WMS Raster.</summary>
-        private static readonly ConcurrentDictionary<string, Lazy<Task<OgcService>>> _wmsReading = new ConcurrentDictionary<string, Lazy<Task<OgcService>>>();
+        /// <summary>Descriptions being read right now for Get WMS Raster and Get WFS Vector.</summary>
+        private static readonly ConcurrentDictionary<string, Lazy<Task<OgcService>>> _reading = new ConcurrentDictionary<string, Lazy<Task<OgcService>>>();
 
         /// <summary>
-        /// The description of the WMS a Layer Source belongs to. If it was already read since Rhino started, usually by Get OGC
+        /// The description of the service a Layer Source belongs to. If it was already read since Rhino started, usually by Get OGC
         /// Service Layers, it isn't downloaded again. If several boundaries or components ask at once, they share one download.
         /// A failed one isn't kept, so the next try downloads it again.
         /// </summary>
-        internal static OgcService WmsDescription(string layerSource, CancellationToken cancel)
+        internal static OgcService Description(string layerSource, CancellationToken cancel)
         {
-            string address = ParseAddress(layerSource).BaseUrl, key = SameAddress(address);
-            if (_wmsRead.TryGetValue(key, out OgcService known)) return known;
-            var reading = _wmsReading.GetOrAdd(key, k => new Lazy<Task<OgcService>>(() => Task.Run(() =>
+            var (address, type, _) = ParseAddress(layerSource);
+            string key = SameAddress(type, address);
+            if (_read.TryGetValue(key, out OgcService known)) return known;
+            var reading = _reading.GetOrAdd(key, k => new Lazy<Task<OgcService>>(() => Task.Run(() =>
             {
                 // Not cancelled with the one that asked first, because others may be waiting for it. It has its own time limit.
-                try { return Read("WMS:" + address, s => { }, CancellationToken.None)[0]; }
-                finally { _wmsReading.TryRemove(k, out _); }
+                try { return Read(type + ":" + address, s => { }, CancellationToken.None)[0]; }
+                finally { _reading.TryRemove(k, out _); }
             })));
             try { reading.Value.Wait(cancel); }
             catch (AggregateException) { } // the next line gives the error itself
@@ -198,7 +197,7 @@ namespace Heron
         /// The same text for addresses that only differ in upper and lower case of the server or the parameter names, or in the
         /// parameters' order. All other parameters count, such as a key or map=.
         /// </summary>
-        private static string SameAddress(string baseUrl)
+        private static string SameAddress(string type, string baseUrl)
         {
             var uri = new Uri(baseUrl);
             var parts = uri.Query.TrimStart('?').Split('&').Where(p => p != "").Select(p =>
@@ -206,7 +205,7 @@ namespace Heron
                 int equals = p.IndexOf('=');
                 return equals < 0 ? p.ToLowerInvariant() : p.Substring(0, equals).ToLowerInvariant() + p.Substring(equals);
             });
-            return uri.GetLeftPart(UriPartial.Path) + "?" + string.Join("&", parts.OrderBy(p => p, StringComparer.Ordinal));
+            return type + ":" + uri.GetLeftPart(UriPartial.Path) + "?" + string.Join("&", parts.OrderBy(p => p, StringComparer.Ordinal));
         }
 
         private static string AddParts(string url, params string[] parts)
