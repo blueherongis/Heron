@@ -85,9 +85,10 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
+            string heronSrsForArcGis = SrsText.ForArcGis(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
@@ -134,9 +135,9 @@ namespace Heron
                 string restquery = URL +
                   ///legacy method for creating bounding box string
                   "bbox=" + imageBox.Min.X + "%2C" + imageBox.Min.Y + "%2C" + imageBox.Max.X + "%2C" + imageBox.Max.Y +
-                  "&bboxSR=" + heronSRSInt +
+                  "&bboxSR=" + heronSrsForArcGis +
                   size + //"&layers=&layerdefs=" +
-                  "&imageSR=" + heronSRSInt + //"&transparent=false&dpi=&time=&layerTimeOptions=" +
+                  "&imageSR=" + heronSrsForArcGis + //"&transparent=false&dpi=&time=&layerTimeOptions=" +
                   "&format=" + imageType;
                 string restqueryJSON = restquery + "&f=json";
                 string restqueryImage = restquery + "&f=image";
@@ -213,6 +214,14 @@ namespace Heron
                             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i}: the service couldn't provide the resolution asked for " +
                                 $"({Math.Round(askedWidth)} x {Math.Round(askedHeight)} pixels), because {limitReason}.  " +
                                 $"Downloaded the finest image it has instead: {Math.Round(width)} x {Math.Round(height)} pixels.");
+                        }
+
+                        ///A service that can't use a system without a number should say so, but don't place its image if it just used another one
+                        var gotSrs = jObj["extent"]?["spatialReference"];
+                        if (!SrsText.HasArcGisNumber(heronSRS) && (jObj["error"] != null || (gotSrs != null && gotSrs["wkt"] == null && gotSrs["wkt2"] == null)))
+                        {
+                            throw new Exception("This service can't make images in " + SrsText.Label(heronSRS) + ", which has no EPSG number.  " +
+                                "Try a system with one in Set SRS, such as UTM." + (jObj["error"]?["message"] == null ? "" : "  The service said: " + jObj["error"]["message"]));
                         }
 
                         if (jObj["extent"] != null)

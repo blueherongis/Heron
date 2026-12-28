@@ -64,6 +64,8 @@ namespace Heron
                 TilePreview.RegisterTexture(mat, image);
                 _materials[image] = mat;
             }
+            // Rhino shades a mesh by its normals, the direction each part faces. Without them the image is drawn almost black
+            if (mesh.Normals.Count != mesh.Vertices.Count) mesh.Normals.ComputeNormals();
             _meshes.Add(mesh); _mats.Add(mat);
             return null;
         }

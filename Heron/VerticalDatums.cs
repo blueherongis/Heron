@@ -37,6 +37,9 @@ namespace Heron
     {
         public const int Egm2008 = 3855;
         public const int Navd88 = 5703;
+        /// <summary>NAVD88 has its own codes for heights in feet (US survey feet and international feet).  The zero is the same, so
+        /// these become plain NAVD88; the unit is kept apart (see <see cref="FromSrs"/>).</summary>
+        public static int WithoutUnit(int code) => code == 6360 || code == 8228 ? Navd88 : code;
         public const int Ellipsoid = 4979;
         /// <summary>EGM96, the older worldwide sea level model that SRTM, ALOS and NASADEM heights use.</summary>
         public const int Egm96 = 5773;
@@ -194,7 +197,7 @@ namespace Heron
                 {
                     double u = srs.GetTargetLinearUnits("VERT_CS");
                     if (u > 0) units = u;
-                    return int.TryParse(srs.GetAuthorityCode("VERT_CS"), out int code) ? code : 0;
+                    return int.TryParse(srs.GetAuthorityCode("VERT_CS"), out int code) ? WithoutUnit(code) : 0;
                 }
                 if (srs.IsGeographic() == 1 && srs.GetAxesCount() == 3) return Ellipsoid;
             }
@@ -286,12 +289,13 @@ namespace Heron
         private readonly int _datum;
 
         /// <summary>datum is the EPSG code of a vertical datum (not EGM2008), or <see cref="VerticalDatums.Ellipsoid"/>.</summary>
-        public HeightOffset(int datum) { _datum = datum; }
+        public HeightOffset(int datum) { _datum = VerticalDatums.WithoutUnit(datum); }
 
         private const double Cell = 1.0 / 60;
         private OSGeo.OSR.CoordinateTransformation _toNavd, _toNad83, _toEgm;
         private OSGeo.OSR.SpatialReference _itrf, _navd, _nad83, _wgs, _egm, _other;
         private OSGeo.OSR.CoordinateTransformation _toOther;            // to any other datum
+        private double _otherUnits = 1;                                 // meters in its height unit: 0.3048 for one in feet
         private OSGeo.OSR.CoordinateTransformationOptions _options;
         private readonly Dictionary<long, double> _corners = new Dictionary<long, double>();
 
@@ -334,6 +338,8 @@ namespace Heron
                     ///catch below marks the corner as outside the grids.
                     if (_toOther == null) throw new InvalidOperationException("No conversion to " + VerticalDatums.Name(_datum));
                     _toOther.TransformPoint(navd);
+                    ///Some datums give heights in feet, and everything here is in meters
+                    navd[2] *= _otherUnits;
                 }
                 var egm = new[] { lon, lat, 0.0 };
                 _toEgm.TransformPoint(egm);
@@ -373,6 +379,8 @@ namespace Heron
                 try
                 {
                     _other = Srs("EPSG:4326+" + _datum);
+                    double units = _other.GetTargetLinearUnits("VERT_CS");
+                    if (units > 0) _otherUnits = units;
                     _options = new OSGeo.OSR.CoordinateTransformationOptions();
                     _options.SetBallparkAllowed(false);
                     _toOther = new OSGeo.OSR.CoordinateTransformation(_wgs, _other, _options);

@@ -1,6 +1,6 @@
 // Image frames: the rectangle an image covers in the model, and placing an image on meshes by it.
 // Cesium Raster, Google Raster and Slippy Raster all output an Image Frame: a rectangle in the Heron SRS, which in the
-// model can be a slightly slanted parallelogram (in UTM, say, the grid is turned a little from true north). Its first
+// model can be a slightly slanted parallelogram (images made before the grid north fix, in UTM for example). Its first
 // corner is the image's bottom left, the second its bottom right, the fourth its top left.
 // Used by the raster components (for their own meshes) and Cesium Topography (to drape an image on the terrain).
 

@@ -6,6 +6,7 @@ using OSGeo.OSR;
 using Rhino.Geometry;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Forms;
 
 
@@ -59,25 +60,25 @@ namespace Heron
             if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
-            /// Allow stitching of multiple topo raster files to avoid gaps between
-            string combinedVRT = "/vsimem/combined.tif";
-            Dataset datasource = Gdal.BuildVRT(combinedVRT, IMG_files.ToArray(), null, null, null);
+            ///Say so if a file is missing
+            string problem = IMG_files.Select(SourceFile.Problem).FirstOrDefault(p => p != null);
+            if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
+
+            /// Join several files into one grid, to avoid gaps between them.  Files in another coordinate system than the first are
+            /// converted to it (see TopoFiles.cs)
+            using var topoFiles = new TopoFiles(this, IMG_files);
+            Dataset datasource = topoFiles.Grid;
 
             //Dataset datasource = Gdal.Open(IMG_file, Access.GA_ReadOnly);
-            OSGeo.GDAL.Driver drv = datasource.GetDriver();
-
             if (datasource == null)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The vector datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The topography datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
                 return;
             }
 
             ///Get info about image
             string srcInfo = string.Empty;
-            List<string> infoOptions = new List<string> {
-                    "-stats"
-                    };
-            srcInfo = Gdal.GDALInfo(datasource, new GDALInfoOptions(infoOptions.ToArray()));
+            srcInfo = RasterSource.Info(datasource, IMG_files);
 
 
             ///Get the spatial reference of the input raster file and set to WGS84 if not known
@@ -129,7 +130,7 @@ namespace Heron
 
                 else
                 {
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: EPSG:" + sr.GetAttrValue("AUTHORITY", 1));
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: " + SrsText.Label(sr));
                 }
             }
             ///Kept for the "Set Heron SRS to this data's SRS" menu item
@@ -139,9 +140,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform heronToUserSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform userSRSToHeronTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
@@ -154,6 +155,8 @@ namespace Heron
             double[] invTransform = new double[6];
             datasource.GetGeoTransform(adfGeoTransform);
             Gdal.InvGeoTransform(adfGeoTransform, invTransform);
+            ///Kept for the whole file: the two above are filled again for each boundary's part of it
+            double[] fileToPixel = (double[])invTransform.Clone();
 
             int width = datasource.RasterXSize;
             int height = datasource.RasterYSize;
@@ -243,6 +246,20 @@ namespace Heron
                     "-projwin", $"{lonWest}", $"{latNorth}", $"{lonEast}", $"{latSouth}"
                 };
 
+                ///With Clip on, the mesh is cut to the boundary's rectangle at the end, the same one an image for this boundary covers.
+                ///The file's pixels can be turned from the Heron SRS, so read the pixels all around the rectangle and one more on each side
+                Polyline cutTo = clip ? DrapedImage.Frame(null, clippingBoundary, out _) : null;
+                if (cutTo != null)
+                {
+                    int[] window = PixelsAround(cutTo, userSRSToHeronTransform, revTransform, fileToPixel, datasource.RasterXSize, datasource.RasterYSize);
+                    if (window == null)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Boundary " + i + " is outside the topo dataset.");
+                        continue;
+                    }
+                    translateOptions = new List<string> { "-of", "GTiff", "-srcwin", $"{window[0]}", $"{window[1]}", $"{window[2]}", $"{window[3]}" };
+                }
+
                 bool noDataPresent = false;
                 if (fillNoData)
                 {
@@ -251,13 +268,13 @@ namespace Heron
 
                 using (Dataset clippedDataset = Gdal.wrapper_GDALTranslate(clippedTopoFile, datasource, new GDALTranslateOptions(translateOptions.ToArray()), null, null))
                 {
-                    ///Correct vertical units. Typically, vertical datum is in meters even if horizontal is feet.
-                    ///If the file names its vertical datum, that says the height unit (feet in some US files)
-                    var linearUnits = sr.GetLinearUnits();
-                    var verticalCorrection = 1.0;
-                    if (sr.IsVertical() == 0) { verticalCorrection = 1 / linearUnits; }
-                    else if (sr.IsCompound() == 1) { VerticalDatums.FromSrs(sr, out double heightUnits); verticalCorrection = heightUnits / linearUnits; }
-                     
+                    ///Heights go from the file's unit to the unit of the Heron SRS (from Set SRS), the same unit X and Y are in.
+                    ///If the file names its vertical datum, that says the height unit (feet in some US files).  Otherwise heights are
+                    ///taken to be in meters, as they usually are even when the file's X and Y are in feet
+                    VerticalDatums.FromSrs(sr, out double heightUnits);
+                    double heronUnits = heronSRS.IsGeographic() == 1 ? 1 : heronSRS.GetLinearUnits();
+                    double verticalCorrection = heightUnits / heronUnits;
+
                     Band band = clippedDataset.GetRasterBand(1);
                     width = clippedDataset.RasterXSize;
                     height = clippedDataset.RasterYSize;
@@ -268,6 +285,7 @@ namespace Heron
                     cCount.Append(new GH_Integer(width), path);
                     Mesh mesh = new Mesh();
                     List<Point3d> verts = new List<Point3d>();
+                    bool[] noDataAt = new bool[width * height];
                     //var vertsParallel = new System.Collections.Concurrent.ConcurrentDictionary<double[][], Point3d>(Environment.ProcessorCount, ((Urow - 1) * (Lrow - 1)));
 
                     double[] bits = new double[width * height];
@@ -285,10 +303,13 @@ namespace Heron
                                 if (fillNoData) { pixel = 0; }
                                 else { pixel = -9999; }
                                 noDataPresent = true;
+                                noDataAt[verts.Count] = !fillNoData;
                             }
 
-                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * col + adfGeoTransform[2] * row;
-                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * col + adfGeoTransform[5] * row;
+                            ///Where the height goes: the center of its pixel.  GDAL's six numbers (the geotransform) give the pixel's upper left
+                            ///corner, so half a pixel is added across and down
+                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * (col + 0.5) + adfGeoTransform[2] * (row + 0.5);
+                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * (col + 0.5) + adfGeoTransform[5] * (row + 0.5);
 
                             ///Height in the datum set in Set SRS (no-data stays as it is)
                             if (heights.Converts && !noData) pixel = heights.Convert(gcol, grow, pixel);
@@ -323,6 +344,19 @@ namespace Heron
 
                     }
 
+                    if (cutTo != null)
+                    {
+                        ///Only the faces along the boundary are cut.  The points inside stay where they are (see RectangleCut.cs)
+                        mesh = RectangleCut.Cut(verts.ToArray(), width, height, cutTo, noDataAt, true);
+                        if (mesh == null)
+                        {
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "There is no terrain inside boundary " + i + ".");
+                            band.Dispose();
+                            continue;
+                        }
+                    }
+                    else
+                    {
                     //Create meshes
                     //non Parallel
                     mesh.Vertices.UseDoublePrecisionVertices = true;
@@ -358,6 +392,7 @@ namespace Heron
 
                     mesh.Flip(true, true, true);
                     mesh.Compact();
+                    }
 
                     ///Texture coordinates from the image frame (given, or the one a raster component makes for this boundary),
                     ///and the image to drape, if any
@@ -382,8 +417,6 @@ namespace Heron
             srcInfo = heights.Describe(out string heightWarning) + Environment.NewLine + srcInfo;
             if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
             heights.Dispose();
-            ///Clean up
-            Gdal.Unlink("/vsimem/combined.tif");
 
             DA.SetDataTree(0, tMesh);
             DA.SetData(1, dsbox);
@@ -391,6 +424,29 @@ namespace Heron
         }
 
 
+
+        /// <summary>
+        /// The pixels of the file that cover a rectangle in the model, plus one more on each side: the first column and row, then how many
+        /// columns and rows.  Follows the sides of the rectangle, because they can be turned or curved in the file's coordinate system.
+        /// Null if the file has none there.
+        /// </summary>
+        private static int[] PixelsAround(Polyline rectangle, Transform modelToHeron, OSGeo.OSR.CoordinateTransformation heronToFile, double[] fileToPixel, int width, int height)
+        {
+            double left = double.MaxValue, top = double.MaxValue, right = double.MinValue, bottom = double.MinValue;
+            const int steps = 16;
+            for (int side = 0; side < 4; side++)
+                for (int k = 0; k < steps; k++)
+                {
+                    var p = rectangle[side] + (rectangle[side + 1] - rectangle[side]) * ((double)k / steps);
+                    p.Transform(modelToHeron);
+                    p = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d(p.X, p.Y, 0), heronToFile);
+                    double col = fileToPixel[0] + fileToPixel[1] * p.X + fileToPixel[2] * p.Y, row = fileToPixel[3] + fileToPixel[4] * p.X + fileToPixel[5] * p.Y;
+                    left = Math.Min(left, col); right = Math.Max(right, col); top = Math.Min(top, row); bottom = Math.Max(bottom, row);
+                }
+            int c0 = (int)Math.Max(0, Math.Floor(left) - 1), c1 = (int)Math.Min(width - 1, Math.Ceiling(right) + 1);
+            int r0 = (int)Math.Max(0, Math.Floor(top) - 1), r1 = (int)Math.Min(height - 1, Math.Ceiling(bottom) + 1);
+            return c1 <= c0 || r1 <= r0 ? null : new[] { c0, r0, c1 - c0 + 1, r1 - r0 + 1 };
+        }
 
         // ---- Draped image: textured preview and bake (only when an Image is given; otherwise Grasshopper's own preview) ----
         private readonly DrapedImage _drape = new DrapedImage();

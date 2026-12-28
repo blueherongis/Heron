@@ -26,6 +26,14 @@ namespace Heron.Utilities.Google3DTiles
         private static readonly Dictionary<string, DisplayMaterial> _displayByTexture = new Dictionary<string, DisplayMaterial>(StringComparer.OrdinalIgnoreCase);
         private static readonly object _lock = new object();
 
+        // Pictures with see-through parts, such as the PNGs of Get WMS Raster. Without being told, Rhino paints those parts white.
+        private static readonly HashSet<string> _seeThrough = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        /// <summary>Says that a texture file has see-through parts to show as such.</summary>
+        public static void RegisterSeeThrough(string texturePath) { lock (_lock) { _seeThrough.Add(texturePath); } }
+
+        private static bool IsSeeThrough(string texturePath) { lock (_lock) { return _seeThrough.Contains(texturePath); } }
+
         /// <summary>Remember which texture file a tile material uses (called where the material is created).</summary>
         public static void RegisterTexture(GH_Material material, string texturePath)
         {
@@ -52,8 +60,18 @@ namespace Heron.Utilities.Google3DTiles
             lock (_lock)
             {
                 if (_displayByTexture.TryGetValue(tex, out var dm)) return dm;
-                dm = new DisplayMaterial(System.Drawing.Color.White);
-                try { dm.SetBitmapTexture(tex, true); } catch { }
+                if (IsSeeThrough(tex))
+                {
+                    var m = new Material { DiffuseColor = System.Drawing.Color.White };
+                    m.SetBitmapTexture(tex);
+                    m.AlphaTransparency = true;
+                    dm = new DisplayMaterial(m);
+                }
+                else
+                {
+                    dm = new DisplayMaterial(System.Drawing.Color.White);
+                    try { dm.SetBitmapTexture(tex, true); } catch { }
+                }
                 _displayByTexture[tex] = dm;
                 return dm;
             }
@@ -108,6 +126,7 @@ namespace Heron.Utilities.Google3DTiles
                         {
                             var m = new Material { Name = name, DiffuseColor = System.Drawing.Color.White };
                             m.SetBitmapTexture(tex);
+                            if (IsSeeThrough(tex)) m.AlphaTransparency = true;
                             rm = Rhino.Render.RenderMaterial.CreateBasicMaterial(m, doc);
                             if (rm != null)
                             {

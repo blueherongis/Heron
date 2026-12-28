@@ -9,7 +9,7 @@ using Rhino.Geometry;
 
 namespace Heron
 {
-    public class SlippyTiles : HeronComponent
+    public class SlippyTiles : HeronComponent, IUsesHeronSrs
     {
         /// <summary>
         /// Initializes a new instance of the SlippyTiles class.
@@ -63,7 +63,10 @@ namespace Heron
             List<Point3d> boxPtList = new List<Point3d>();
 
             ///Get the tile coordinates for all tiles within boundary
-            var ranges = Convert.GetTileRange(boundaryBox, zoom);
+            if (!GdalConfiguration.Configure(this)) return;
+            if (ModelLocation.IsMissing(this)) return;
+            using var placement = new HeronPlacement();
+            var ranges = placement.TileRange(boundaryBox, zoom);
             var x_range = ranges.XRange;
             var y_range = ranges.YRange;
 
@@ -83,7 +86,7 @@ namespace Heron
                 {
                     string tileString = zoom + "-" + x + "-" + y;
                     tileID.Add(tileString);
-                    Polyline tileExtent = Heron.Convert.GetTileAsPolygon(zoom, y, x);
+                    Polyline tileExtent = placement.TileOutline(zoom, y, x);
                     tileExtents.Add(tileExtent);
                     double tileHeight = tileExtent[1].DistanceTo(tileExtent[2]);
 

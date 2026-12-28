@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace Heron
 {
-    public class MapboxIsochrone : HeronComponent
+    public class MapboxIsochrone : HeronComponent, IUsesHeronSrs
     {
         /// <summary>
         /// Initializes a new instance of the MapboxIsochrone class.
@@ -69,8 +69,12 @@ namespace Heron
             ///Setup location
             Point3d location = new Point3d();
             DA.GetData(0, ref location);
-            double lat = Heron.Convert.XYZToWGS(location).Y;
-            double lon = Heron.Convert.XYZToWGS(location).X;
+            if (!GdalConfiguration.Configure(this)) return;
+            if (ModelLocation.IsMissing(this)) return;
+            using var placement = new HeronPlacement();
+            Point3d wgsLocation = placement.ToWgs(location);
+            double lat = wgsLocation.Y;
+            double lon = wgsLocation.X;
 
             ///Setup contour style and unit type
             List<double> contourNums = new List<double>();
@@ -182,7 +186,8 @@ namespace Heron
             userSRS.SetFromUserInput("WGS84");
 
             ///These transforms move and scale in order to go from userSRS to XYZ and vice versa
-            Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToModelTransform(userSRS);
+            ///With a map grid such as UTM in Set SRS, the isochrones go into that first, so that they line up with everything else
+            Transform userSRSToModelTransform = placement.IsGrid ? placement.HeronToModel : Heron.Convert.GetUserSRSToModelTransform(userSRS);
 
 
             ///Construct URL query string
@@ -241,7 +246,7 @@ namespace Heron
                         ///TODO: look into using the SetCRS global variable here
                         if (geomUser.GetSpatialReference() == null) { geomUser.AssignSpatialReference(userSRS); }
 
-                        geomUser.TransformTo(userSRS);
+                        geomUser.TransformTo(placement.IsGrid ? placement.Srs : userSRS);
                         if (feat.GetGeometryRef() != null)
                         {
                             isochrones.AddRange(Heron.Convert.OgrGeomToGHGoo(geomUser, userSRSToModelTransform));

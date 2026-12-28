@@ -63,6 +63,8 @@ namespace Heron
         public List<string> Info = new List<string>();
         public string Attribution = "";
         public string Error;
+        public string Query = "";                             // what was asked of the service (Get WMS Raster only)
+        public List<string> Warnings = new List<string>();    // shown on the component; the image is still used (Get WMS Raster only)
     }
 
     public static class TileRaster

@@ -71,9 +71,9 @@ namespace Heron.Utilities.Google3DTiles
             _frameShift = FrameShift.For(_heronSrs);
             _heightUnits = HeightUnitsOf(_heronSrs);
 
-            ///Apply EAP to HeronSRS
-            _modelToHeronSrsTransform = Heron.Convert.GetModelToUserSRSTransform(_heronSrs);
-            _heronSrsToModelTransform = Heron.Convert.GetUserSRSToModelTransform(_heronSrs);
+            ///Apply EAP to HeronSRS, the same way as Import Vector, so tiles and images line up with vectors (see HeronPlacement.cs)
+            _modelToHeronSrsTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(_heronSrs);
+            _heronSrsToModelTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(_heronSrs);
 
             SetTransformEcefToLatLonHeight();
             SetTransformLatLonHeightToEcef();
@@ -118,30 +118,16 @@ namespace Heron.Utilities.Google3DTiles
         // Build min/max lon/lat via Heron for Info and Manifest
         public static (double minLon, double minLat, double maxLon, double maxLat) AoiToWgs(Rhino.Geometry.Polyline pl)
         {
-            double minLon = double.PositiveInfinity, minLat = double.PositiveInfinity;
-            double maxLon = double.NegativeInfinity, maxLat = double.NegativeInfinity;
-
-            foreach (var p in pl)
+            try
             {
-                Point3d w;
-                try
-                {
-                    w = Heron.Convert.XYZToWGS(p); // Heron EAP → WGS84
-                }
-                catch (Exception ex)
-                {
-                    throw new InvalidOperationException(
-                        "Failed to convert model coordinates to WGS84. This typically indicates that RhinoDoc.ActiveDoc or EarthAnchorPoint is null, " +
-                        "disposed, or improperly initialized. Ensure Rhino document is open and EarthAnchorPoint is set using Heron's SetEAP component.", ex);
-                }
-
-                minLon = Math.Min(minLon, w.X);
-                maxLon = Math.Max(maxLon, w.X);
-                minLat = Math.Min(minLat, w.Y);
-                maxLat = Math.Max(maxLat, w.Y);
+                using (var placement = new HeronPlacement()) return placement.AreaToWgs(pl);
             }
-
-            return (minLon, minLat, maxLon, maxLat);
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException(
+                    "Failed to convert model coordinates to WGS84. This typically indicates that RhinoDoc.ActiveDoc or EarthAnchorPoint is null, " +
+                    "disposed, or improperly initialized. Ensure Rhino document is open and EarthAnchorPoint is set using Heron's SetEAP component.", ex);
+            }
         }
 
         public static List<Point3d> AoiToEcefGdal(Polyline aoiModel)

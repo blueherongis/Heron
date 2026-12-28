@@ -79,12 +79,17 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int sourceSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + sourceSRSInt;
+            Message = SrsText.Label(heronSRS);
 
             ///Apply EAP to HeronSRS
-            Transform userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
-            Transform heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
+            ///Without an EAP there is nothing to apply yet: it is set from the data further down, and these are made then
+            Transform userSRSToHeronSRSTransform = Transform.Identity;
+            Transform heronSRSToUserSRSTransform = Transform.Identity;
+            if (ModelLocation.IsSet)
+            {
+                userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
+                heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
+            }
 
             ///Pair the branches of Boundary and File Path the way Grasshopper components usually do: branch 1 with branch 1,
             ///branch 2 with branch 2 and so on.  A tree with fewer branches (such as a single boundary for many files, or no
@@ -233,6 +238,7 @@ namespace Heron
                         Transform heronSRSToSourceSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(sourceSRS);
                         ///Need to refresh transform in this context in order to deal with scenario where no EAP is set yet--envelopePolyline returns null.  Not sure why the refresh is needed...
                         userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
+                        heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 
 
                         ///Get bounding box based on OGR envelope.  When using a different SRS from the source, the envelope will be skewed, so 
@@ -583,15 +589,7 @@ namespace Heron
                 {
                     sourceSRS = layer.GetSpatialRef();
                     sourceSRS.ExportToWkt(out spatialReference, null);
-                    try
-                    {
-                        int sourceSRSInt = Int16.Parse(sourceSRS.GetAuthorityCode(null));
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The source Spatial Reference System (SRS) from layer " + layer.GetName() + " is EPSG:" + sourceSRSInt + ".");
-                    }
-                    catch
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Failed to get an EPSG Spatial Reference System (SRS) integer from layer " + layer.GetName() + ".");
-                    }
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The source Spatial Reference System (SRS) from layer " + layer.GetName() + " is " + SrsText.Label(sourceSRS) + ".");
                 }
 
             }

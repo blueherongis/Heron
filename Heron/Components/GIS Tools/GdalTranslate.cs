@@ -87,14 +87,13 @@ namespace Heron
             OSGeo.GDAL.Gdal.AllRegister();
             ///Specific settings for getting WMS images
             OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
-            OSGeo.GDAL.Gdal.SetConfigOption("GDAL_SKIP", "WMS");
 
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Look for more information about options at:");
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "https://gdal.org/programs/gdal_translate.html");
 
             if (!string.IsNullOrEmpty(datasourceFileLocation))
             {
-                using (Dataset datasource = Gdal.Open(datasourceFileLocation, Access.GA_ReadOnly))
+                using (Dataset datasource = RasterSource.Open(datasourceFileLocation))
                 {
                     if (datasource == null)
                     {
@@ -136,10 +135,7 @@ namespace Heron
                     }
 
                     ///Get info about image
-                    List<string> infoOptions = new List<string> {
-                    "-stats"
-                    };
-                    datasourceInfo = Gdal.GDALInfo(datasource, new GDALInfoOptions(infoOptions.ToArray()));
+                    datasourceInfo = RasterSource.Info(datasource);
 
                     if (!string.IsNullOrEmpty(dstFileLocation))
                     {
@@ -153,7 +149,7 @@ namespace Heron
                         else
                         {
                             Dataset dst = Gdal.wrapper_GDALTranslate(dstFileLocation, datasource, new GDALTranslateOptions(translateOptions), null, null);
-                            dstInfo = Gdal.GDALInfo(dst, new GDALInfoOptions(infoOptions.ToArray()));
+                            dstInfo = RasterSource.Info(dst);
                             dst.Dispose();
                             dstOutput = dstFileLocation;
                         }

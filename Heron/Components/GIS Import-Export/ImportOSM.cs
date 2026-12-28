@@ -66,6 +66,8 @@ namespace Heron
 
             string osmFilePath = string.Empty;
             DA.GetData<string>("OSM Data Location", ref osmFilePath);
+            string problem = SourceFile.Problem(osmFilePath);
+            if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
 
             List<string> filterWords = new List<string>();
             DA.GetDataList<string>(2, filterWords);
@@ -87,9 +89,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference osmSRS = new OSGeo.OSR.SpatialReference("");
             osmSRS.SetFromUserInput("WGS84");
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
@@ -111,13 +113,13 @@ namespace Heron
             Point3d min = new Point3d();
             if (boundary != null)
             {
-                Point3d maxM = boundary.GetBoundingBox(true).Corner(true, false, true);
-                maxM.Transform(heronToUserSRSTransform);
-                max = Heron.Convert.OSRTransformPoint3dToPoint3d(maxM, revTransform);
-
-                Point3d minM = boundary.GetBoundingBox(true).Corner(false, true, true);
-                minM.Transform(heronToUserSRSTransform);
-                min = Heron.Convert.OSRTransformPoint3dToPoint3d(minM, revTransform);
+                ///Go all around the boundary's box.  Where the map grid is turned from true north, two of its corners aren't enough:
+                ///features near the other two would be left out.  As before, max holds west and north, min holds east and south
+                using var placement = new HeronPlacement();
+                BoundingBox box = boundary.GetBoundingBox(true);
+                var area = placement.AreaToWgs(new Rectangle3d(Plane.WorldXY, box.Min, box.Max).ToPolyline());
+                max = new Point3d(area.minLon, area.maxLat, 0);
+                min = new Point3d(area.maxLon, area.minLat, 0);
             }
 
             /// get extents (why is this not part of OsmSharp?)

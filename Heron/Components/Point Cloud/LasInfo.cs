@@ -7,7 +7,7 @@ using Rhino.Geometry;
 namespace Heron
 {
     /// <summary>Runs lasinfo from LAStools on a LAS or LAZ file.  Grasshopper stays usable while it runs.</summary>
-    public class LasInfo : HeronComponent
+    public class LasInfo : HeronComponent, IUsesHeronSrs
     {
         public LasInfo()
           : base("Las Info", "LasInfo",

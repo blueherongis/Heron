@@ -72,6 +72,12 @@ namespace Heron
             return Transform.Unset;
         }
 
+        /// <summary>True for a flat map grid, such as UTM or State Plane; false for latitude and longitude, such as WGS84.</summary>
+        public static bool IsGrid(OSGeo.OSR.SpatialReference srs) => srs.IsProjected() != 0 || srs.IsLocal() != 0;
+
+        ///Only for deprecated components, which keep placing things as they always did.  Use GetUserSRSToHeronSRSTransform instead.
+        ///With a map grid such as UTM, this one takes a point half a degree to the east as "east", which is neither grid north nor
+        ///quite true north, so what it places is turned a little from everything else (see HeronPlacement.cs).
         public static Transform GetUserSRSToModelTransform(OSGeo.OSR.SpatialReference userSRS)
         {
             ///TODO: Check what units the userSRS is in and coordinate with the scaling function.  Currently only accounts for a userSRS in meters.
