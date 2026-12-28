@@ -64,9 +64,10 @@ namespace Heron
             string problem = IMG_files.Select(SourceFile.Problem).FirstOrDefault(p => p != null);
             if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
 
-            /// Allow stitching of multiple topo raster files to avoid gaps between
-            string combinedVRT = "/vsimem/combined.tif";
-            Dataset datasource = Gdal.BuildVRT(combinedVRT, IMG_files.ToArray(), null, null, null);
+            /// Join several files into one grid, to avoid gaps between them.  Files in another coordinate system than the first are
+            /// converted to it (see TopoFiles.cs)
+            using var topoFiles = new TopoFiles(this, IMG_files);
+            Dataset datasource = topoFiles.Grid;
 
             //Dataset datasource = Gdal.Open(IMG_file, Access.GA_ReadOnly);
             if (datasource == null)
@@ -416,8 +417,6 @@ namespace Heron
             srcInfo = heights.Describe(out string heightWarning) + Environment.NewLine + srcInfo;
             if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
             heights.Dispose();
-            ///Clean up
-            Gdal.Unlink("/vsimem/combined.tif");
 
             DA.SetDataTree(0, tMesh);
             DA.SetData(1, dsbox);

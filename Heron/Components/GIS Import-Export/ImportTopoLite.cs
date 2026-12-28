@@ -51,12 +51,12 @@ namespace Heron
             if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
-            /// Allow stitching of multiple topo raster files to avoid gaps between
-            string combinedVRT = "/vsimem/combined.tif";
-            Dataset datasource = Gdal.BuildVRT(combinedVRT, IMG_files.ToArray(), null, null, null);
+            /// Join several files into one grid, to avoid gaps between them.  Files in another coordinate system than the first are
+            /// converted to it (see TopoFiles.cs)
+            using var topoFiles = new TopoFiles(this, IMG_files);
+            Dataset datasource = topoFiles.Grid;
             
             //Dataset datasource = Gdal.Open(combinedVRT, Access.GA_ReadOnly);
-            OSGeo.GDAL.Driver drv = datasource.GetDriver();
 
 
             if (datasource == null)
@@ -309,8 +309,6 @@ namespace Heron
             /// End clipping boundary loop
 
             datasource.Dispose();
-            ///Clean up
-            Gdal.Unlink("/vsimem/combined.tif");
 
             DA.SetDataTree(0, tMesh);
             DA.SetData(1, dsbox);
