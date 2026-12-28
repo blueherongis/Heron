@@ -64,7 +64,7 @@ namespace Heron
         public string Attribution = "";
         public string Error;
         public string Query = "";                             // what was asked of the service (Get WMS Raster only)
-        public List<string> Warnings = new List<string>();    // shown on the component; the image is still used (Get WMS Raster only)
+        public List<string> Warnings = new List<string>();    // shown on the component; the image is still used
     }
 
     public static class TileRaster
@@ -86,13 +86,15 @@ namespace Heron
 
             string tileFolder = Path.Combine(req.Folder, "tiles", src.CacheName, z.ToString());
             var files = new ConcurrentDictionary<(int, int), string>();
-            int downloaded = 0, fromDisk = 0, missing = 0, done = 0;
+            int downloaded = 0, fromDisk = 0, missing = 0, done = 0, notImages = 0;
+            string problem = null; // what was wrong with a tile that isn't an image
             var tiles = new List<(int X, int Y)>();
             for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) tiles.Add((x, y));
             Parallel.ForEach(tiles, new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct }, t =>
             {
                 string path = Path.Combine(tileFolder, t.X.ToString(), t.Y + "." + src.Extension);
-                if (File.Exists(path) && new FileInfo(path).Length > 0) { files[(t.X, t.Y)] = path; Interlocked.Increment(ref fromDisk); }
+                // A file that isn't an image, such as a web page kept by an earlier version, is downloaded again
+                if (File.Exists(path) && WebErrors.ImageProblem(path) == null) { files[(t.X, t.Y)] = path; Interlocked.Increment(ref fromDisk); }
                 else
                 {
                     var bytes = Download(src, src.Url(z, t.X, t.Y));
@@ -100,9 +102,22 @@ namespace Heron
                     else
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(path));
-                        File.WriteAllBytes(path, bytes);
-                        files[(t.X, t.Y)] = path;
-                        Interlocked.Increment(ref downloaded);
+                        // Under another name first, so that only a real image is kept as a tile
+                        string part = path + "." + Guid.NewGuid().ToString("N") + ".part";
+                        File.WriteAllBytes(part, bytes);
+                        string wrong = WebErrors.ImageProblem(part);
+                        if (wrong == null)
+                        {
+                            File.Move(part, path, true);
+                            files[(t.X, t.Y)] = path;
+                            Interlocked.Increment(ref downloaded);
+                        }
+                        else
+                        {
+                            File.Delete(part);
+                            problem = wrong;
+                            Interlocked.Increment(ref notImages);
+                        }
                     }
                 }
                 int d = Interlocked.Increment(ref done);
@@ -111,6 +126,13 @@ namespace Heron
             ct.ThrowIfCancellationRequested();
             res.Info.Add($"Tiles: {tiles.Count} at zoom {z} ({nx} x {ny}); from disk cache: {fromDisk}, downloaded: {downloaded}" +
                          (missing > 0 ? $", not available: {missing} (left white)" : ""));
+
+            // Single missing tiles are normal, for example over the sea, and stay white. Without any tile there is no image to make.
+            if (files.IsEmpty)
+                throw new Exception(notImages > 0 ? "The service didn't send map tiles.  " + problem
+                    : $"The service has no tiles for this area at zoom {z}.  Try another zoom level, or check the service's address.");
+            if (notImages > 0)
+                res.Warnings.Add($"{notImages} of {tiles.Count} tiles weren't images and were left white.  " + problem);
 
             // 2. One image, warped to the Heron SRS and cut to the boundary.
             progress?.Invoke("Building image");
@@ -273,12 +295,12 @@ namespace Heron
         {
             for (int attempt = 0; attempt < 2; attempt++)
             {
-                using (var resp = CesiumIon.Send(HttpMethod.Get, url, src.Bearer?.Invoke()))
+                using (var resp = Ask(url, src.Bearer?.Invoke()))
                 {
                     int code = (int)resp.StatusCode;
                     if (code == 404 || code == 204) return null;
                     if (code == 401 && src.Unauthorized != null && attempt == 0) { src.Unauthorized(); continue; }
-                    if (!resp.IsSuccessStatusCode) throw new Exception($"HTTP {code} when downloading tiles from {src.Name}.");
+                    if (!resp.IsSuccessStatusCode) throw Refused(resp, url, $"Tiles from {src.Name}");
                     var bytes = resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult();
                     return bytes.Length == 0 ? null : bytes;
                 }
@@ -286,12 +308,26 @@ namespace Heron
             return null;
         }
 
+        /// <summary>Sends a request, with a plain message if the service can't be reached or doesn't answer in time.</summary>
+        private static HttpResponseMessage Ask(string url, string bearer)
+        {
+            try { return CesiumIon.Send(HttpMethod.Get, url, bearer); }
+            catch (Exception e) when (e is HttpRequestException || e is OperationCanceledException) { throw WebErrors.Explain(e, 100, WebErrors.KeysIn(url)); }
+        }
+
+        /// <summary>The error for a request the service refused, starting with what was asked for.</summary>
+        private static Exception Refused(HttpResponseMessage resp, string url, string what)
+        {
+            var why = WebErrors.FromStatus((int)resp.StatusCode, resp.Content.ReadAsStringAsync().GetAwaiter().GetResult(), WebErrors.KeysIn(url));
+            return new Exception(what + " couldn't be downloaded.  " + why.Message, why);
+        }
+
         /// <summary>Text from a web address (with a bearer token, or null), throwing if the answer is an error.</summary>
         public static string GetText(string url, string bearer, string what)
         {
-            using (var resp = CesiumIon.Send(HttpMethod.Get, url, bearer))
+            using (var resp = Ask(url, bearer))
             {
-                if (!resp.IsSuccessStatusCode) throw new Exception($"HTTP {(int)resp.StatusCode} when reading {what}.");
+                if (!resp.IsSuccessStatusCode) throw Refused(resp, url, char.ToUpperInvariant(what[0]) + what.Substring(1));
                 return resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
             }
         }

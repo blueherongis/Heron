@@ -607,8 +607,8 @@ namespace Heron
 
                 if (layer == null)
                 {
-                    Console.WriteLine("Couldn't fetch advertised layer " + layerIndex);
-                    System.Environment.Exit(-1);
+                    ///Say so and leave it out.  SolveInstance stops at this layer
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Layer " + layerIndex + " of this file couldn't be read.");
                 }
                 else
                 {

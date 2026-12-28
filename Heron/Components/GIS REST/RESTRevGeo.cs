@@ -112,6 +112,11 @@ namespace Heron
             OSGeo.OSR.CoordinateTransformation revTransform = new OSGeo.OSR.CoordinateTransformation(heronSRS, osmSRS);
 
 
+            ///Points that got no answer, and the reason.  After three in a row the service itself has a problem, so the rest aren't asked
+            int failed = 0, failedInARow = 0, asked = 0;
+            string reason = null;
+            var warnings = new List<string>();
+
             for (int a = 0; a < xyz.Branches.Count; a++)
             {
                 IList branch = xyz.Branches[a];
@@ -125,8 +130,31 @@ namespace Heron
                     string webrequest = "https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?location=" + geopt.X + "%2C+" + geopt.Y + "&distance=200&outSR=&f=pjson";
 
                     //Synchronous method
-                    string output = GetData("https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/reverseGeocode?location=" + geopt.X + "%2C+" + geopt.Y + "&distance=200&outSR=&f=pjson");
-                    JObject ja = JObject.Parse(output);
+                    asked++;
+                    JObject ja = null;
+                    if (failedInARow < 3)
+                    {
+                        try
+                        {
+                            ja = WebErrors.GetJson(webrequest);
+                            failedInARow = 0;
+                        }
+                        catch (WebServiceException e)
+                        {
+                            ///Also when there is no address near the point: the service answers that with an error
+                            reason = e.Message;
+                            failedInARow = e.ServiceIsDown ? failedInARow + 1 : 0;
+                            warnings.Add("Point " + (asked - 1) + ": no address.  " + e.Message);
+                        }
+                    }
+                    if (ja == null || ja["address"] == null || ja["location"] == null)
+                    {
+                        ///Keep an empty place for it in every output, so the other points' addresses still line up
+                        failed++;
+                        foreach (var tree in new[] { addressTree, neighborhoodTree, cityTree, regionTree, postalTree, countryTree, latTree, lonTree })
+                            tree.Append(new GH_String(""), path);
+                        continue;
+                    }
 
                     //Delegate method
                     //IAsyncResult jaInvoke = del.BeginInvoke(webrequest, null, null);
@@ -148,6 +176,11 @@ namespace Heron
                 }
             }
 
+            ///One error if nothing worked, otherwise a warning for each that failed
+            if (failed < asked) foreach (string warning in warnings) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
+            if (failedInARow >= 3 || (failed > 0 && failed == asked))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failed + " of " + asked + " points got no address.  " + reason);
+
             if (addressTree == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "No Candidate locations found");
@@ -166,18 +199,6 @@ namespace Heron
 
             }
 
-        }
-
-        public static string GetData(string qst)
-        {
-            try
-            {
-                return HeronHttp.GetString(qst);
-            }
-            catch
-            {
-                return "Something went wrong getting data from the Service";
-            }
         }
 
         protected override System.Drawing.Bitmap Icon

@@ -146,6 +146,7 @@ namespace Heron
             DA.SetDataList(0, result.Info);
             DA.SetData(4, result.Attribution);
             if (result.Error != null) { AnyError = true; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, result.Error); return; }
+            foreach (string warning in result.Warnings) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
             if (!File.Exists(result.ImagePath)) return;
 
             var mesh = AddPreview(boundary, frame, result.PreviewPath);

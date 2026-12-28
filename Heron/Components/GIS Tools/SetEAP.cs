@@ -122,10 +122,15 @@ namespace Heron
                 }
                 else if (!string.IsNullOrEmpty(address) && string.IsNullOrEmpty(latString) && string.IsNullOrEmpty(lonString))
                 {
-                    string output = Heron.Convert.HttpToJson("https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?Address=" + address + "&f=pjson");
-                    JObject ja = JObject.Parse(output);
+                    JObject ja;
+                    try { ja = WebErrors.GetJson("https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?Address=" + address + "&f=pjson"); }
+                    catch (WebServiceException e)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The Point of Interest couldn't be looked up, so the EarthAnchorPoint wasn't changed.  " + e.Message);
+                        return;
+                    }
 
-                    if (ja["candidates"].Count() < 1)
+                    if (ja["candidates"] == null || ja["candidates"].Count() < 1)
                     {
                         AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "No Cadidate location found for this address");
                         DA.SetData("Earth Anchor Point", lonlatString);

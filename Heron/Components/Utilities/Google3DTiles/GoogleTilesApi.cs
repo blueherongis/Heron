@@ -110,7 +110,10 @@ namespace Heron.Utilities.Google3DTiles
                     // Count every request that reached Google, successful or not.
                     System.Threading.Interlocked.Increment(ref _rootNetworkFetchCount);
                     if (!resp.IsSuccessStatusCode)
-                        throw new Exception($"HTTP {(int)resp.StatusCode} when fetching root tileset.");
+                        {
+                        var why = WebErrors.FromStatus((int)resp.StatusCode, resp.Content.ReadAsStringAsync().GetAwaiter().GetResult(), apiKey);
+                        throw new Exception("Google's 3D Tiles couldn't be opened.  " + why.Message, why);
+                    }
                     json = resp.Content.ReadAsStringAsync().GetAwaiter().GetResult();
                 }
 

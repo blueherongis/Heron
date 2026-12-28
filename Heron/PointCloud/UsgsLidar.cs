@@ -93,7 +93,7 @@ namespace Heron
                     {
                         Directory.CreateDirectory(cacheFolder);
                         string part = path + "." + Guid.NewGuid().ToString("N") + ".part";
-                        HeronHttp.DownloadFile(IndexUrl, part);
+                        HeronHttp.DownloadFile(IndexUrl, part, WebErrors.AnyDataProblem);
                         File.Move(part, path, true);
                     }
                     // Offline: an older copy will do.
@@ -253,12 +253,12 @@ namespace Heron
             Parallel.ForEach(order, new ParallelOptions { MaxDegreeOfParallelism = 6, CancellationToken = ct }, i =>
             {
                 string path = Path.Combine(folder, "ept-data", nodes[i].Key + ".laz");
-                if (File.Exists(path) && new FileInfo(path).Length > 0) Interlocked.Increment(ref fromDisk);
+                if (File.Exists(path) && WebErrors.LasProblem(path) == null) Interlocked.Increment(ref fromDisk);
                 else
                 {
                     Directory.CreateDirectory(Path.GetDirectoryName(path));
                     string part = path + "." + Guid.NewGuid().ToString("N") + ".part"; // only a whole file takes the node's name
-                    HeronHttp.DownloadFile(Bucket + name + "/ept-data/" + nodes[i].Key + ".laz", part);
+                    HeronHttp.DownloadFile(Bucket + name + "/ept-data/" + nodes[i].Key + ".laz", part, WebErrors.LasProblem);
                     File.Move(part, path, true);
                     Interlocked.Increment(ref downloaded);
                 }
@@ -439,8 +439,9 @@ namespace Heron
         /// </summary>
         private static string GetText(string url, string local)
         {
-            if (File.Exists(local)) return File.ReadAllText(local);
+            if (File.Exists(local) && WebErrors.AnyDataProblem(local) == null) return File.ReadAllText(local);
             string text = HeronHttp.GetString(url, 60);
+            WebErrors.ReadJson(text); // stops here if it is a web page or an error, so that isn't kept
             Directory.CreateDirectory(Path.GetDirectoryName(local));
             File.WriteAllText(local, text);
             return text;

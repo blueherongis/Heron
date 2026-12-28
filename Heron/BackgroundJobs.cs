@@ -69,8 +69,9 @@ namespace Heron
                             }));
                         });
                     }
-                    catch (OperationCanceledException) { return; }
-                    catch (Exception ex) { res = onError(ex); }
+                    // Stopped on purpose.  A web request that ran out of time also ends this way, but that is an error to show
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                    catch (Exception ex) { res = onError(WebErrors.Explain(ex)); }
                     if (ct.IsCancellationRequested) return;
                     Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
                     {

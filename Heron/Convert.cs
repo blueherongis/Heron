@@ -777,11 +777,11 @@ namespace Heron
         }
 
         ///Returns an empty string if the download worked, otherwise the reason it did not
-        public static string DownloadHttpImage(string URL, string filename)
+        public static string DownloadHttpImage(string URL, string filename, Func<string, string> check = null)
         {
             try
             {
-                HeronHttp.DownloadFile(URL, filename);
+                HeronHttp.DownloadFile(URL, filename, check);
             }
             catch (Exception e)
             {

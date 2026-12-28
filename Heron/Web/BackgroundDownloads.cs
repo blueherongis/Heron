@@ -49,8 +49,9 @@ namespace Heron
             Done = false;
         }
 
+        /// <param name="check">Returns what is wrong with the file, or null.  A file with a problem isn't kept.</param>
         /// <summary>Starts a download.  The first one in a solution replaces any that are still running from an earlier solution.</summary>
-        public void Start(string url, string filename)
+        public void Start(string url, string filename, Func<string, string> check = null)
         {
             var uri = new Uri(url);
 
@@ -72,11 +73,11 @@ namespace Heron
                 string error = null;
                 try
                 {
-                    await HeronHttp.DownloadFileAsync(uri, filename, (received, total) => OnUiThread(cancel, () => _showProgress(received, total)), cancel);
+                    await HeronHttp.DownloadFileAsync(uri, filename, (received, total) => OnUiThread(cancel, () => _showProgress(received, total)), cancel, check);
                 }
                 catch (Exception e)
                 {
-                    error = "Download failed. " + e.Message;
+                    error = "Download failed.  " + e.Message;
                 }
                 OnUiThread(cancel, () => Finished(filename, error));
             });

@@ -63,10 +63,21 @@ namespace Heron
             //get json from rest service
             string restquery = URL + "?f=pjson";
 
-            string result = HeronHttp.GetString(restquery);
-
             //parse json into a description and list of layer values
-            JObject j = JObject.Parse(result);
+            JObject j;
+            try { j = WebErrors.GetJson(restquery); }
+            catch (System.Net.Http.HttpRequestException e) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Message); return; }
+            catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "This isn't a complete web address: " + WebErrors.HideKeys(URL));
+                return;
+            }
+            if (!(j["layers"] is JArray))
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The service's answer has no list of layers.  The address should be that of an ArcGIS map or feature service, " +
+                    "and usually ends in MapServer or FeatureServer.");
+                return;
+            }
             List<string> layerKey = new List<string>();
             List<int> layerInt = new List<int>();
             List<string> layerUrl = new List<string>();
