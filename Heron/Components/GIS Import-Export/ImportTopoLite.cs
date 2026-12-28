@@ -194,6 +194,18 @@ namespace Heron
                 double latNorth = clipperMin.Y;
                 double latSouth = clipperMax.Y;
 
+                ///Heights are at pixel centers, half a pixel in, so start one pixel earlier too.  The mesh then still covers the boundary.
+                ///Never past the file's edges, where there are no heights to read
+                ///(a boundary that misses the file altogether is left alone, and gives the warning above)
+                bool overlaps = lonWest < dsMax.X && lonEast > dsMin.X && latSouth < dsMax.Y && latNorth > dsMin.Y;
+                if (clip && overlaps)
+                {
+                    lonWest = Math.Max(lonWest - pixelWidth, dsMin.X);
+                    latNorth = Math.Min(latNorth + pixelHeight, dsMax.Y);
+                    lonEast = Math.Min(lonEast, dsMax.X);
+                    latSouth = Math.Max(latSouth, dsMin.Y);
+                }
+
                 string spatialReference = string.Empty;
                 sr.ExportToWkt(out spatialReference, null);
 
@@ -241,8 +253,10 @@ namespace Heron
                                 noDataPresent = true;
                             }
 
-                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * col + adfGeoTransform[2] * row;
-                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * col + adfGeoTransform[5] * row;
+                            ///Where the height goes: the center of its pixel.  GDAL's six numbers (the geotransform) give the pixel's upper left
+                            ///corner, so half a pixel is added across and down
+                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * (col + 0.5) + adfGeoTransform[2] * (row + 0.5);
+                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * (col + 0.5) + adfGeoTransform[5] * (row + 0.5);
 
                             Point3d pt = new Point3d(gcol, grow, pixel);
 
@@ -315,7 +329,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("72F1C308-ADB9-4638-87E6-D5CC0B4D4260"); }
+            get { return new Guid("2F21E3EC-CB67-4D48-8A76-61170A5CB50C"); }
         }
     }
 }

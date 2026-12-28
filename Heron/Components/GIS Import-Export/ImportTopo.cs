@@ -305,8 +305,10 @@ namespace Heron
                                 noDataAt[verts.Count] = !fillNoData;
                             }
 
-                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * col + adfGeoTransform[2] * row;
-                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * col + adfGeoTransform[5] * row;
+                            ///Where the height goes: the center of its pixel.  GDAL's six numbers (the geotransform) give the pixel's upper left
+                            ///corner, so half a pixel is added across and down
+                            double gcol = adfGeoTransform[0] + adfGeoTransform[1] * (col + 0.5) + adfGeoTransform[2] * (row + 0.5);
+                            double grow = adfGeoTransform[3] + adfGeoTransform[4] * (col + 0.5) + adfGeoTransform[5] * (row + 0.5);
 
                             ///Height in the datum set in Set SRS (no-data stays as it is)
                             if (heights.Converts && !noData) pixel = heights.Convert(gcol, grow, pixel);
