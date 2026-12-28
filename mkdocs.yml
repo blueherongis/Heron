@@ -57,6 +57,7 @@ nav:
   - Guides:
       - Datums primer: datums-primer.md
       - How Import Topo reads a GeoTIFF: import-topo-geotiff.md
+      - Why tiles and images moved: grid-north.md
       - How Decimate Topography works: decimate-walkthrough.md
 
 validation:
