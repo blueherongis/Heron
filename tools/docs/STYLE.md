@@ -14,7 +14,7 @@ copy.
 | Links in dark mode | `#5CC4EC` | `docs/assets/heron.css` |
 | Links in light mode | `#00719A` | `docs/assets/heron.css` |
 | Links under the mouse | `#0084B4`, or `#90D8F0` in dark mode | `docs/assets/heron.css` |
-| Canvas behind animations and pictures of Grasshopper | `#F1F1EC`, or `#8C9BA3` in dark mode | `docs/assets/heron.css` |
+| Canvas behind animations and pictures of Grasshopper | `#F1F1EC`, 50% transparent, or `#8C9BA3`, 75% transparent, in dark mode | `docs/assets/heron.css` |
 | Groups in Grasshopper | `#0084B4`, alpha 50 | each example file |
 | Note panels in Grasshopper | `#FAEBB4` | each example file |
 | Input panels in Grasshopper | white | each example file |
