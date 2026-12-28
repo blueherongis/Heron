@@ -18,7 +18,8 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
         {
-            pManager.AddBooleanParameter("Set EAP", "set", "Set the EarthAnchorPoint", GH_ParamAccess.item, false);
+            pManager.AddBooleanParameter("Set EAP", "set", "Set to true to set the EarthAnchorPoint.  Turning this on, or changing the location while it is on, " +
+                "also updates the other Heron components that use the location, like Update on Set SRS does.  Components with Run on will download again.", GH_ParamAccess.item, false);
             pManager.AddTextParameter("Point of Interest", "poi", "Point of interest or address with which to set the EarthAnchorPoint. " +
                 "If a point of interest or address is supplied, this component will query the ESRI geolocation service and set the EAP to the first coordinates in the list of candidates.  " +
                 "If the Point of Interest starts with \"EPSG:\" or \"epsg:\", the component will set the EAP to the origin of the specified coordinate system.", GH_ParamAccess.item);
@@ -35,6 +36,9 @@ namespace Heron
             pManager.AddNumberParameter("Latitude", "LAT", "Latitude of the EarthAnchorPoint", GH_ParamAccess.item);
             pManager.AddNumberParameter("Longitude", "LON", "Longitude of the EarthAnchorPoint", GH_ParamAccess.item);
         }
+
+        /// <summary>Whether Set was on the last time this ran.  Null if it hasn't run yet.</summary>
+        private bool? _wasOn;
 
         protected override void SolveInstance(IGH_DataAccess DA)
         {
@@ -150,10 +154,17 @@ namespace Heron
                 if ((ePt.EarthBasepointLatitude > -90) && (ePt.EarthBasepointLatitude < 90) && (ePt.EarthBasepointLongitude > -180) && (ePt.EarthBasepointLongitude < 180))
                 {
                     //set new EAP
+                    var old = Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint;
+                    bool changed = !old.EarthLocationIsSet() || old.EarthBasepointLatitude != ePt.EarthBasepointLatitude || old.EarthBasepointLongitude != ePt.EarthBasepointLongitude;
                     Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint = ePt;
+                    ///Update the components that use the location when it is a new one, or when Set was just turned on.  Not each time
+                    ///this runs: opening a file with Set on would otherwise download everything twice
+                    if (changed || _wasOn == false) ModelLocation.Changed(this);
                 }
 
             }
+
+            _wasOn = EAP;
 
             //check if EAP has been set and if so what is it
             if (!Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint.EarthLocationIsSet())

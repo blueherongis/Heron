@@ -129,6 +129,7 @@ namespace Heron
                 osmSRS.SetFromUserInput("WGS84");
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
 
+                if (ModelLocation.IsMissing(this)) return;
                 ///Apply EAP to HeronSRS
                 Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 

@@ -506,15 +506,7 @@ namespace Heron
                 {
                     sourceSRS = layer.GetSpatialRef();
                     sourceSRS.ExportToWkt(out spatialReference, null);
-                    try
-                    {
-                        int sourceSRSInt = Int16.Parse(sourceSRS.GetAuthorityCode(null));
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The source Spatial Reference System (SRS) from layer " + layer.GetName() + " is EPSG:" + sourceSRSInt + ".");
-                    }
-                    catch
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Failed to get an EPSG Spatial Reference System (SRS) integer from layer " + layer.GetName() + ".");
-                    }
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The source Spatial Reference System (SRS) from layer " + layer.GetName() + " is " + SrsText.Label(sourceSRS) + ".");
                 }
 
             }

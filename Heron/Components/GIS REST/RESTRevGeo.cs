@@ -34,7 +34,7 @@ using Newtonsoft.Json.Serialization;
 
 namespace Heron
 {
-    public class RESTRevGeo : HeronComponent
+    public class RESTRevGeo : HeronComponent, IUsesHeronSrs
     {
         //Class Constructor
         public RESTRevGeo() : base("ESRI REST Service Reverse Geocode", "RESTRevGeo", "Get the closest addresses to XY coordinates using the ESRI reverse geocode service.", "GIS REST")
@@ -104,6 +104,7 @@ namespace Heron
             osmSRS.SetFromUserInput("WGS84");
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 

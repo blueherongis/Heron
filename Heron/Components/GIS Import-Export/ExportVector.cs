@@ -142,8 +142,7 @@ namespace Heron
                 OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
                 heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-                int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-                Message = "EPSG:" + heronSRSInt;
+                Message = SrsText.Label(heronSRS);
 
                 ///Use WGS84 spatial reference
                 OSGeo.OSR.SpatialReference dst = new OSGeo.OSR.SpatialReference("");
@@ -437,11 +436,21 @@ namespace Heron
                     //"-dsco", "SHAPE_REWIND_ON_WRITE=YES"
                     };
 
+                ///The GeoJSON in memory can only name a system by its number.  Without one GDAL would take the coordinates for longitude and
+                ///latitude, so say what they are.  A shapefile can describe any system.  The other formats get longitude and latitude
+                var srsOptions = new List<string>();
+                if (string.IsNullOrEmpty(heronSRS.GetAuthorityCode(null)))
+                {
+                    heronSRS.ExportToWkt(out string heronWkt, null);
+                    if (drvType == "ESRI Shapefile") srsOptions.AddRange(new[] { "-a_srs", heronWkt });
+                    else srsOptions.AddRange(new[] { "-s_srs", heronWkt, "-t_srs", "EPSG:4326" });
+                }
+
                 Dataset src = Gdal.OpenEx("/vsimem/out.geojson", 0, null, null, null);
 
                 if (drvType != "ESRI Shapefile")
                 {
-                    Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.ToArray()), null, null);
+                    Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
                     destDataset.Dispose();
                     shpPathList.Add(shpPath);
                 }
@@ -462,7 +471,7 @@ namespace Heron
                         {
                             ogr2ogrOptions.AddRange(new List<string> { "-lco", "SHPT=ARCZ" });
                         }
-                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.ToArray()), null, null);
+                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
                         destDataset.Dispose();
                         shpPathList.Add(shpPath);
                     }
@@ -489,7 +498,7 @@ namespace Heron
                             ogr2ogrShpOptionsPts.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOINT' OR OGR_GEOMETRY='POINT'", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
                             //ogr2ogrShpOptionsPts.AddRange(new List<string> { "-dialect", "sqlite", "-sql", "select * from " + filename + " where GeometryType(geometry) in ('POINT','MULTIPOINT')", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
 
-                            Dataset destDatasetPoint = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPts.ToArray()), null, null);
+                            Dataset destDatasetPoint = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPts.Concat(srsOptions).ToArray()), null, null);
                             destDatasetPoint.Dispose();
                         }
 
@@ -507,7 +516,7 @@ namespace Heron
                             ogr2ogrShpOptionsLines.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='LINESTRING' OR OGR_GEOMETRY='MULTILINESTRING'", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
                             //ogr2ogrShpOptionsLines.AddRange(new List<string> { "-dialect", "sqlite", "-sql", "select * from " + filename + " where GeometryType(geometry) in ('LINESTRING','MULTILINESTRING')", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
 
-                            Dataset destDatasetLinestring = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsLines.ToArray()), null, null);
+                            Dataset destDatasetLinestring = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsLines.Concat(srsOptions).ToArray()), null, null);
                             destDatasetLinestring.Dispose();
                         }
 
@@ -524,7 +533,7 @@ namespace Heron
                                 };
                             //ogr2ogrShpOptionsPolygons.AddRange(new List<string> { "-where", "ogr_geometry=POLYGON", "-where", "ogr_geometry=MULTIPOLYGON", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
                             ogr2ogrShpOptionsPolygons.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOLYGON25D' OR OGR_GEOMETRY='POLYGON25D'", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetPolygon = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPolygons.ToArray()), null, null);
+                            Dataset destDatasetPolygon = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPolygons.Concat(srsOptions).ToArray()), null, null);
                             destDatasetPolygon.Dispose();
                         }
 
@@ -544,7 +553,7 @@ namespace Heron
                             ogr2ogrShpOptionsGCPts.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
                             //ogr2ogrShpOptionsGCPts.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOINT' OR OGR_GEOMETRY='POINT'", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
 
-                            Dataset destDatasetGCPoints = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPts.ToArray()), null, null);
+                            Dataset destDatasetGCPoints = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPts.Concat(srsOptions).ToArray()), null, null);
                             destDatasetGCPoints.Dispose();
 
                             ///export lines
@@ -558,7 +567,7 @@ namespace Heron
                                 };
                             ogr2ogrShpOptionsGCLines.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
                             //ogr2ogrShpOptionsGCLines.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTILINESTRING25D' OR OGR_GEOMETRY='LINESTRING25D'", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetGCLines = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCLines.ToArray()), null, null);
+                            Dataset destDatasetGCLines = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCLines.Concat(srsOptions).ToArray()), null, null);
                             destDatasetGCLines.Dispose();
 
                             ///export meshes
@@ -573,7 +582,7 @@ namespace Heron
                                 };
                             ogr2ogrShpOptionsGCPolygons.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
                             //ogr2ogrShpOptionsGCPolygons.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOLYGON' OR OGR_GEOMETRY='POLYGON'", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetGCPolygons = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPolygons.ToArray()), null, null);
+                            Dataset destDatasetGCPolygons = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPolygons.Concat(srsOptions).ToArray()), null, null);
                             destDatasetGCPolygons.Dispose();
 
                         }

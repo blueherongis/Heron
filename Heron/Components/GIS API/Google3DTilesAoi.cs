@@ -131,6 +131,7 @@ namespace Heron
 
             // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
+            if (ModelLocation.IsMissing(this)) return;
             GeoUtils.SetSpatialReferences();
 
             Curve boundary = null;

@@ -51,7 +51,7 @@ namespace Heron
 
                 var builder = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
                     .SetBasePath(executingDirectory)
-                    .AddJsonFile("appsettings.json", true, true)
+                    .AddJsonFile("appsettings.json", true, false) ///false: don't watch the file for changes, see LoadKeys
                     .AddEnvironmentVariables()
                     .AddUserSecrets("6aefc65d-9849-4d4f-b9a7-16d77517db86");
                 ///HeronAppSettings.json is missing from a build made without secrets.json.  Carry on without the keys in that case.
@@ -184,11 +184,14 @@ namespace Heron
         }
 
         /// <summary>
-        /// Call LoadKeys() to load in secrets 
+        /// Call LoadKeys() to load in secrets.  They are read once and kept, as they don't change while Rhino is running.
+        /// Before, every call left something behind that watched the settings file.  When the file changed, .NET waited and read it
+        /// again, sometimes on Rhino's main thread, which could hold up Rhino.
         /// </summary>
         public static void LoadKeys()
         {
-            
+            if (!string.IsNullOrEmpty(OpenTopographyAPIKey)) return;
+
             var services = Heron.HeronConfig.ServiceProviderBuilder.GetServiceProvider();
             var options = services.GetRequiredService<IOptions<HeronConfiguration>>();
 

@@ -54,9 +54,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
@@ -76,15 +76,27 @@ namespace Heron
                 BoundingBox bbox = boundary[i].GetBoundingBox(false);
                 bbox.Transform(heronToUserSRSTransform);
 
+                ///Ask in the Heron SRS.  If it has no number, not every service knows it.  Then ask in longitude and latitude (4326), which
+                ///they all know.  The features are moved to the Heron SRS below either way
+                string askIn = "4326";
+                if (SrsText.HasArcGisNumber(heronSRS)) askIn = SrsText.ForArcGis(heronSRS);
+                else
+                {
+                    using var placement = new HeronPlacement();
+                    BoundingBox model = boundary[i].GetBoundingBox(false);
+                    var area = placement.AreaToWgs(new Rectangle3d(Plane.WorldXY, model.Min, model.Max).ToPolyline());
+                    bbox = new BoundingBox(area.minLon, area.minLat, 0, area.maxLon, area.maxLat, 0);
+                }
+
                 string restquery = URL +
                   "query?where=&text=&objectIds=&time=&geometry=" + bbox.Min.X + "%2C" + bbox.Min.Y + "%2C" + bbox.Max.X + "%2C" + bbox.Max.Y +
-                  "&geometryType=esriGeometryEnvelope&inSR=" + heronSRSInt +
+                  "&geometryType=esriGeometryEnvelope&inSR=" + askIn +
                   "&spatialRel=esriSpatialRelIntersects" +
                   "&relationParam=&outFields=*" +
                   "&returnGeometry=true" +
                   "&maxAllowableOffset=" +
                   "&geometryPrecision=" +
-                  "&outSR=" + heronSRSInt +
+                  "&outSR=" + askIn +
                   "&returnIdsOnly=false" +
                   "&returnCountOnly=false" +
                   "&orderByFields=" +
@@ -106,6 +118,7 @@ namespace Heron
                     if (dataSource == null)
                     {
                         AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The vector datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
+                        continue;
                     }
 
 

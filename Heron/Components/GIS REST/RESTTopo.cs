@@ -124,13 +124,14 @@ namespace Heron
 
             ///Set transform from input spatial reference to Heron spatial reference
             ///TODO: verify the userSRS is valid
-            OSGeo.OSR.SpatialReference wgsSRS = new OSGeo.OSR.SpatialReference("");
-            wgsSRS.SetFromUserInput("WGS84");
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
+            ///ArcGIS services give the heights in the Heron SRS.  If it has no number, not every service knows it, so then ask in longitude
+            ///and latitude, as for the other services.  Import Topo moves the heights to the Heron SRS
+            bool askInHeronSrs = SrsText.HasArcGisNumber(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform userSRSToModelTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 
@@ -156,16 +157,10 @@ namespace Heron
                 ///Get dem frame for given boundary
                 Point3d min = offsetB.GetBoundingBox(true).Min;
                 Point3d max = offsetB.GetBoundingBox(true).Max;
-                OSGeo.OGR.Geometry minOGR = Heron.Convert.Point3dToOgrPoint(min, userSRSToModelTransform);
-                minOGR.AssignSpatialReference(heronSRS);
-                minOGR.TransformTo(wgsSRS);
-                OSGeo.OGR.Geometry maxOGR = Heron.Convert.Point3dToOgrPoint(max, userSRSToModelTransform) ;
-                maxOGR.AssignSpatialReference(heronSRS);
-                maxOGR.TransformTo(wgsSRS);
 
                 double west = 0.0, south = 0.0, east = 0.0, north = 0.0;
                 ///Query opentopography.org
-                if (topoURL.Contains("arcgis"))
+                if (topoURL.Contains("arcgis") && askInHeronSrs)
                 {
                     min.Transform(userSRSToModelTransform);
                     max.Transform(userSRSToModelTransform);
@@ -176,16 +171,18 @@ namespace Heron
                 }
                 else
                 {
-                    west = minOGR.GetX(0);
-                    south = minOGR.GetY(0);
-                    east = maxOGR.GetX(0);
-                    north = maxOGR.GetY(0);
+                    ///All around the box, as two corners aren't enough where the map grid is turned from true north
+                    using var placement = new HeronPlacement();
+                    (west, south, east, north) = placement.AreaToWgs(new Rectangle3d(Plane.WorldXY, min, max).ToPolyline());
                 }
 
 
                 string tQ = String.Format(topoURL, west, south, east, north);
-                tQ = tQ.Replace("bboxSR=4326", "bboxSR=" + heronSRSInt);
-                tQ = tQ.Replace("imageSR=4326", "imageSR=" + heronSRSInt);
+                if (askInHeronSrs)
+                {
+                    tQ = tQ.Replace("bboxSR=4326", "bboxSR=" + SrsText.ForArcGis(heronSRS));
+                    tQ = tQ.Replace("imageSR=4326", "imageSR=" + SrsText.ForArcGis(heronSRS));
+                }
 
                 if (topoURL.Contains("portal.opentopography.org"))
                 {

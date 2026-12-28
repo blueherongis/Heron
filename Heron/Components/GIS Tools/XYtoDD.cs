@@ -35,9 +35,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference wgsSRS = new OSGeo.OSR.SpatialReference("");
             wgsSRS.SetFromUserInput("WGS84");
             //AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
             Transform heronToWgsSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(wgsSRS);

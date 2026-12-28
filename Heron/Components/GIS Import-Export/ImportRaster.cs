@@ -62,9 +62,9 @@ namespace Heron
             OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
 
             ///Read in the raster data
+            string problem = SourceFile.Problem(sourceFileLocation);
+            if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
             Dataset datasource = RasterSource.Open(sourceFileLocation);
-            OSGeo.GDAL.Driver drv = datasource.GetDriver();
-
             string srcInfo = string.Empty;
 
             if (datasource == null)
@@ -122,7 +122,7 @@ namespace Heron
                     }
 
                 }
-                else { AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: EPSG:" + sr.GetAttrValue("AUTHORITY", 1)); }
+                else { AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: " + SrsText.Label(sr)); }
             }
 
             ///Get info about image
@@ -132,9 +132,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform heronToUserSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform userSRSToHeronTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);

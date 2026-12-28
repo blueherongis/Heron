@@ -150,6 +150,7 @@ namespace Heron
 
             // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
+            if (ModelLocation.IsMissing(this)) return;
             GeoUtils.SetSpatialReferences();
 
             List<GH_Point> poisGH = new List<GH_Point>(); // Allow for null point values

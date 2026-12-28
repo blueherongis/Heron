@@ -70,6 +70,7 @@ namespace Heron
             Point3d location = new Point3d();
             DA.GetData(0, ref location);
             if (!GdalConfiguration.Configure(this)) return;
+            if (ModelLocation.IsMissing(this)) return;
             using var placement = new HeronPlacement();
             Point3d wgsLocation = placement.ToWgs(location);
             double lat = wgsLocation.Y;

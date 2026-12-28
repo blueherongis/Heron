@@ -160,16 +160,18 @@ namespace Heron
             GeoUtils.SetSpatialReferences();
             var aoi = GeoUtils.GetAoiBoundingPolyline(boundary);
             if (aoi == null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Invalid boundary."); return; }
-            var wgs = GeoUtils.AoiToWgs(aoi);
             // Where an image goes without an Image Frame: the frame Mapbox Raster, Slippy Raster and the other raster
             // components make for the same boundary (see ImageFrame.cs), so their images line up.
+            // The terrain is cut to this rectangle too, so an image covers it exactly.
             var boundaryFrame = ImageFrame.ForBoundary(aoi, out _);
+            var wgs = GeoUtils.AoiToWgs(boundaryFrame);
             var req = new TopoRequest
             {
                 Service = service, Token = token, Zoom = zoom, Folder = folder,
                 West = wgs.minLon, South = wgs.minLat, East = wgs.maxLon, North = wgs.maxLat,
                 HeronSrs = HeronSRS.Instance.SRS, VerticalDatum = HeronSRS.Instance.VerticalDatum,
-                ToModel = GeoUtils._heronSrsToModelTransform, HeightUnits = GeoUtils._heightUnits
+                ToModel = GeoUtils._heronSrsToModelTransform, HeightUnits = GeoUtils._heightUnits,
+                Trim = boundaryFrame
             };
 
             // Everything that changes the result: inputs, and where the model sits on the Earth.
@@ -218,6 +220,8 @@ namespace Heron
             public int Zoom, VerticalDatum;
             public double West, South, East, North, HeightUnits;
             public Transform ToModel;
+            /// <summary>The rectangle in the model to cut the mesh to.</summary>
+            public Polyline Trim;
         }
 
         private const int TileSize = 512;
@@ -293,11 +297,16 @@ namespace Heron
             var service = req.Service;
             int z = req.Zoom;
 
-            // 1. The tiles that cover the boundary, and the boundary's corners in tile pixels (fractions of a tile).
+            // 1. The pixels that cover the boundary, counted from the map's top left corner, and the tiles they are in.  A pixel's
+            // height is at its center, half a pixel in, so there is one more pixel on each side: the mesh then always reaches past
+            // the boundary, and is cut to it at the end.
             var nw = Convert.DegToNumPixel(req.North, req.West, z);
             var se = Convert.DegToNumPixel(req.South, req.East, z);
-            int x0 = (int)Math.Floor(nw[0]), y0 = (int)Math.Floor(nw[1]);
-            int x1 = (int)Math.Floor(se[0]), y1 = (int)Math.Floor(se[1]);
+            long last = (long)TileSize * (1 << z) - 1;
+            long Pixel(double tileNumber, int margin) => Math.Max(0, Math.Min(last, (long)Math.Floor(tileNumber * TileSize - 0.5) + margin));
+            long left = Pixel(nw[0], -1), top = Pixel(nw[1], -1), right = Pixel(se[0], 2), bottom = Pixel(se[1], 2);
+            int x0 = (int)(left / TileSize), y0 = (int)(top / TileSize);
+            int x1 = (int)(right / TileSize), y1 = (int)(bottom / TileSize);
             int nx = x1 - x0 + 1, ny = y1 - y0 + 1;
             if (nx * ny > MaxTiles) throw new Exception($"{nx * ny} tiles needed at zoom {z}, more than {MaxTiles}. Use a smaller boundary or a lower zoom.");
 
@@ -358,10 +367,10 @@ namespace Heron
             }
             ct.ThrowIfCancellationRequested();
 
-            // 3. The mesh: one vertex per pixel inside the boundary's rectangle.
+            // 3. The mesh: one vertex per pixel.
             progress?.Invoke("Building mesh");
-            int c0 = Math.Max(0, (int)Math.Floor((nw[0] - x0) * TileSize)), r0 = Math.Max(0, (int)Math.Floor((nw[1] - y0) * TileSize));
-            int c1 = Math.Min(w - 1, (int)Math.Ceiling((se[0] - x0) * TileSize)), r1 = Math.Min(h - 1, (int)Math.Ceiling((se[1] - y0) * TileSize));
+            int c0 = (int)(left - (long)x0 * TileSize), r0 = (int)(top - (long)y0 * TileSize);
+            int c1 = (int)(right - (long)x0 * TileSize), r1 = (int)(bottom - (long)y0 * TileSize);
             int cols = c1 - c0 + 1, rows = r1 - r0 + 1;
             int n = cols * rows;
             var lon = new double[n]; var lat = new double[n]; var hz = new double[n];
@@ -421,16 +430,19 @@ namespace Heron
                         pt.Transform(req.ToModel);
                         verts[i] = pt;
                     }
-                    var mesh = new Mesh();
-                    mesh.Vertices.AddVertices(verts);
-                    for (int c = 1; c < cols; c++)
-                        for (int r = 1; r < rows; r++)
-                            mesh.Faces.AddFace((c - 1) * rows + r - 1, (c - 1) * rows + r, c * rows + r, c * rows + r - 1);
+                    ct.ThrowIfCancellationRequested();
+
+                    // 4. Cut to the boundary's rectangle.  The pixels line up with the map tiles, not with the Heron SRS, so in UTM
+                    // for example the mesh is turned a little and its edges stick out past the boundary.  An image only covers the
+                    // boundary, and Rhino repeats an image outside the area it covers.  Only the faces along the edge are cut; the
+                    // points inside stay where they are, with the heights from the data (see RectangleCut.cs).
+                    var mesh = RectangleCut.Cut(verts, cols, rows, req.Trim);
+                    if (mesh == null) throw new Exception("There is no terrain inside the boundary.");
                     mesh.Normals.ComputeNormals();
                     res.Mesh = mesh;
                 }
             }
-            res.Info.Add($"Mesh: {cols} x {rows} points");
+            res.Info.Add($"Mesh: {res.Mesh.Vertices.Count:N0} points, cut to the boundary's rectangle");
             if (sources.Count > 0)
                 res.Info.Add("Data: " + string.Join(", ", sources.Values.SelectMany(t => t.Split(',')).Select(t => t.Trim()).Where(t => t.Length > 0).Distinct()));
             res.Attribution = service.Credit(sources.Values);

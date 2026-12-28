@@ -394,6 +394,7 @@ namespace Heron
 
             // Set up the coordinate conversions for this solve (see GeoUtils.cs).
             // Make sure global HeronSRS is being used.
+            if (ModelLocation.IsMissing(this)) return;
             GeoUtils.SetSpatialReferences();
 
             // Meshes in memory are in model coordinates: drop them if the geolocation setup changed.

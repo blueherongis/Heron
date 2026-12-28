@@ -93,8 +93,7 @@ namespace Heron
 
                 try
                 {
-                    int sourceSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-                    Message = "EPSG:" + sourceSRSInt + (vertical == VerticalDatums.Egm2008 ? "" : " + " + VerticalDatums.Name(vertical));
+                    Message = SrsText.Label(heronSRS) + (vertical == VerticalDatums.Egm2008 ? "" : " + " + VerticalDatums.Name(vertical));
                 }
                 catch
                 {
@@ -225,13 +224,16 @@ namespace Heron
 
         /// <summary>
         /// Recomputes every component in the document that uses the Heron SRS: those that implement IUsesHeronSrs,
-        /// and the older ones named in HeronSrsComponents. Used by Update and by the button.
+        /// and the older ones named in HeronSrsComponents. Used by Update here and by Set EAP.
         /// </summary>
-        internal static void ExpireSrsComponents(GH_Document doc)
+        internal static void ExpireSrsComponents(GH_Document doc) => ExpireSrsComponents(doc, null);
+
+        /// <summary>The same, but leaving out the objects with the ids given.</summary>
+        internal static void ExpireSrsComponents(GH_Document doc, HashSet<Guid> except)
         {
             if (doc == null) return;
             var named = new HashSet<IGH_DocumentObject>(doc.FindObjects(HeronSrsComponents, 1000));
-            foreach (var obj in doc.Objects.Where(o => o is IUsesHeronSrs || named.Contains(o)).ToList())
+            foreach (var obj in doc.Objects.Where(o => o is IUsesHeronSrs || named.Contains(o)).Where(o => except == null || !except.Contains(o.InstanceGuid)).ToList())
                 obj.ExpireSolution(false);
         }
 

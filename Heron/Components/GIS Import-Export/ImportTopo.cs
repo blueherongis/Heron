@@ -6,6 +6,7 @@ using OSGeo.OSR;
 using Rhino.Geometry;
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Windows.Forms;
 
 
@@ -59,16 +60,18 @@ namespace Heron
             if (!Heron.GdalConfiguration.Configure(this)) return;
             OSGeo.GDAL.Gdal.AllRegister();
 
+            ///Say so if a file is missing
+            string problem = IMG_files.Select(SourceFile.Problem).FirstOrDefault(p => p != null);
+            if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
+
             /// Allow stitching of multiple topo raster files to avoid gaps between
             string combinedVRT = "/vsimem/combined.tif";
             Dataset datasource = Gdal.BuildVRT(combinedVRT, IMG_files.ToArray(), null, null, null);
 
             //Dataset datasource = Gdal.Open(IMG_file, Access.GA_ReadOnly);
-            OSGeo.GDAL.Driver drv = datasource.GetDriver();
-
             if (datasource == null)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The vector datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The topography datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
                 return;
             }
 
@@ -126,7 +129,7 @@ namespace Heron
 
                 else
                 {
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: EPSG:" + sr.GetAttrValue("AUTHORITY", 1));
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Data source SRS: " + SrsText.Label(sr));
                 }
             }
             ///Kept for the "Set Heron SRS to this data's SRS" menu item
@@ -136,9 +139,9 @@ namespace Heron
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            int heronSRSInt = Int16.Parse(heronSRS.GetAuthorityCode(null));
-            Message = "EPSG:" + heronSRSInt;
+            Message = SrsText.Label(heronSRS);
 
+            if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
             Transform heronToUserSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
             Transform userSRSToHeronTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);

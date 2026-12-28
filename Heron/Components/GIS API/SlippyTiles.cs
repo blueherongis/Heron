@@ -64,6 +64,7 @@ namespace Heron
 
             ///Get the tile coordinates for all tiles within boundary
             if (!GdalConfiguration.Configure(this)) return;
+            if (ModelLocation.IsMissing(this)) return;
             using var placement = new HeronPlacement();
             var ranges = placement.TileRange(boundaryBox, zoom);
             var x_range = ranges.XRange;
