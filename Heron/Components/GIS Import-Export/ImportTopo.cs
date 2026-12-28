@@ -154,6 +154,8 @@ namespace Heron
             double[] invTransform = new double[6];
             datasource.GetGeoTransform(adfGeoTransform);
             Gdal.InvGeoTransform(adfGeoTransform, invTransform);
+            ///Kept for the whole file: the two above are filled again for each boundary's part of it
+            double[] fileToPixel = (double[])invTransform.Clone();
 
             int width = datasource.RasterXSize;
             int height = datasource.RasterYSize;
@@ -243,6 +245,20 @@ namespace Heron
                     "-projwin", $"{lonWest}", $"{latNorth}", $"{lonEast}", $"{latSouth}"
                 };
 
+                ///With Clip on, the mesh is cut to the boundary's rectangle at the end, the same one an image for this boundary covers.
+                ///The file's pixels can be turned from the Heron SRS, so read the pixels all around the rectangle and one more on each side
+                Polyline cutTo = clip ? DrapedImage.Frame(null, clippingBoundary, out _) : null;
+                if (cutTo != null)
+                {
+                    int[] window = PixelsAround(cutTo, userSRSToHeronTransform, revTransform, fileToPixel, datasource.RasterXSize, datasource.RasterYSize);
+                    if (window == null)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Boundary " + i + " is outside the topo dataset.");
+                        continue;
+                    }
+                    translateOptions = new List<string> { "-of", "GTiff", "-srcwin", $"{window[0]}", $"{window[1]}", $"{window[2]}", $"{window[3]}" };
+                }
+
                 bool noDataPresent = false;
                 if (fillNoData)
                 {
@@ -268,6 +284,7 @@ namespace Heron
                     cCount.Append(new GH_Integer(width), path);
                     Mesh mesh = new Mesh();
                     List<Point3d> verts = new List<Point3d>();
+                    bool[] noDataAt = new bool[width * height];
                     //var vertsParallel = new System.Collections.Concurrent.ConcurrentDictionary<double[][], Point3d>(Environment.ProcessorCount, ((Urow - 1) * (Lrow - 1)));
 
                     double[] bits = new double[width * height];
@@ -285,6 +302,7 @@ namespace Heron
                                 if (fillNoData) { pixel = 0; }
                                 else { pixel = -9999; }
                                 noDataPresent = true;
+                                noDataAt[verts.Count] = !fillNoData;
                             }
 
                             double gcol = adfGeoTransform[0] + adfGeoTransform[1] * col + adfGeoTransform[2] * row;
@@ -323,6 +341,19 @@ namespace Heron
 
                     }
 
+                    if (cutTo != null)
+                    {
+                        ///Only the faces along the boundary are cut.  The points inside stay where they are (see RectangleCut.cs)
+                        mesh = RectangleCut.Cut(verts.ToArray(), width, height, cutTo, noDataAt, true);
+                        if (mesh == null)
+                        {
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "There is no terrain inside boundary " + i + ".");
+                            band.Dispose();
+                            continue;
+                        }
+                    }
+                    else
+                    {
                     //Create meshes
                     //non Parallel
                     mesh.Vertices.UseDoublePrecisionVertices = true;
@@ -358,6 +389,7 @@ namespace Heron
 
                     mesh.Flip(true, true, true);
                     mesh.Compact();
+                    }
 
                     ///Texture coordinates from the image frame (given, or the one a raster component makes for this boundary),
                     ///and the image to drape, if any
@@ -391,6 +423,29 @@ namespace Heron
         }
 
 
+
+        /// <summary>
+        /// The pixels of the file that cover a rectangle in the model, plus one more on each side: the first column and row, then how many
+        /// columns and rows.  Follows the sides of the rectangle, because they can be turned or curved in the file's coordinate system.
+        /// Null if the file has none there.
+        /// </summary>
+        private static int[] PixelsAround(Polyline rectangle, Transform modelToHeron, OSGeo.OSR.CoordinateTransformation heronToFile, double[] fileToPixel, int width, int height)
+        {
+            double left = double.MaxValue, top = double.MaxValue, right = double.MinValue, bottom = double.MinValue;
+            const int steps = 16;
+            for (int side = 0; side < 4; side++)
+                for (int k = 0; k < steps; k++)
+                {
+                    var p = rectangle[side] + (rectangle[side + 1] - rectangle[side]) * ((double)k / steps);
+                    p.Transform(modelToHeron);
+                    p = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d(p.X, p.Y, 0), heronToFile);
+                    double col = fileToPixel[0] + fileToPixel[1] * p.X + fileToPixel[2] * p.Y, row = fileToPixel[3] + fileToPixel[4] * p.X + fileToPixel[5] * p.Y;
+                    left = Math.Min(left, col); right = Math.Max(right, col); top = Math.Min(top, row); bottom = Math.Max(bottom, row);
+                }
+            int c0 = (int)Math.Max(0, Math.Floor(left) - 1), c1 = (int)Math.Min(width - 1, Math.Ceiling(right) + 1);
+            int r0 = (int)Math.Max(0, Math.Floor(top) - 1), r1 = (int)Math.Min(height - 1, Math.Ceiling(bottom) + 1);
+            return c1 <= c0 || r1 <= r0 ? null : new[] { c0, r0, c1 - c0 + 1, r1 - r0 + 1 };
+        }
 
         // ---- Draped image: textured preview and bake (only when an Image is given; otherwise Grasshopper's own preview) ----
         private readonly DrapedImage _drape = new DrapedImage();

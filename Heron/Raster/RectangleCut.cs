@@ -1,4 +1,4 @@
-// Cuts a terrain mesh to a rectangle, seen from above. Used by AWS and Mapbox Topography (see TileTopoComponent.cs).
+// Cuts a terrain mesh to a rectangle, seen from above. Used by AWS and Mapbox Topography (TileTopoComponent.cs) and by Import Topo.
 //
 // Almost all of a big terrain is well inside the rectangle, so only the faces along its edge get real work:
 //   1. each point is checked against the rectangle's four sides, once;
@@ -22,8 +22,9 @@ namespace Heron
         /// <summary>
         /// The part of a grid of points inside a rectangle, as a mesh. The grid is given column by column, each with "rows" points.
         /// The rectangle has four corners in order, and may be slanted. Null if nothing is inside.
+        /// noData marks the points without a height, if there are any: the faces that use them are left out, which leaves a hole.
         /// </summary>
-        public static Mesh Cut(Point3d[] points, int cols, int rows, Polyline rectangle)
+        public static Mesh Cut(Point3d[] points, int cols, int rows, Polyline rectangle, bool[] noData = null, bool doublePrecision = false)
         {
             // The rectangle's direction: the inner side is on the left going round counterclockwise, and on the right otherwise
             double area = 0;
@@ -49,6 +50,7 @@ namespace Heron
                 for (int r = 1; r < rows; r++)
                 {
                     int a = (c - 1) * rows + r - 1, b = a + 1, e = c * rows + r, d = e - 1;
+                    if (noData != null && (noData[a] || noData[b] || noData[e] || noData[d])) continue;
                     if ((past[a] | past[b] | past[e] | past[d]) == 0) faces.Add(new MeshFace(a, b, e, d));
                     else if ((past[a] & past[b] & past[e] & past[d]) == 0) edge.Add(new MeshFace(a, b, e, d));
                 }
@@ -78,6 +80,7 @@ namespace Heron
             for (int i = 0; i < faces.Count; i++) { var f = faces[i]; faces[i] = new MeshFace(place[f.A], place[f.B], place[f.C], place[f.D]); }
 
             var mesh = new Mesh();
+            if (doublePrecision) mesh.Vertices.UseDoublePrecisionVertices = true;
             mesh.Vertices.AddVertices(kept);
             mesh.Faces.AddFaces(faces);
             return mesh;
