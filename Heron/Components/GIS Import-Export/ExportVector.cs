@@ -26,9 +26,9 @@ namespace Heron
         /// </summary>
         public ExportVector()
           : base("Export Vector", "ExportVector",
-              "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the WGS84 (EPSG:4326) spatial reference system. " +
+              "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the spatial reference system from Set SRS. KML is always in WGS84 (EPSG:4326). " +
                 "Inputs should adhere to the Simple Features Data Model where each feature, containing point(s), polyline(s), mesh(es) or a combination of these " +
-                "has data values for each field. Note exporting multiple goemetry types on the same branch (a geometry collection) may cause a shapefile export to fail.",
+                "has data values for each field. Note a shapefile can only hold one type of geometry, so a mix of points, polylines and meshes is saved as several shapefiles.",
               "GIS Import | Export")
         {
         }
@@ -77,10 +77,7 @@ namespace Heron
         /// <param name="DA">The DA object is used to retrieve from inputs and store in outputs.</param>
         protected override void SolveInstance(IGH_DataAccess DA)
         {
-            ///TODO:    fix crash with "multi" types in a branch for shapefiles, can't create lines in a points layer 
-            ///         fix mesh/polygon face creation issue on sphere, dropping faces or flipped faces
-            ///         fix swtich case for shapfiles so that points and multipoints (eg) are written to the same file. don't use switch anymore, us ifs
-            ///         fix sql statements, they don't seem to have an effect.  Need these to work for pulling apart geometry collections.
+            ///TODO:    fix mesh/polygon face creation issue on sphere, dropping faces or flipped faces
 
             ///Gather GHA inputs
             string filename = string.Empty;
@@ -171,6 +168,14 @@ namespace Heron
                 OSGeo.OGR.Layer layer = ds.CreateLayer(filename, dst, gtype, null);
                 FeatureDefn def = layer.GetLayerDefn();
 
+                ///A shapefile can only hold one kind of geometry.  Branches that mix points, curves and meshes are taken apart
+                ///into this second file in memory, so that each kind can go to its own shapefile
+                bool isShapefile = drvType == "ESRI Shapefile";
+                DataSource splitDs = isShapefile ? drv.CreateDataSource("/vsimem/out_split.geojson", null) : null;
+                OSGeo.OGR.Layer splitLayer = isShapefile ? splitDs.CreateLayer(filename, dst, gtype, null) : null;
+                var splitKinds = new HashSet<string>(); ///the kinds of geometry in the second file
+                List<string> missingValues = new List<string>();
+
                 ///Add fields to layer
                 for (int f = 0; f < fields.Count; f++)
                 {
@@ -217,6 +222,7 @@ namespace Heron
                     }
                     OSGeo.OGR.FieldDefn fname = new OSGeo.OGR.FieldDefn(fieldName, fType);
                     layer.CreateField(fname, f);
+                    if (isShapefile) splitLayer.CreateField(fname, f);
                 }
 
                 ///Specific fields for LIBKML for use in Google Earth
@@ -248,7 +254,8 @@ namespace Heron
                     //feature.SetStyleString("BRUSH(fc:#0000FF);PEN(c:#000000)");
 
                     ///Get geometry type(s) in branch
-                    var geomList = gGoo.Branches[a];
+                    ///Lines and rectangles become curves, and anything that can't be exported is left out with a warning
+                    var geomList = UsableGeometry(gGoo.Branches[a], gGoo.get_Path(a));
                     string geomType = string.Empty;
                     List<string> geomTypeList = geomList.Select(o => o.TypeName).ToList();
                     ///Test if geometry in the branch is of the same type.  
@@ -262,7 +269,7 @@ namespace Heron
                         geomType = "Multi" + geomTypeList.First();
                     }
 
-                    else { geomType = "Mixed"; }
+                    else if (geomTypeList.Count > 1) { geomType = "Mixed"; }
 
                     ///For testing
                     //AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, geomType);
@@ -334,7 +341,10 @@ namespace Heron
 
                         case "Mesh":
                             geomList.First().CastTo<Mesh>(out mesh);
-                            feature.SetGeometry(Heron.Convert.MeshToMultiPolygon(mesh, transform));
+                            var meshPolygons = Heron.Convert.MeshToMultiPolygon(mesh, transform);
+                            ///In KML, a mesh with one face is a plain polygon
+                            bool oneFace = drvExtension == ".kml" && meshPolygons.GetGeometryCount() == 1;
+                            feature.SetGeometry(oneFace ? meshPolygons.GetGeometryRef(0) : meshPolygons);
                             if (!shpTypeList.Contains("MULTIPOLYGON")) { shpTypeList.Add("MULTIPOLYGON"); }
                             break;
 
@@ -370,11 +380,6 @@ namespace Heron
                                         geomList[gInt].CastTo<Mesh>(out mesh);
                                         geoCollection.AddGeometry(Ogr.ForceToMultiPolygon(Heron.Convert.MeshToMultiPolygon(mesh, transform)));
                                         break;
-
-                                    default:
-                                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Not able to export " + geomType + " geometry at branch " + gGoo.get_Path(a).ToString() +
-                                            ". Geometry must be a Point, Curve or Mesh.");
-                                        break;
                                 }
 
                             }
@@ -383,8 +388,8 @@ namespace Heron
                             break;
 
                         default:
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Not able to export " + geomType + " geometry at branch " + gGoo.get_Path(a).ToString() +
-                                ". Geometry must be a Point, Curve or Mesh.");
+                            ///Nothing usable in this branch.  Its values are still exported, without geometry
+                            if (gGoo.Branches[a].Count == 0) feature.SetGeometry(new OSGeo.OGR.Geometry(wkbGeometryType.wkbGeometryCollection));
                             break;
                     }
 
@@ -397,12 +402,21 @@ namespace Heron
                     ///Add values to fields
                     GH_Path path = gGoo.get_Path(a);
 
+                    var branchValues = values.get_Branch(path);
                     for (int vInt = 0; vInt < fields.Count; vInt++)
                     {
                         string val = string.Empty;
-                        if (values.get_Branch(path) != null)
+                        if (branchValues != null)
                         {
-                            val = values.get_DataItem(path, vInt).ToString();
+                            ///Leave the field empty if the branch has fewer values than there are fields, or if the value is null
+                            var item = vInt < branchValues.Count ? branchValues[vInt] as GH_String : null;
+                            if (item == null || item.Value == null)
+                            {
+                                feature.SetFieldNull(feature.GetFieldIndex(fields[vInt]));
+                                if (!missingValues.Contains(path.ToString())) missingValues.Add(path.ToString());
+                                continue;
+                            }
+                            val = item.Value;
                         }
                         
                         feature.SetField(fields[vInt], val);
@@ -410,6 +424,7 @@ namespace Heron
 
                     ///Save feature to layer
                     layer.CreateFeature(feature);
+                    if (isShapefile && geomType == "Mixed") AddSplitFeatures(splitLayer, feature, splitKinds);
 
                     ///Cleanup
                     feature.Dispose();
@@ -417,7 +432,22 @@ namespace Heron
 
                 layer.Dispose();
                 ds.Dispose();
+                splitLayer?.Dispose();
+                splitDs?.Dispose();
                 drv.Dispose();
+
+                if (missingValues.Count > 0)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Some fields were left empty, because these branches have fewer values than there are fields, or null values: " +
+                        ShortList(missingValues));
+                }
+                if (isShapefile && shpTypeList.Count == 0)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "There is no geometry to export. Geometry must be points, polylines or meshes.");
+                    Gdal.Unlink("/vsimem/out.geojson");
+                    Gdal.Unlink("/vsimem/out_split.geojson");
+                    return;
+                }
 
                 ///Convert in memory dataset to file using ogr2ogr
                 ///For KML set 'altitudeMode' to 'relativeToGround' or 'absolute'
@@ -450,8 +480,15 @@ namespace Heron
 
                 if (drvType != "ESRI Shapefile")
                 {
-                    Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
-                    destDataset.Dispose();
+                    ///Seen from above, an upright wall is only a line.  By default GDAL calls that an invalid polygon and leaves the whole mesh
+                    ///out of the KML file.  Google Earth shows walls fine, so ask GDAL to write them, just for this export
+                    Gdal.SetConfigOption("LIBKML_STRICT_COMPLIANCE", "FALSE");
+                    try
+                    {
+                        Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpPath, src, new GDALVectorTranslateOptions(ogr2ogrOptions.Concat(srsOptions).ToArray()), null, null);
+                        destDataset.Dispose();
+                    }
+                    finally { Gdal.SetConfigOption("LIBKML_STRICT_COMPLIANCE", null); }
                     shpPathList.Add(shpPath);
                 }
 
@@ -478,113 +515,38 @@ namespace Heron
 
                     else
                     {
-                        ///Add -explodecollections for mixed geometries in a branch
-                        ///"-where" statement is not necessary, but could speed up big datasets
-
-                        string shpFileName = string.Empty;
-                        List<string> ogr2ogrShpOptions = new List<string>();
-
-                        if (shpTypeList.Contains("POINT") || shpTypeList.Contains("MULTIPOINT"))
+                        ///One shapefile for each kind of geometry.  "-where" picks the features of that kind.  It doesn't need the name of the
+                        ///layer, so file names with dashes, spaces or a number in front work too
+                        void WriteShapefile(Dataset from, string ending, string kind, string shapeType)
                         {
-                            shpFileName = folder + filename + "_points.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsPts = new List<string> {
-                                "-overwrite",
-                                "-f", drvType,
-                                "-dim", "XYZ",
-                                "-skipfailures"
-                                };
-                            //ogr2ogrShpOptionsPts.AddRange(new List<string> { "-where", "ogr_geometry=POINT", "-where", "ogr_geometry=MULTIPOINT", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI"});
-                            ogr2ogrShpOptionsPts.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOINT' OR OGR_GEOMETRY='POINT'", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            //ogr2ogrShpOptionsPts.AddRange(new List<string> { "-dialect", "sqlite", "-sql", "select * from " + filename + " where GeometryType(geometry) in ('POINT','MULTIPOINT')", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
-
-                            Dataset destDatasetPoint = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPts.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetPoint.Dispose();
-                        }
-
-                        if (shpTypeList.Contains("LINESTRING") || shpTypeList.Contains("MULTILINESTRING"))
-                        {
-                            shpFileName = folder + filename + "_lines.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsLines = new List<string> {
-                                "-overwrite",
-                                "-f", drvType,
-                                "-dim", "XYZ",
-                                "-skipfailures"
-                                };
-                            //ogr2ogrShpOptionsLines.AddRange(new List<string> { "-where", "ogr_geometry=LINESTRING25D", "-where", "ogr_geometry=MULTILINESTRING25D", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            ogr2ogrShpOptionsLines.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='LINESTRING' OR OGR_GEOMETRY='MULTILINESTRING'", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            //ogr2ogrShpOptionsLines.AddRange(new List<string> { "-dialect", "sqlite", "-sql", "select * from " + filename + " where GeometryType(geometry) in ('LINESTRING','MULTILINESTRING')", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-
-                            Dataset destDatasetLinestring = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsLines.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetLinestring.Dispose();
-                        }
-
-                        if (shpTypeList.Contains("POLYGON") || shpTypeList.Contains("MULTIPOLYGON"))
-                        {
-                            shpFileName = folder + filename + "_polygons.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsPolygons = new List<string> {
+                            string shpFileName = folder + filename + ending;
+                            var options = new List<string> {
                                 "-overwrite",
                                 "-f", drvType,
                                 "-dim", "XYZ",
                                 "-skipfailures",
-                                "-dsco", "SHAPE_REWIND_ON_WRITE=NO"
+                                "-where", "OGR_GEOMETRY='" + kind + "' OR OGR_GEOMETRY='MULTI" + kind + "'",
+                                "-lco", "SHPT=" + shapeType,
+                                "-nlt", "PROMOTE_TO_MULTI"
                                 };
-                            //ogr2ogrShpOptionsPolygons.AddRange(new List<string> { "-where", "ogr_geometry=POLYGON", "-where", "ogr_geometry=MULTIPOLYGON", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            ogr2ogrShpOptionsPolygons.AddRange(new List<string> { "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOLYGON25D' OR OGR_GEOMETRY='POLYGON25D'", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetPolygon = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsPolygons.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetPolygon.Dispose();
+                            Dataset destDataset = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, from, new GDALVectorTranslateOptions(options.Concat(srsOptions).ToArray()), null, null);
+                            destDataset.Dispose();
+                            shpPathList.Add(shpFileName);
                         }
 
-                        ///Not working properly when multiple geometry types are part of the same branch for SHP export.
+                        ///Polygons are written as multipatch, like when there are only polygons, because it can hold the upright walls of a mesh
+                        if (shpTypeList.Contains("POINT") || shpTypeList.Contains("MULTIPOINT")) WriteShapefile(src, "_points.shp", "POINT", "MULTIPOINTZ");
+                        if (shpTypeList.Contains("LINESTRING") || shpTypeList.Contains("MULTILINESTRING")) WriteShapefile(src, "_lines.shp", "LINESTRING", "ARCZ");
+                        if (shpTypeList.Contains("POLYGON") || shpTypeList.Contains("MULTIPOLYGON")) WriteShapefile(src, "_polygons.shp", "POLYGON", "MULTIPATCH");
+
+                        ///Branches with a mix of points, curves and meshes, already taken apart by kind
                         if (shpTypeList.Contains("GEOMETRYCOLLECTION"))
                         {
                             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "One or more branches contain a mix of geometry types.");
-                            ///export points
-                            shpFileName = folder + filename + "_gc-points.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsGCPts = new List<string> {
-                                "-overwrite",
-                                "-f", drvType,
-                                "-dim", "XYZ",
-                                "-skipfailures"
-                                };
-                            ogr2ogrShpOptionsGCPts.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            //ogr2ogrShpOptionsGCPts.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOINT' OR OGR_GEOMETRY='POINT'", "-lco", "SHPT=MULTIPOINTZ", "-nlt", "PROMOTE_TO_MULTI" });
-
-                            Dataset destDatasetGCPoints = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPts.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetGCPoints.Dispose();
-
-                            ///export lines
-                            shpFileName = folder + filename + "_gc-lines.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsGCLines = new List<string> {
-                                "-overwrite",
-                                "-f", drvType,
-                                "-dim", "XYZ",
-                                "-skipfailures"
-                                };
-                            ogr2ogrShpOptionsGCLines.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            //ogr2ogrShpOptionsGCLines.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTILINESTRING25D' OR OGR_GEOMETRY='LINESTRING25D'", "-lco", "SHPT=ARCZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetGCLines = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCLines.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetGCLines.Dispose();
-
-                            ///export meshes
-                            shpFileName = folder + filename + "_gc-polygons.shp";
-                            shpPathList.Add(shpFileName);
-                            List<string> ogr2ogrShpOptionsGCPolygons = new List<string> {
-                                "-overwrite",
-                                "-f", drvType,
-                                "-dim", "XYZ",
-                                "-skipfailures",
-                                "-dsco", "SHAPE_REWIND_ON_WRITE=NO"
-                                };
-                            ogr2ogrShpOptionsGCPolygons.AddRange(new List<string> { "-explodecollections", "-where", "ogr_geometry=GEOMETRYCOLLECTION", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            //ogr2ogrShpOptionsGCPolygons.AddRange(new List<string> { "-explodecollections", "-sql", "SELECT * FROM " + filename + " WHERE OGR_GEOMETRY='MULTIPOLYGON' OR OGR_GEOMETRY='POLYGON'", "-lco", "SHPT=POLYGONZ", "-nlt", "PROMOTE_TO_MULTI" });
-                            Dataset destDatasetGCPolygons = Gdal.wrapper_GDALVectorTranslateDestName(shpFileName, src, new GDALVectorTranslateOptions(ogr2ogrShpOptionsGCPolygons.Concat(srsOptions).ToArray()), null, null);
-                            destDatasetGCPolygons.Dispose();
-
+                            using Dataset split = Gdal.OpenEx("/vsimem/out_split.geojson", 0, null, null, null);
+                            if (splitKinds.Contains("POINT")) WriteShapefile(split, "_gc-points.shp", "POINT", "MULTIPOINTZ");
+                            if (splitKinds.Contains("LINESTRING")) WriteShapefile(split, "_gc-lines.shp", "LINESTRING", "ARCZ");
+                            if (splitKinds.Contains("POLYGON")) WriteShapefile(split, "_gc-polygons.shp", "POLYGON", "MULTIPATCH");
                         }
 
                     }
@@ -593,10 +555,88 @@ namespace Heron
 
                 ///Clean up
                 Gdal.Unlink("/vsimem/out.geojson");
+                Gdal.Unlink("/vsimem/out_split.geojson");
 
             }
 
             DA.SetDataList(0, shpPathList);
+        }
+
+        /// <summary>
+        /// Picks out the geometry of a branch that can be exported.  Lines and rectangles become curves.  Everything else gets a warning.
+        /// </summary>
+        private List<IGH_GeometricGoo> UsableGeometry(List<IGH_GeometricGoo> branch, GH_Path path)
+        {
+            var usable = new List<IGH_GeometricGoo>();
+            var leftOut = new List<string>();
+            bool smoothCurve = false;
+            foreach (var goo in branch)
+            {
+                IGH_GeometricGoo item = goo;
+                if (goo is GH_Line line) item = new GH_Curve(new Polyline { line.Value.From, line.Value.To }.ToNurbsCurve());
+                else if (goo is GH_Rectangle rectangle) item = new GH_Curve(rectangle.Value.ToPolyline().ToNurbsCurve());
+
+                if (item is GH_Point || (item is GH_Mesh mesh && mesh.Value != null)) usable.Add(item);
+                ///These file formats only know straight segments, so a curve has to be a polyline
+                else if (item is GH_Curve curve && curve.Value != null && curve.Value.TryGetPolyline(out Polyline pL) && pL.Count > 1) usable.Add(item);
+                else
+                {
+                    string name = goo == null ? "null" : goo.TypeName;
+                    if (!leftOut.Contains(name)) leftOut.Add(name);
+                    if (goo is GH_Curve || goo is GH_Circle || goo is GH_Arc) smoothCurve = true;
+                }
+            }
+
+            if (leftOut.Count > 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Left out at branch " + path.ToString() + ": " + string.Join(", ", leftOut) +
+                    ". Geometry must be points, polylines or meshes." + (smoothCurve ? " Use Curve To Polyline for curves that aren't made of straight segments." : ""));
+            }
+            return usable;
+        }
+
+        /// <summary>
+        /// Takes a feature with a mix of geometry apart into at most three features with the same values: its points, its lines and its polygons.
+        /// </summary>
+        private static void AddSplitFeatures(OSGeo.OGR.Layer splitLayer, OSGeo.OGR.Feature mixed, HashSet<string> kinds)
+        {
+            var points = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiPoint25D);
+            var lines = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiLineString25D);
+            var polygons = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiPolygon25D);
+            var collection = mixed.GetGeometryRef();
+            for (int i = 0; i < collection.GetGeometryCount(); i++)
+            {
+                var part = collection.GetGeometryRef(i);
+                switch (Ogr.GT_Flatten(part.GetGeometryType()))
+                {
+                    case wkbGeometryType.wkbPoint: points.AddGeometry(part); break;
+                    case wkbGeometryType.wkbLineString: lines.AddGeometry(part); break;
+                    case wkbGeometryType.wkbMultiPolygon: ///a mesh, with one polygon for each face
+                        for (int j = 0; j < part.GetGeometryCount(); j++) polygons.AddGeometry(part.GetGeometryRef(j));
+                        break;
+                }
+            }
+
+            foreach (var (kind, geometry) in new[] { ("POINT", points), ("LINESTRING", lines), ("POLYGON", polygons) })
+            {
+                if (geometry.GetGeometryCount() > 0)
+                {
+                    using var feature = new OSGeo.OGR.Feature(splitLayer.GetLayerDefn());
+                    feature.SetFrom(mixed, 1); ///copies the values
+                    feature.SetGeometry(geometry);
+                    splitLayer.CreateFeature(feature);
+                    kinds.Add(kind);
+                }
+                geometry.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Puts the first few names in one line, so that a message about many branches stays readable.
+        /// </summary>
+        private static string ShortList(List<string> names)
+        {
+            return string.Join(", ", names.Take(5)) + (names.Count > 5 ? " and " + (names.Count - 5) + " more" : "") + ".";
         }
 
 
