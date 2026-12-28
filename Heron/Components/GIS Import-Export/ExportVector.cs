@@ -28,7 +28,7 @@ namespace Heron
         /// </summary>
         public ExportVector()
           : base("Export Vector", "ExportVector",
-              "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the spatial reference system from Set SRS. KML is always in WGS84 (EPSG:4326). " +
+              "Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the spatial reference system from Set SRS. KML is always in WGS84 (EPSG:4326), with heights above the ground, or above sea level if you choose that in the right-click menu. " +
                 "Inputs should adhere to the Simple Features Data Model where each feature, containing point(s), polyline(s), mesh(es) or a combination of these " +
                 "has data values for each field. Note a shapefile can only hold one type of geometry, so a mix of points, polylines and meshes is saved as several shapefiles.",
               "GIS Import | Export")
@@ -135,6 +135,9 @@ namespace Heron
 
                 ///Create virtual datasource to be converted later
                 ///Look into using geopackage (geojson can't handle wkbMultiSurfaceZ) as a flexiblle base file type which can be converted later with ogr2ogr
+                ///An export that failed halfway can leave these behind, and GDAL doesn't overwrite them
+                Gdal.Unlink("/vsimem/out.geojson");
+                Gdal.Unlink("/vsimem/out_split.geojson");
                 DataSource ds = drv.CreateDataSource("/vsimem/out.geojson", null);
 
                 ///Get HeronSRS
@@ -246,15 +249,21 @@ namespace Heron
 
                 ///Specific fields for LIBKML for use in Google Earth
                 ///See LIBMKL driver for more info https://gdal.org/drivers/vector/libkml.html
-                bool addAltitudeMode = isKml && !fields.Any(name => name.Trim().Equals("altitudeMode", StringComparison.OrdinalIgnoreCase));
+                bool HasField(string wanted) => fields.Any(name => name.Trim().Equals(wanted, StringComparison.OrdinalIgnoreCase));
+                bool addAltitudeMode = isKml && !HasField("altitudeMode");
                 if (addAltitudeMode)
                 {
                     OSGeo.OGR.FieldDefn kmlFieldAltitudeMode = new OSGeo.OGR.FieldDefn("altitudeMode", OSGeo.OGR.FieldType.OFTString);
                     layer.CreateField(kmlFieldAltitudeMode, fields.Count());
+                    if (KmlAboveSeaLevel) transform = SeaLevelShift() * transform;
                     //OSGeo.OGR.FieldDefn kmlFieldExtrude = new OSGeo.OGR.FieldDefn("tessellate", OSGeo.OGR.FieldType.OFTInteger);
                     //layer.CreateField(kmlFieldExtrude, fields.Count()+1);
                 }
 
+
+                ///Without a color in the file, Google Earth picks its own, which can be see-through.  An OGR_STYLE field from the user is left as it is
+                bool addStyle = isKml && !HasField("OGR_STYLE");
+                if (addStyle) layer.CreateField(new OSGeo.OGR.FieldDefn("OGR_STYLE", OSGeo.OGR.FieldType.OFTString), 1);
 
                 for (int a = 0; a < gGoo.Branches.Count; a++)
                 {
@@ -265,8 +274,9 @@ namespace Heron
                     ///Without it, Google Earth ignores the heights and puts everything on the ground
                     if (addAltitudeMode)
                     {
-                        feature.SetField("altitudeMode", "relativeToGround");
-                        //feature.SetField("altitudeMode", "absolute");
+                        ///Google Earth measures "relativeToGround" from the ground under each point, so a flat roof follows a slope.
+                        ///"absolute" is above sea level, which keeps a roof flat but needs a model at its real elevation
+                        feature.SetField("altitudeMode", KmlAboveSeaLevel ? "absolute" : "relativeToGround");
                         //feature.SetField("tessellate", 0);
                     }
 
@@ -416,6 +426,13 @@ namespace Heron
 
 
 
+                    ///Solid white faces with gray edges.  Colors are red, green, blue and opacity
+                    if (addStyle && (geomType == "Mesh" || geomType == "MultiMesh" || Ogr.GT_Flatten(feature.GetGeometryRef()?.GetGeometryType() ?? wkbGeometryType.wkbNone) == wkbGeometryType.wkbPolygon))
+                    {
+                        feature.SetField("OGR_STYLE", "BRUSH(fc:#FFFFFFFF);PEN(c:#808080FF,w:1px)");
+                    }
+                    else if (addStyle && geomType == "Mixed") feature.SetField("OGR_STYLE", "BRUSH(fc:#FFFFFFFF)");
+
                     ///Give the feature a unique ID
                     feature.SetFID(a);
 
@@ -514,6 +531,14 @@ namespace Heron
                 {
                     ///Seen from above, an upright wall is only a line.  By default GDAL calls that an invalid polygon and leaves the whole mesh
                     ///out of the KML file.  Google Earth shows walls fine, so ask GDAL to write them, just for this export
+                    ///The color Heron adds is only for drawing, so keep it out of the data Google Earth lists for each feature
+                    if (addStyle)
+                    {
+                        var layerDefn = src.GetLayer(0).GetLayerDefn();
+                        var shown = Enumerable.Range(0, layerDefn.GetFieldCount()).Select(n => layerDefn.GetFieldDefn(n).GetName()).Where(name => name != "OGR_STYLE");
+                        extraOptions.AddRange(new[] { "-select", string.Join(",", shown.Select(name => "\"" + name.Replace("\"", "\"\"") + "\"")) });
+                    }
+
                     Gdal.SetConfigOption("LIBKML_STRICT_COMPLIANCE", "FALSE");
                     try
                     {
@@ -666,6 +691,28 @@ namespace Heron
         }
 
         /// <summary>
+        /// Google Earth's sea level is the EGM96 model.  This moves heights, in meters, from the vertical datum in Set SRS to that one.
+        /// The difference changes so slowly that the one at the EarthAnchorPoint is good for the whole model.
+        /// </summary>
+        private Transform SeaLevelShift()
+        {
+            var eap = RhinoDoc.ActiveDoc.EarthAnchorPoint;
+            int datum = HeronSRS.Instance.VerticalDatum;
+            double shift = 0;
+            using (var egm96 = new HeightOffset(VerticalDatums.Egm96))
+            using (var heron = new HeightOffset(datum))
+            {
+                double fromDatum = 0;
+                bool found = egm96.TryAt(eap.EarthBasepointLongitude, eap.EarthBasepointLatitude, out double toEgm96) &&
+                    (datum == VerticalDatums.Egm2008 || heron.TryAt(eap.EarthBasepointLongitude, eap.EarthBasepointLatitude, out fromDatum));
+                if (found) shift = toEgm96 - fromDatum;
+                else AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Heights are exported as " + VerticalDatums.Name(datum) +
+                    ", because the difference with Google Earth's sea level (EGM96) isn't available here." + VerticalDatums.ProjSaid);
+            }
+            return Transform.Translation(0, 0, shift);
+        }
+
+        /// <summary>
         /// Opens one of the GeoJSON files in memory.  GeoJSON doesn't list the types of its fields, so GDAL works them out from the values.
         /// A number field with only blanks would become text, so GDAL gets the types of those fields in a small extra file.
         /// </summary>
@@ -745,6 +792,9 @@ namespace Heron
 
         public bool ModelIsInHeronSRS { get; set; } = false;
 
+        ///Whether KML heights are above sea level ("absolute") instead of above the ground
+        public bool KmlAboveSeaLevel { get; set; } = false;
+
         protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
         {
             if (drvDict.Count == 0)
@@ -784,6 +834,19 @@ namespace Heron
             ToolStripMenuItem srsItem = Menu_AppendItem(menu, "Model is drawn in Heron SRS (no EAP transform)", 
                 Menu_ModelIsInHeronSRSClicked, true, ModelIsInHeronSRS);
 
+            ToolStripMenuItem kmlItem = Menu_AppendItem(menu, "KML heights are above sea level (absolute)",
+                Menu_KmlAboveSeaLevelClicked, true, KmlAboveSeaLevel);
+            kmlItem.ToolTipText = "Select this option if your model is at its real elevation.  Flat roofs then stay flat on sloping ground.  " +
+                "If unchecked, Google Earth measures every point from the ground below it, which suits a model drawn at 0.  " +
+                "An 'altitudeMode' field in your data is used instead of this option.";
+
+        }
+
+        private void Menu_KmlAboveSeaLevelClicked(object sender, EventArgs e)
+        {
+            RecordUndoEvent("KmlAboveSeaLevel");
+            KmlAboveSeaLevel = !KmlAboveSeaLevel;
+            ExpireSolution(true);
         }
 
         private void Menu_ModelIsInHeronSRSClicked(object sender, EventArgs e)
@@ -870,6 +933,7 @@ namespace Heron
             writer.SetString("DriverExtension", DriverExtension);
             writer.SetBoolean("ExportCurveAsPolygon", ExportCurveAsPolygon);
             writer.SetBoolean("ModelIsInHeronSRS", ModelIsInHeronSRS);
+            writer.SetBoolean("KmlAboveSeaLevel", KmlAboveSeaLevel);
             return base.Write(writer);
         }
 
@@ -881,6 +945,8 @@ namespace Heron
             ExportCurveAsPolygon = reader.GetBoolean("ExportCurveAsPolygon");
             //ModelIsInHeronSRS = reader.GetBoolean("ModelIsInHeronSRS");
             if (reader.TryGetBoolean("ModelIsInHeronSRS", ref modelInSrs)) ModelIsInHeronSRS = modelInSrs;
+            bool aboveSeaLevel = false; ///files saved before v0.6.1 don't have this
+            KmlAboveSeaLevel = reader.TryGetBoolean("KmlAboveSeaLevel", ref aboveSeaLevel) && aboveSeaLevel;
             return base.Read(reader);
         }
 
