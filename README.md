@@ -11,7 +11,7 @@ Components for importing and exporting GIS data.
 - **Import Topo**: Create a topographic mesh from a raster file (IMG, HGT, ASCII, DEM, TIF, etc) clipped to a boundary.
 - **Import Raster**: Import georeferenced raster data.
 - **Import OSM**: Import vector OpenStreetMap data clipped to a boundary. Nodes, Ways and Relations are organized onto their own branches in the output.  Building massing will also be included if it exists in the OSM data.
-- **Export Vector**: Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the WGS84 (EPSG:4326) spatial reference system.
+- **Export Vector**: Export Grasshopper geometry to Shapefile, GeoJSON, KML and GML file formats in the spatial reference system from Set SRS.  KML is always in WGS84 (EPSG:4326).
 # 
 ### Point Cloud
 Components for LAS and LAZ point clouds, built on LASzip.Net and LAStools.  How they work is described in [Heron/PointCloud/README.md](Heron/PointCloud/README.md).
@@ -41,6 +41,9 @@ Components for interacting with REST web services.
 - **ESRI REST Service Geocode**: Get coordinates based on a Point-of-Interest or Address using the ESRI geocode service.
 - **ESRI REST Service Reverse Geocode**: Get the closest addresses to XY coordinates using the ESRI reverse geocode service.
 - **Get REST Service Layers**: Discover ArcGIS REST Service Layers.
+- **Get OGC Service Layers**: Discover the layers of a WMS (map images) or WFS (vector data) service.  These are standards of the Open Geospatial Consortium (OGC), used by many public agencies.
+- **Get WMS Raster**: Download a layer of a WMS (Web Map Service) for each boundary, as one image in the Heron SRS cut to the boundary.
+- **Get WFS Vector**: Download the features of a WFS (Web Feature Service) layer that are in each boundary, with their field values, in the Heron SRS.
 - **Get REST Vector**: Get vector data from ArcGIS REST Services.
 - **Get REST Topo**: Get STRM, ALOS and GMRT topographic data from web services.  These services include global coverage from the Shuttle Radar Topography Mission (SRTM GL3 90m and SRTM GL1 30m), Advanced Land Observing Satellite (ALOS World 3D - 30m) and Global Multi-Resolution Topography (GMRT including bathymetry). Sources are opentopography.org and gmrt.org.
 - **Get REST Raster**: Get raster imagery from ArcGIS REST Services.
