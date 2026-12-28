@@ -30,6 +30,26 @@ namespace Heron
         }
 
         /// <summary>
+        /// Changes a feature's points from places in its tile to Heron SRS coordinates.  A tile is a square 4096 steps wide and high,
+        /// counted from its bottom left.  All the tiles of a zoom level together make up the square world of Web Mercator.
+        /// </summary>
+        private static void TileToHeron(OSGeo.OGR.Geometry g, int zoom, int tileX, int tileY, OSGeo.OSR.CoordinateTransformation toHeron)
+        {
+            int parts = g.GetGeometryCount();
+            for (int i = 0; i < parts; i++) TileToHeron(g.GetGeometryRef(i), zoom, tileX, tileY, toHeron); // rings, or parts of a multi-part shape
+            if (parts > 0) return;
+
+            const double half = 20037508.342789244; // from the middle of the Web Mercator world to its edge, in meters
+            double size = 2 * half / Math.Pow(2, zoom), left = -half + tileX * size, bottom = half - (tileY + 1) * size;
+            int n = g.GetPointCount();
+            if (n == 0) return;
+            var x = new double[n]; var y = new double[n]; var z = new double[n];
+            for (int i = 0; i < n; i++) { x[i] = left + g.GetX(i) / 4096 * size; y[i] = bottom + g.GetY(i) / 4096 * size; }
+            toHeron.TransformPoints(n, x, y, z);
+            for (int i = 0; i < n; i++) g.SetPoint_2D(i, x[i], y[i]);
+        }
+
+        /// <summary>
         /// Registers all the input parameters for this component.
         /// </summary>
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
@@ -151,7 +171,8 @@ namespace Heron
 
 
             //get the tile coordinates for all tiles within boundary
-            var ranges = Convert.GetTileRange(boundaryBox, zoom);
+            using var placement = new HeronPlacement();
+            var ranges = placement.TileRange(boundaryBox, zoom);
             var x_range = ranges.XRange;
             var y_range = ranges.YRange;
 
@@ -163,6 +184,7 @@ namespace Heron
 
             ///cycle through tiles to get bounding box
             List<Polyline> tileExtents = new List<Polyline>();
+            List<(int X, int Y)> tileNumbers = new List<(int X, int Y)>();
             List<double> tileHeight = new List<double>();
             List<double> tileWidth = new List<double>();
 
@@ -171,8 +193,9 @@ namespace Heron
                 for (int x = (int)x_range.Min; x <= x_range.Max; x++)
                 {
                     //add bounding box of tile to list for translation
-                    Polyline tileExtent = Heron.Convert.GetTileAsPolygon(zoom, y, x);
+                    Polyline tileExtent = placement.TileOutline(zoom, y, x);
                     tileExtents.Add(tileExtent);
+                    tileNumbers.Add((x, y));
                     tileWidth.Add(tileExtent[0].DistanceTo(tileExtent[1]));
                     tileHeight.Add(tileExtent[1].DistanceTo(tileExtent[2]));
 
@@ -273,10 +296,8 @@ namespace Heron
             sourceSRS.SetFromUserInput("EPSG:3857");
 
             ///These transforms move and scale in order to go from userSRS to XYZ and vice versa
-            Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToModelTransform(userSRS);
-            Transform modelToUserSRSTransform = Heron.Convert.GetModelToUserSRSTransform(userSRS);
-            Transform sourceToModelSRSTransform = Heron.Convert.GetUserSRSToModelTransform(sourceSRS);
-            Transform modelToSourceSRSTransform = Heron.Convert.GetModelToUserSRSTransform(sourceSRS);
+            ///With a map grid such as UTM in Set SRS, each feature goes into that first, so that it lines up with everything else
+            using var mapboxToHeron = placement.IsGrid ? new OSGeo.OSR.CoordinateTransformation(sourceSRS, placement.Srs) : null;
 
             //OSGeo.GDAL.Driver gdalOGR = OSGeo.GDAL.Gdal.GetDriverByName("VRT");
             //var ds = OSGeo.GDAL.Gdal.OpenEx(vrtFile, 4, ["VRT","MVT"], null, null);
@@ -376,6 +397,11 @@ namespace Heron
 
                             gtype.Append(new GH_String(geom.GetGeometryName()), new GH_Path(layerIndex, t, m));
                             Transform tr = scaleMove; // new Transform(1);
+                            if (placement.IsGrid && geom != null)
+                            {
+                                TileToHeron(geom, zoom, tileNumbers[t].X, tileNumbers[t].Y, mapboxToHeron);
+                                tr = placement.HeronToModel;
+                            }
 
                             if (feat.GetGeometryRef() != null)
                             {

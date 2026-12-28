@@ -650,9 +650,10 @@ namespace Heron
         {
             if (pl == null || pl.Count == 0) return string.Empty;
             var sb = new StringBuilder();
+            using var placement = new HeronPlacement();
             for (int i = 0; i < pl.Count; i++)
             {
-                var w = Heron.Convert.XYZToWGS(pl[i]); // X = longitude, Y = latitude
+                var w = placement.ToWgs(pl[i]); // X = longitude, Y = latitude
                 sb.Append(Math.Round(w.X, 6)).Append(',').Append(Math.Round(w.Y, 6)).Append(';');
             }
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }

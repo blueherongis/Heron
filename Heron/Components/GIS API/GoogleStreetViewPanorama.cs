@@ -13,12 +13,12 @@ namespace Heron
 {
     /// <summary>Downloads the Google Street View panorama nearest a point, as one image and a textured sphere.</summary>
     ///How it works (the web requests are in StreetView/StreetViewApi.cs):
-    ///  1. The point is turned into a latitude and longitude with the EarthAnchorPoint.
+    ///  1. The point is turned into a latitude and longitude with the EarthAnchorPoint and Set SRS.
     ///  2. Google finds the nearest panorama within the radius, and describes it: where the camera was, which way it faced, the date and
     ///     the copyright, which Google requires to be shown with the image.
     ///  3. The panorama's tiles at the chosen zoom are downloaded in the background and pasted into one image, with north in the middle.
     ///  4. A sphere around the camera shows the image from inside, so a camera placed at its center sees the street as Google's did.
-    public class GoogleStreetViewPanorama : HeronComponent
+    public class GoogleStreetViewPanorama : HeronComponent, IUsesHeronSrs
     {
         public GoogleStreetViewPanorama()
           : base("Google Street View Panorama", "StreetViewPano",
@@ -102,8 +102,10 @@ namespace Heron
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Rhino's EarthAnchorPoint is not set.  Set it with Set EarthAnchorPoint first.");
                 return;
             }
-            ///XYZToWGS gives longitude as X and latitude as Y
-            var wgs = Convert.XYZToWGS(location);
+            if (!GdalConfiguration.Configure(this)) return;
+            using var placement = new HeronPlacement();
+            ///Gives longitude as X and latitude as Y
+            var wgs = placement.ToWgs(location);
 
             ///Step 3.  The key changes when anything that changes the result changes, which starts a new download.
             ///The API key is in it so another key starts again, but only as a hash, so the key itself is not kept around.
@@ -126,9 +128,9 @@ namespace Heron
             ///Step 4
             var download = (StreetViewImage)result.Payload;
             var p = download.Pano;
-            var camera = Convert.WGSToXYZ(new Point3d(p.Lng, p.Lat, 0));
+            var camera = placement.ToModel(new Point3d(p.Lng, p.Lat, 0));
             camera.Z = location.Z;
-            sphere = PanoramaSphere(camera, North(p.Lat, p.Lng), sphereRadius);
+            sphere = PanoramaSphere(camera, North(placement, p.Lat, p.Lng), sphereRadius);
             texture = download.ImagePath;
             displayMaterial?.Dispose();
             displayMaterial = new DisplayMaterial(System.Drawing.Color.White, transparency);
@@ -167,11 +169,11 @@ namespace Heron
             DA.SetDataList(6, attribution);
         }
 
-        /// <summary>The direction of north in the model at a latitude and longitude, from the EarthAnchorPoint.</summary>
-        private static Vector3d North(double lat, double lng)
+        /// <summary>The direction of true north in the model at a latitude and longitude.  With a map grid such as UTM that isn't quite the Y direction.</summary>
+        private static Vector3d North(HeronPlacement placement, double lat, double lng)
         {
-            var here = Convert.WGSToXYZ(new Point3d(lng, lat, 0));
-            var north = Convert.WGSToXYZ(new Point3d(lng, lat + 0.0001, 0));
+            var here = placement.ToModel(new Point3d(lng, lat, 0));
+            var north = placement.ToModel(new Point3d(lng, lat + 0.0001, 0));
             var v = north - here;
             v.Z = 0;
             return v.Unitize() ? v : Vector3d.YAxis;
