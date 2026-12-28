@@ -3,12 +3,12 @@
 /* The site's colors are shades of the logo blue, #0084B4. The header is darker, so its white text is easy to read. */
 :root { --md-primary-fg-color: #00658A; --md-primary-fg-color--light: #0084B4; --md-primary-fg-color--dark: #004B68;
   --md-primary-bg-color: #fff; --md-primary-bg-color--light: #ffffffb3;
-  --heron-canvas: #F1F1EC;
+  --heron-canvas: #F1F1EC80;   /* the last two digits are how solid it is: 80 is 50% transparent */
   --heron-radius: .3rem; }   /* rounded corners of pictures and buttons */
 [data-md-color-scheme="default"] { --md-typeset-a-color: #00719A; --md-accent-fg-color: #0084B4; }
 /* Dark mode: the background takes the logo's hue, and links use the lighter icon blue. */
 [data-md-color-scheme="slate"] { --md-hue: 200; --md-typeset-a-color: #5CC4EC; --md-accent-fg-color: #90D8F0;
-  --heron-canvas: #8C9BA3; }
+  --heron-canvas: #8C9BA340; }   /* 40 is 75% transparent */
 
 /* The icon beside a component's name in its page title. */
 .md-typeset h1 img.icon { width: 1.4rem; height: 1.4rem; vertical-align: -0.15rem; margin-right: .2rem; }
@@ -17,7 +17,7 @@
 .md-typeset p.tab { margin-top: -1rem; color: var(--md-default-fg-color--light); }
 
 /* Animations and pictures of Grasshopper have a transparent background. Grasshopper's wires are black, so they sit on a canvas color:
-   off-white in light mode, and a softer mid gray in dark mode. */
+   off-white in light mode, and a softer mid gray in dark mode. It is partly transparent, so it blends in with the page. */
 .md-typeset img.canvas, .md-typeset img.component { background: var(--heron-canvas); border-radius: var(--heron-radius); }
 .md-typeset .md-button { border-radius: var(--heron-radius); }
 .md-typeset img.component { display: block; box-sizing: content-box; padding: 1rem 1.5rem; margin: 1rem 0; }
