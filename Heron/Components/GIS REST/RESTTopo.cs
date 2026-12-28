@@ -199,7 +199,8 @@ namespace Heron
                 if (run && !downloads.Done)
                 {
                     Message = "Connecting with server...";
-                    downloads.Start(tQ, demFile);
+                    ///A web page or an error isn't kept as if it were terrain.  A custom service may send any kind of data
+                    downloads.Start(tQ, demFile, string.IsNullOrEmpty(customURL) ? WebErrors.ImageProblem : WebErrors.AnyDataProblem);
                 }
 
                 if (downloads.Done && downloads.IsSaved(demFile))

@@ -144,7 +144,6 @@ namespace Heron
 
                 mapquery.Append(new GH_String(restqueryImage), path);
 
-                string result = string.Empty;
                 string imageTypeShort = imageType;
 
                 if (run)
@@ -152,9 +151,7 @@ namespace Heron
                     ///Get extent of image from arcgis rest service as JSON
                     try
                     {
-                        result = ServiceAnswer(restqueryJSON);
-
-                        JObject jObj = JsonConvert.DeserializeObject<JObject>(result);
+                        JObject jObj = ServiceAnswer(restqueryJSON);
                         ///No "href": the URL may be an image service's, which uses exportImage.  Not when the answer is a
                         ///"no image at this size", which is handled below
                         if (!jObj.ContainsKey("href") && !NoImageAtThisSize(jObj))
@@ -163,8 +160,7 @@ namespace Heron
                             restqueryImage = restqueryImage.Replace("export?", "exportImage?");
                             mapquery.RemovePath(path);
                             mapquery.Append(new GH_String(restqueryImage), path);
-                            result = ServiceAnswer(restqueryJSON);
-                            jObj = JsonConvert.DeserializeObject<JObject>(result);
+                            jObj = ServiceAnswer(restqueryJSON);
                         }
 
                         ///Issue #49: a service answers with no image (width 0), or an HTTP 500 error, when asked for finer imagery
@@ -178,7 +174,7 @@ namespace Heron
                             restqueryImage = restqueryImage.Replace(oldSize, newSize);
                             mapquery.RemovePath(path);
                             mapquery.Append(new GH_String(restqueryImage), path);
-                            jObj = JsonConvert.DeserializeObject<JObject>(ServiceAnswer(restqueryJSON));
+                            jObj = ServiceAnswer(restqueryJSON);
                         }
 
                         ///First from the service's tilemap, which says how fine its imagery is here (see RestRasterLimits.cs)
@@ -199,6 +195,10 @@ namespace Heron
                             AskAgain(Math.Floor(width * 0.8), Math.Floor(height * 0.8));
                             limitReason = "the service had no image at the size asked for";
                         }
+
+                        ///Still nothing: the size wasn't the reason, so don't say that a smaller image was downloaded
+                        if (Res > 0 && NoImageAtThisSize(jObj))
+                            throw jObj["error"] != null ? ErrorIn(jObj) : new WebServiceException("The service has no image for this boundary.", 200);
 
                         ///A size larger than the service's largest image: it gives its largest instead
                         double gotWidth = (double?)jObj["width"] ?? 0, gotHeight = (double?)jObj["height"] ?? 0;
@@ -221,7 +221,7 @@ namespace Heron
                         if (!SrsText.HasArcGisNumber(heronSRS) && (jObj["error"] != null || (gotSrs != null && gotSrs["wkt"] == null && gotSrs["wkt2"] == null)))
                         {
                             throw new Exception("This service can't make images in " + SrsText.Label(heronSRS) + ", which has no EPSG number.  " +
-                                "Try a system with one in Set SRS, such as UTM." + (jObj["error"]?["message"] == null ? "" : "  The service said: " + jObj["error"]["message"]));
+                                "Try a system with one in Set SRS, such as UTM." + (jObj["error"] == null ? "" : "  " + jObj["error"]["message"]));
                         }
 
                         if (jObj["extent"] != null)
@@ -259,31 +259,38 @@ namespace Heron
                         ///If the image link from the JSON response doesn't work, fallback to the original image REST query
                         ///Replaces the WebClient process from original RESTRaster component with HttpWebResponse
                         string imageDownloaded = "";
+                        string imageFile = Path.Combine(folderPath, prefix + "_" + i + "." + imageTypeShort);
+                        ///Only a real image is kept.  GDAL can't tell for drawings such as svg and pdf, so those only must not be a web page or an error
+                        Func<string, string> check = new[] { "jpg", "jpeg", "png", "tif", "gif", "bmp" }.Contains(imageTypeShort.ToLowerInvariant()) ? WebErrors.ImageProblem : WebErrors.AnyDataProblem;
 
                         if (!String.IsNullOrEmpty(imageQueryJSON))
                         {
-                            imageDownloaded = Heron.Convert.DownloadHttpImage(imageQueryJSON, Path.Combine(folderPath, prefix + "_" + i + "." + imageTypeShort));
+                            imageDownloaded = Heron.Convert.DownloadHttpImage(imageQueryJSON, imageFile, check);
                             if (!String.IsNullOrEmpty(imageDownloaded))
                             {
-                                imageDownloaded = Heron.Convert.DownloadHttpImage(restqueryImage, Path.Combine(folderPath, prefix + "_" + i + "." + imageTypeShort));
+                                imageDownloaded = Heron.Convert.DownloadHttpImage(restqueryImage, imageFile, check);
                             }
                         }
                         else
                         {
-                            imageDownloaded = Heron.Convert.DownloadHttpImage(restqueryImage, Path.Combine(folderPath, prefix + "_" + i + "." + imageTypeShort));
+                            imageDownloaded = Heron.Convert.DownloadHttpImage(restqueryImage, imageFile, check);
                         }
 
                         if (!String.IsNullOrEmpty(imageDownloaded))
                         {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, imageDownloaded);
+                            ///The service's answer to the first question often has the better explanation
+                            throw jObj["error"] != null ? ErrorIn(jObj) : new WebServiceException(imageDownloaded, 200);
                         }
 
                     }
                     catch (Exception e)
                     {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Message);
-                        DA.SetDataTree(2, mapquery);
-                        return;
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Boundary {i}: the image couldn't be downloaded.  {e.Message}");
+                        ///No path for this boundary, but keep its empty place.  Go on with the next one, unless the service can't be used at all
+                        mapList.EnsurePath(path);
+                        imgFrame.EnsurePath(path);
+                        if (e is WebServiceException w && !w.ServiceIsDown) continue;
+                        break;
                     }
 
 
@@ -313,14 +320,18 @@ namespace Heron
         /// The service's answer to a query, as JSON text.  An HTTP 500 error comes back as the JSON error ArcGIS uses, so
         /// it can be handled like one: some services answer a size that is too fine with a 500 error (issue #49).
         /// </summary>
-        private static string ServiceAnswer(string url)
+        private static JObject ServiceAnswer(string url)
         {
-            try { return Heron.Convert.HttpToJson(url); }
-            catch (System.Net.Http.HttpRequestException e) when (e.StatusCode == HttpStatusCode.InternalServerError)
+            try { return WebErrors.GetJson(url); }
+            ///ArcGIS errors come back as JSON too.  Only a service that can't be reached, or sends something else, ends the request here
+            catch (WebServiceException e) when (e.StatusCode != null)
             {
-                return "{\"error\":{\"code\":500,\"message\":\"" + e.Message.Replace("\"", "'") + "\"}}";
+                return new JObject { ["error"] = new JObject { ["code"] = (int)e.StatusCode, ["message"] = e.Message } };
             }
         }
+
+        /// <summary>The error in a service's answer.  ServiceAnswer has already put it in plain words.</summary>
+        private static WebServiceException ErrorIn(JObject answer) => new WebServiceException((string)answer["error"]["message"], (int)answer["error"]["code"]);
 
         /// <summary>
         /// True when the service's answer means it has no image at the size asked for: an export answer with no image

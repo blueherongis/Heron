@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -53,30 +54,80 @@ namespace Heron
                 if (timeoutSeconds.HasValue) cancel.CancelAfter(TimeSpan.FromSeconds(timeoutSeconds.Value));
                 var wait = timeoutSeconds.HasValue ? HttpCompletionOption.ResponseContentRead : HttpCompletionOption.ResponseHeadersRead;
 
-                using (var response = Send(url, wait, cancel.Token, headers))
-                using (var reader = new StreamReader(response.Content.ReadAsStream()))
-                    return reader.ReadToEnd();
+                try
+                {
+                    using (var response = Send(url, wait, cancel.Token, headers))
+                    using (var text = new MemoryStream())
+                    {
+                        Copy(response, text, cancel.Token);
+                        text.Position = 0;
+                        using (var reader = new StreamReader(text)) return reader.ReadToEnd();
+                    }
+                }
+                catch (OperationCanceledException e) { throw WebErrors.Explain(e, timeoutSeconds ?? 100); }
             }
         }
 
-        /// <summary>Saves a web file to disk, replacing any file that is already there.</summary>
-        public static void DownloadFile(string url, string filename)
+        // A download that has started may take as long as it needs, but stops when nothing at all has arrived for this long.
+        private const int QuietSeconds = 100;
+
+        /// <summary>Reads all of an answer into "to".  Without the limit, a server that goes quiet halfway would freeze Rhino.</summary>
+        private static void Copy(HttpResponseMessage response, Stream to, CancellationToken cancel)
         {
-            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None))
             using (var stream = response.Content.ReadAsStream())
-            using (var file = File.Create(filename))
+            using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(cancel))
             {
+                var buffer = new byte[81920];
                 try
                 {
-                    stream.CopyTo(file);
+                    while (true)
+                    {
+                        quiet.CancelAfter(TimeSpan.FromSeconds(QuietSeconds)); // starts counting again for each piece
+                        int read = stream.ReadAsync(buffer, 0, buffer.Length, quiet.Token).GetAwaiter().GetResult();
+                        if (read == 0) return;
+                        to.Write(buffer, 0, read);
+                    }
                 }
-                catch
-                {
-                    file.Dispose();
-                    File.Delete(filename); // do not leave part of a file behind
-                    throw;
-                }
+                catch (OperationCanceledException e) when (!cancel.IsCancellationRequested) { throw WebErrors.Explain(e, QuietSeconds); }
+                catch (HttpIOException e) { throw WebErrors.Explain(e); }
             }
+        }
+
+        /// <summary>
+        /// Saves a file safely.  It is written under another name first, checked, and only then given its real name, so a download that
+        /// fails or turns out to be a web page never replaces a good file from before.
+        /// </summary>
+        /// <param name="check">Returns what is wrong with the file, or null.  See WebErrors, for example WebErrors.ImageProblem.</param>
+        private static void Save(string filename, Action<Stream> write, Func<string, string> check)
+        {
+            string part = filename + "." + Guid.NewGuid().ToString("N") + ".part";
+            try
+            {
+                using (var file = File.Create(part)) write(file);
+                string problem = check?.Invoke(part);
+                if (problem != null) throw new WebServiceException(problem);
+                Replace(part, filename);
+            }
+            finally
+            {
+                if (File.Exists(part)) File.Delete(part);
+            }
+        }
+
+        /// <summary>Gives a finished file its real name, in place of an older one.</summary>
+        private static void Replace(string part, string filename)
+        {
+            try { File.Move(part, filename, true); }
+            // Windows can refuse this while another program has the old file open, but still allow writing into it
+            catch (Exception e) when (e is IOException || e is UnauthorizedAccessException) { File.Copy(part, filename, true); }
+        }
+
+        /// <summary>Saves a web file to disk, replacing any file that is already there.</summary>
+        /// <param name="check">Returns what is wrong with the file, or null.  A file with a problem isn't kept.</param>
+        public static void DownloadFile(string url, string filename, Func<string, string> check = null)
+        {
+            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None))
+                Save(filename, file => Copy(response, file, CancellationToken.None), check);
         }
 
         /// <summary>
@@ -84,7 +135,8 @@ namespace Heron
         /// Any problem is thrown as an HttpRequestException.
         /// </summary>
         /// <param name="userAgent">Some servers, OpenStreetMap's for example, can refuse requests without one.</param>
-        public static void DownloadTile(string url, string filename, string userAgent = null)
+        /// <param name="check">Returns what is wrong with the file, or null.  A file with a problem isn't kept.</param>
+        public static void DownloadTile(string url, string filename, string userAgent = null, Func<string, string> check = null)
         {
             try
             {
@@ -96,9 +148,7 @@ namespace Heron
                 }
 
                 using (var response = Send(url, HttpCompletionOption.ResponseContentRead, CancellationToken.None, ("User-Agent", userAgent)))
-                using (var stream = response.Content.ReadAsStream())
-                using (var file = File.Create(filename))
-                    stream.CopyTo(file);
+                    Save(filename, file => Copy(response, file, CancellationToken.None), check);
             }
             catch (Exception e) when (!(e is HttpRequestException))
             {
@@ -111,15 +161,13 @@ namespace Heron
         /// headers (all its values, joined with ", "), or null if it didn't send it.  AWS Terrain Tiles name the data each tile
         /// was made from in a header, which Web Topography uses for the tile's vertical datum and credits.
         /// </summary>
-        public static string DownloadTileWithHeader(string url, string filename, string headerName)
+        public static string DownloadTileWithHeader(string url, string filename, string headerName, Func<string, string> check = null)
         {
             try
             {
                 using (var response = Send(url, HttpCompletionOption.ResponseContentRead, CancellationToken.None, ("User-Agent", null)))
                 {
-                    using (var stream = response.Content.ReadAsStream())
-                    using (var file = File.Create(filename))
-                        stream.CopyTo(file);
+                    Save(filename, file => Copy(response, file, CancellationToken.None), check);
                     return response.Headers.TryGetValues(headerName, out var values) ? string.Join(", ", values) : null;
                 }
             }
@@ -131,10 +179,11 @@ namespace Heron
 
         /// <summary>
         /// Saves a web file to disk without making the caller wait, and without a time limit.
-        /// The file only appears, or replaces an older one, once all of it has arrived.
+        /// The file only appears, or replaces an older one, once all of it has arrived and it passed the check.
         /// </summary>
+        /// <param name="check">Returns what is wrong with the file, or null.</param>
         /// <param name="progress">Called a few times a second, not on the UI thread, with the bytes so far and the total if the server gave it.</param>
-        public static async Task DownloadFileAsync(Uri url, string filename, Action<long, long?> progress, CancellationToken cancel)
+        public static async Task DownloadFileAsync(Uri url, string filename, Action<long, long?> progress, CancellationToken cancel, Func<string, string> check = null)
         {
             string partFile = filename + "." + Guid.NewGuid().ToString("N") + ".part";
             try
@@ -144,17 +193,22 @@ namespace Heron
                     request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
                     using (var response = await _httpNoLimit.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
                     {
-                        response.EnsureSuccessStatusCode();
+                        if (!response.IsSuccessStatusCode)
+                            throw WebErrors.FromStatus((int)response.StatusCode, await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false), WebErrors.KeysIn(url.AbsoluteUri));
                         long? total = response.Content.Headers.ContentLength;
                         using (var stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false))
                         using (var file = File.Create(partFile))
+                        using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(cancel))
                         {
                             var buffer = new byte[81920];
                             long received = 0;
                             var sinceReport = System.Diagnostics.Stopwatch.StartNew();
-                            int read;
-                            while ((read = await stream.ReadAsync(buffer, 0, buffer.Length, cancel).ConfigureAwait(false)) > 0)
+                            while (true)
                             {
+                                // There is no limit on the whole download, only on how long nothing at all arrives
+                                quiet.CancelAfter(TimeSpan.FromSeconds(QuietSeconds));
+                                int read = await stream.ReadAsync(buffer, 0, buffer.Length, quiet.Token).ConfigureAwait(false);
+                                if (read == 0) break;
                                 file.Write(buffer, 0, read);
                                 received += read;
                                 if (sinceReport.ElapsedMilliseconds < 250) continue;
@@ -166,8 +220,11 @@ namespace Heron
                     }
                 }
                 cancel.ThrowIfCancellationRequested();
-                File.Move(partFile, filename, true);
+                string problem = check?.Invoke(partFile);
+                if (problem != null) throw new WebServiceException(problem);
+                Replace(partFile, filename);
             }
+            catch (Exception e) when (!cancel.IsCancellationRequested) { throw WebErrors.Explain(e, QuietSeconds, WebErrors.KeysIn(url.AbsoluteUri)); }
             finally
             {
                 if (File.Exists(partFile)) File.Delete(partFile);
@@ -213,15 +270,23 @@ namespace Heron
                 foreach (var header in headers)
                     if (!string.IsNullOrEmpty(header.Value)) request.Headers.TryAddWithoutValidation(header.Name, header.Value);
 
-                var response = _http.Send(request, wait, cancel);
-                try
+                // For error messages: what was sent as a key must not be shown
+                string[] secrets = WebErrors.KeysIn(url).Concat(headers.Where(h => h.Name == "Authorization").Select(h => h.Value?.Replace("Bearer ", ""))).ToArray();
+
+                HttpResponseMessage response;
+                try { response = _http.Send(request, wait, cancel); }
+                // If "cancel" stopped it, the caller knows the time limit and explains it
+                catch (Exception e) when (!cancel.IsCancellationRequested) { throw WebErrors.Explain(e, 100, secrets); }
+                if (response.IsSuccessStatusCode) return response;
+
+                // An error: read the service's own explanation, but don't wait long for it
+                using (response)
+                using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                using (var body = new MemoryStream())
                 {
-                    return response.EnsureSuccessStatusCode();
-                }
-                catch
-                {
-                    response.Dispose();
-                    throw;
+                    try { Copy(response, body, limit.Token); }
+                    catch (Exception e) when (e is OperationCanceledException || e is IOException || e is HttpRequestException) { } // then without it
+                    throw WebErrors.FromStatus((int)response.StatusCode, System.Text.Encoding.UTF8.GetString(body.ToArray()), secrets);
                 }
             }
         }

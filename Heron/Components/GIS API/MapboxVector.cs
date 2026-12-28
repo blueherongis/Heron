@@ -230,6 +230,9 @@ namespace Heron
             ///API to query
             string mbURLauth = mbURL + mbToken;
 
+            ///Tiles Mapbox doesn't have, for example over the sea
+            var missingTiles = new HashSet<string>();
+
             if (run == true)
             {
                 for (int y = (int)y_range.Min; y <= (int)y_range.Max; y++)
@@ -241,7 +244,8 @@ namespace Heron
                         string tileCacheLoc = Path.Combine(cacheLoc, tileCache);
 
                         //check cache folder to see if tile image exists locally
-                        if (File.Exists(tileCacheLoc))
+                        //a file that isn't a tile, such as an error text kept by an earlier version, is downloaded again
+                        if (File.Exists(tileCacheLoc) && WebErrors.VectorTileProblem(tileCacheLoc) == null)
                         {
 
                         }
@@ -249,7 +253,17 @@ namespace Heron
                         else
                         {
                             string urlAuth = Heron.Convert.GetZoomURL(x, y, zoom, mbURLauth);
-                            HeronHttp.DownloadTile(urlAuth, tileCacheLoc);
+                            try { HeronHttp.DownloadTile(urlAuth, tileCacheLoc, null, WebErrors.VectorTileProblem); }
+                            catch (System.Net.Http.HttpRequestException e) when (e.StatusCode == System.Net.HttpStatusCode.NotFound)
+                            {
+                                missingTiles.Add(tileCacheLoc);
+                                continue;
+                            }
+                            catch (System.Net.Http.HttpRequestException e)
+                            {
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The map tiles couldn't be downloaded.  " + e.Message);
+                                return;
+                            }
 
                             ///https://gdal.org/development/rfc/rfc59.1_utilities_as_a_library.html
                             ///http://osgeo-org.1560.x6.nabble.com/gdal-dev-How-to-convert-shapefile-to-geojson-using-c-bindings-td5390953.html#a5391028
@@ -265,6 +279,13 @@ namespace Heron
                     }
                 }
             }
+
+            if (missingTiles.Count == cachefilePaths.Count)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Mapbox has no tiles for this area at zoom " + zoom + ".  Try another zoom level.");
+                return;
+            }
+            if (missingTiles.Count > 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Mapbox has no data for " + missingTiles.Count + " of the " + tileTotalCount + " tiles.");
 
             //add to tile count total
             tCount = new GH_String(tileTotalCount + " tiles (" + tileDownloadedCount + " downloaded / " + (tileTotalCount - tileDownloadedCount) + " cached)");
@@ -311,6 +332,8 @@ namespace Heron
 
             foreach (string mvtTile in cachefilePaths)
             {
+                ///"t" counts the tiles, so it also goes up for one that is left out
+                if (missingTiles.Contains(mvtTile)) { t++; continue; }
 
                 OSGeo.OGR.Driver drv = OSGeo.OGR.Ogr.GetDriverByName("MVT");
                 OSGeo.OGR.DataSource ds = OSGeo.OGR.Ogr.Open("MVT:" + mvtTile, 0);

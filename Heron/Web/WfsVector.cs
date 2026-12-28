@@ -54,10 +54,6 @@ namespace Heron
         // GDAL stops waiting when nothing at all has arrived for a minute, or when it can't connect in half a minute. A long
         // download that is still going isn't cut off. These are set for this job's thread only, so other components aren't affected.
         private const int TimeLimitSeconds = 60;
-        private static readonly (string Name, string Value)[] _limits =
-        {
-            ("GDAL_HTTP_LOW_SPEED_LIMIT", "1"), ("GDAL_HTTP_LOW_SPEED_TIME", TimeLimitSeconds.ToString()), ("GDAL_HTTP_CONNECTTIMEOUT", "30")
-        };
 
         private const int PageSize = 1000;
 
@@ -116,7 +112,7 @@ namespace Heron
             Gdal.FileFromMemBuffer(settings, xml);
             try
             {
-                foreach (var limit in _limits) Gdal.SetThreadLocalConfigOption(limit.Name, limit.Value);
+                using (new GdalTimeLimit(TimeLimitSeconds))
                 using (var data = Gdal.OpenEx(settings, (uint)(GdalConst.OF_VECTOR | GdalConst.OF_READONLY), new[] { "WFS" }, null, null))
                 using (var heronSrs = new SpatialReference(""))
                 {
@@ -129,7 +125,6 @@ namespace Heron
             }
             finally
             {
-                foreach (var limit in _limits) Gdal.SetThreadLocalConfigOption(limit.Name, null); // the thread is used again for other work
                 Gdal.Unlink(settings);
             }
         }

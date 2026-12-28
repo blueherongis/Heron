@@ -263,7 +263,8 @@ namespace Heron
             ///Step 6: read the file's header.  A URL is only read here if it was downloaded before.
             ///A local file's header, or a downloaded one's, is read straight away, so Info, SRS and Extents show before Run
             string localPath = webSource ? DownloadPath(filename) : filename;
-            if (!File.Exists(localPath) && !eapSet)
+            bool haveFile = webSource ? IsDownloaded(localPath) : File.Exists(localPath);
+            if (!haveFile && !eapSet)
             {
                 ///Setting the EarthAnchorPoint needs the file's SRS, so the file is downloaded first
                 if (!run)
@@ -275,14 +276,14 @@ namespace Heron
                 ///"cancel => ..." is a lambda: a small unnamed function handed to runs.Get, which calls it to start the work.
                 var download = runs.Get("download|" + filename, cancel => System.Threading.Tasks.Task.Run(() =>
                 {
-                    HeronHttp.DownloadFile(filename, localPath);
+                    HeronHttp.DownloadFile(filename, localPath, WebErrors.LasProblem);
                     return new LasToolsResult();
                 }, cancel), out string downloadFailure);
                 if (downloadFailure != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, downloadFailure); return; }
                 if (download == null) return; // still downloading
             }
             HeaderSummary header = null;
-            if (File.Exists(localPath))
+            if (haveFile)
             {
                 header = ReadHeader(localPath, out string error);
                 if (header == null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, error); return; }
@@ -525,6 +526,9 @@ namespace Heron
             }
         }
 
+        /// <summary>True if a URL's file is in the cache and is a point cloud.  Earlier versions could keep a web page there; that is downloaded again.</summary>
+        private static bool IsDownloaded(string path) => File.Exists(path) && WebErrors.LasProblem(path) == null;
+
         /// <summary>Reads the points on several threads.  Runs in the background.</summary>
         ///"static" means it uses nothing from the component itself, which keeps it safe to run on background threads.
         ///"cancel" is checked as it goes, so a changed input or a closed document stops it early.
@@ -536,7 +540,7 @@ namespace Heron
             if (webSource)
             {
                 path = DownloadPath(filename);
-                if (!File.Exists(path)) HeronHttp.DownloadFile(filename, path);
+                if (!IsDownloaded(path)) HeronHttp.DownloadFile(filename, path, WebErrors.LasProblem);
             }
             cancel.ThrowIfCancellationRequested();
 

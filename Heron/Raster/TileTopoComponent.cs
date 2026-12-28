@@ -321,7 +321,8 @@ namespace Heron
             {
                 string path = Path.Combine(tileFolder, t.X + "_" + t.Y + "." + service.Extension);
                 string srcPath = path + ".src"; // the data the tile was made from, as the server named it
-                if (File.Exists(path) && new FileInfo(path).Length > 0) Interlocked.Increment(ref fromDisk);
+                // A file that isn't an image, such as a web page kept by an earlier version, is downloaded again
+                if (File.Exists(path) && WebErrors.ImageProblem(path) == null) Interlocked.Increment(ref fromDisk);
                 else
                 {
                     // Saved under another name first, so a broken download never looks like a cached tile.
@@ -329,10 +330,10 @@ namespace Heron
                     string url = service.Url(z, t.X, t.Y, req.Token);
                     if (service.SourcesHeader != null)
                     {
-                        string named = HeronHttp.DownloadTileWithHeader(url, part, service.SourcesHeader);
+                        string named = HeronHttp.DownloadTileWithHeader(url, part, service.SourcesHeader, WebErrors.ImageProblem);
                         File.WriteAllText(srcPath, named ?? "");
                     }
-                    else HeronHttp.DownloadTile(url, part);
+                    else HeronHttp.DownloadTile(url, part, null, WebErrors.ImageProblem);
                     File.Copy(part, path, true);
                     File.Delete(part);
                     Interlocked.Increment(ref downloaded);

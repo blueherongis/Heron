@@ -63,22 +63,31 @@ namespace Heron
             //get json from rest service
             string restquery = URL + "?f=pjson";
 
-            string result = HeronHttp.GetString(restquery);
-
             //parse json into a description and list of layer values
-            JObject j = JObject.Parse(result);
+            JObject j;
+            try { j = WebErrors.GetJson(restquery); }
+            catch (System.Net.Http.HttpRequestException e) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, e.Message); return; }
+            catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "This isn't a complete web address: " + WebErrors.HideKeys(URL));
+                return;
+            }
+            if (!(j["layers"] is JArray))
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The service's answer has no list of layers.  The address should be that of an ArcGIS map or feature service, " +
+                    "and usually ends in MapServer or FeatureServer.");
+                return;
+            }
             List<string> layerKey = new List<string>();
             List<int> layerInt = new List<int>();
             List<string> layerUrl = new List<string>();
 
-            Dictionary<string, int> d = new Dictionary<string, int>();
-
-            for (int i = 1; i < j["layers"].Children()["name"].Count(); i++)
+            ///Every layer the service lists, from the first one on, in the service's own order
+            foreach (JToken layer in j["layers"])
             {
-                d[(string)j["layers"][i]["name"]] = (int)j["layers"][i]["id"];
-                layerKey.Add((string)j["layers"][i]["name"]);
-                layerInt.Add((int)j["layers"][i]["id"]);
-                layerUrl.Add(URL + j["layers"][i]["id"].ToString() + "/");
+                layerKey.Add((string)layer["name"]);
+                layerInt.Add((int)layer["id"]);
+                layerUrl.Add(URL + layer["id"].ToString() + "/");
             }
 
             DA.SetData(0, (string)j["description"]);
@@ -178,7 +187,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("{8F33D7B4-FF14-438A-B49B-7DF895890BDD}"); }
+            get { return new Guid("988BE60A-BB70-4DA1-BEB3-4E5128C42FC7"); }
         }
     }
 }

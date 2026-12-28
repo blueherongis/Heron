@@ -185,7 +185,7 @@ namespace Heron
             if (run && !downloads.Done)
             {
                 Message = "Connecting with server...";
-                downloads.Start(oQ, osmFile);
+                downloads.Start(oQ, osmFile, WebErrors.AnyDataProblem);
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "User-Agent: " + HeronHttp.UserAgent);
             }
 

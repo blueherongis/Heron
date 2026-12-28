@@ -30,7 +30,7 @@ namespace Heron
               "Search business on Yelp.",
               "Heron", "GIS API")
         {
-            BaseWorker = new YelpWorker();
+            BaseWorker = new YelpWorker(this);
         }
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
@@ -237,7 +237,12 @@ namespace Heron
 
     public class YelpWorker : WorkerInstanceYelp
     {
-        public YelpWorker() : base(null) { }
+        public YelpWorker(GH_Component parent) : base(parent) { }
+
+        ///What went wrong, for SetData to show.  Messages can only be added while the component is being solved
+        string Error { get; set; }
+
+        GH_RuntimeMessageLevel ErrorLevel { get; set; } = GH_RuntimeMessageLevel.Error;
 
         string Term { get; set; } = string.Empty;
 
@@ -255,7 +260,15 @@ namespace Heron
 
         string Url { get; set; } = string.Empty;
 
+        /// <summary>Runs in the background.  Done must always be called at the end, or the component never finishes.</summary>
         public override void DoWork(Action<string, double> ReportProgress, Action Done)
+        {
+            try { Search(ReportProgress); }
+            catch (Exception e) { Error = WebErrors.Explain(e, 100, ApiKey).Message; }
+            if (!CancellationToken.IsCancellationRequested) Done();
+        }
+
+        private void Search(Action<string, double> ReportProgress)
         {
             // Checking for cancellation
             if (CancellationToken.IsCancellationRequested) { return; }
@@ -277,12 +290,16 @@ namespace Heron
             JObject o1 = new JObject();
 
             ///Expire component if no Location or Lat/Lon inputs
-            if (Location == "" && (Lat == null || Lon == null)) { return; }
+            if (Location == "" && (Lat == null || Lon == null))
+            {
+                Error = "Yelp needs to know where to search.  Add a Location, or both a Latitude and a Longitude.";
+                return;
+            }
 
             ///Make sure there's an API key
             if (ApiKey == "")
             {
-                string hApiKey = System.Environment.GetEnvironmentVariable("YELPAPIKEY");
+                string hApiKey = HeronHttp.EnvironmentValue("YELPAPIKEY");
                 if (hApiKey != null)
                 {
                     ApiKey = hApiKey;
@@ -290,7 +307,7 @@ namespace Heron
                 }
                 else
                 {
-                    //Parent.AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "No Yelp API key is specified.  Please get a valid token from yelp.com");
+                    Error = "No Yelp API key is specified.  Please get a valid key from yelp.com, and use it as an input or in the environment variable YELPAPIKEY.";
                     return;
                 }
             }
@@ -306,25 +323,30 @@ namespace Heron
 
                 string limitedUrl = url + "&limit=" + limit + "&offset=" + offset;
 
-                string json = HeronHttp.GetString(limitedUrl, null, ("Accept", "application/json"), ("Authorization", "Bearer " + ApiKey));
+                JObject o2;
+                try { o2 = WebErrors.GetJson(limitedUrl, null, ("Accept", "application/json"), ("Authorization", "Bearer " + ApiKey)); }
+                catch (WebServiceException e) when (offset > 0)
+                {
+                    ///Keep the results that did arrive
+                    Error = "Only the first " + offset + " results were downloaded.  " + e.Message;
+                    ErrorLevel = GH_RuntimeMessageLevel.Warning;
+                    break;
+                }
                 ///Combine each json return into one
-                JObject o2 = JObject.Parse(json);
                 o1.Merge(o2);
 
                 returns = returns - 50;
                 offset = offset + 50;
 
-                ReportProgress(Id, ((double)(Returns - returns) / (double)Returns));
+                ReportProgress(Id, Math.Min(1.0, (double)(Returns - returns) / (double)Returns));
 
                 //Url = limitedUrl;
             }
 
             Json = o1.ToString();
-
-            Done();
         }
 
-        public override WorkerInstanceYelp Duplicate() => new YelpWorker();
+        public override WorkerInstanceYelp Duplicate() => new YelpWorker(Parent);
 
         public override void GetData(IGH_DataAccess DA, GH_ComponentParamServer Params)
         {
@@ -355,7 +377,8 @@ namespace Heron
         public override void SetData(IGH_DataAccess DA)
         {
             if (CancellationToken.IsCancellationRequested) return;
-            DA.SetData(0, Json);
+            if (Error != null) Parent.AddRuntimeMessage(ErrorLevel, Error);
+            if (Json != "") DA.SetData(0, Json); // nothing if the search failed
             DA.SetData(1, Url);
         }
 

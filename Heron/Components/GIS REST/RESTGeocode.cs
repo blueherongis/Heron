@@ -61,6 +61,11 @@ namespace Heron
             GH_Structure<GH_String> latx = new GH_Structure<GH_String>();
             GH_Structure<GH_String> lony = new GH_Structure<GH_String>();
 
+            ///Addresses that got no answer, and the reason.  After three in a row the service itself has a problem, so the rest aren't asked
+            int failed = 0, failedInARow = 0, asked = 0;
+            string reason = null;
+            var warnings = new List<string>();
+
             for (int a = 0; a < Addresses.Branches.Count; a++)
             {
                 IList branch = Addresses.Branches[a];
@@ -69,10 +74,32 @@ namespace Heron
                 foreach (GH_String addressString in branch)
                 {
                     string address = System.Net.WebUtility.UrlEncode(addressString.Value);
-                    string output = GetData("https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?Address=" + address + "&f=pjson");
-                    JObject ja = JObject.Parse(output);
+                    asked++;
+                    JObject ja = null;
+                    if (failedInARow < 3)
+                    {
+                        try
+                        {
+                            ja = WebErrors.GetJson("https://geocode.arcgis.com/arcgis/rest/services/World/GeocodeServer/findAddressCandidates?Address=" + address + "&f=pjson");
+                            failedInARow = 0;
+                        }
+                        catch (WebServiceException e)
+                        {
+                            reason = e.Message;
+                            failedInARow = e.ServiceIsDown ? failedInARow + 1 : 0;
+                            warnings.Add("\"" + addressString.Value + "\" couldn't be looked up.  " + e.Message);
+                        }
+                    }
 
-                    if (ja["candidates"].Count() < 1)
+                    if (ja == null)
+                    {
+                        ///Keep a place for it, like an address without candidates has
+                        failed++;
+                        addr.Append(new GH_String("This address couldn't be looked up"), path);
+                        lony.Append(new GH_String(""), path);
+                        latx.Append(new GH_String(""), path);
+                    }
+                    else if (ja["candidates"] == null || ja["candidates"].Count() < 1)
                     {
                         addr.Append(new GH_String("No Cadidate location found for this address"), path);
                         lony.Append(new GH_String(""), path);
@@ -95,6 +122,11 @@ namespace Heron
                 }
             }
 
+            ///One error if nothing worked, otherwise a warning for each that failed
+            if (failed < asked) foreach (string warning in warnings) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
+            if (failedInARow >= 3 || (failed > 0 && failed == asked))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, failed + " of " + asked + " addresses couldn't be looked up.  " + reason);
+
             if (addr == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "No Candidate locations found");
@@ -109,19 +141,6 @@ namespace Heron
 
 
         }
-
-        public static string GetData(string qst)
-        {
-            try
-            {
-                return HeronHttp.GetString(qst);
-            }
-            catch
-            {
-                return "Something went wrong getting data from the Service";
-            }
-        }
-
 
         protected override System.Drawing.Bitmap Icon
         {

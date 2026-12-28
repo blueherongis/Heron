@@ -113,11 +113,21 @@ namespace Heron
                 {
                     //string result = Heron.Convert.HttpToJson(restquery);
 
-                    OSGeo.OGR.DataSource dataSource = OSGeo.OGR.Ogr.Open("ESRIJSON:" + restquery, 0);
+                    ///GDAL reads the service itself, because it also asks for the next page of a large layer.  Without a limit it would wait
+                    ///forever for a service that has gone quiet.  "using" keeps the limit until the end of this block
+                    const int quietSeconds = 100;
+                    using var limit = new GdalTimeLimit(quietSeconds);
+
+                    OSGeo.OGR.DataSource dataSource = null;
+                    string gdalSays = "";
+                    var waited = System.Diagnostics.Stopwatch.StartNew();
+                    try { dataSource = OSGeo.OGR.Ogr.Open("ESRIJSON:" + restquery, 0); }
+                    catch (ApplicationException e) { gdalSays = e.Message; }
 
                     if (dataSource == null)
                     {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The vector datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  " +
+                            WhyNot(restquery, gdalSays, waited.Elapsed.TotalSeconds >= 29 ? (int)waited.Elapsed.TotalSeconds : 0));
                         continue;
                     }
 
@@ -129,8 +139,8 @@ namespace Heron
 
                         if (ogrLayer == null)
                         {
-                            Console.WriteLine($"Couldn't fetch advertised layer {iLayer}");
-                            System.Environment.Exit(-1);
+                            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Boundary {i}: layer {iLayer} of the service's answer couldn't be read.");
+                            continue;
                         }
 
                         long count = ogrLayer.GetFeatureCount(1);
@@ -329,12 +339,31 @@ namespace Heron
             ///Not the most elegant way of setting outputs only on run
             if (run)
             {
-                DA.SetDataList(0, fieldnames.get_Branch(0));
+                if (fieldnames.PathCount > 0) DA.SetDataList(0, fieldnames.get_Branch(0)); // none if nothing could be downloaded
                 DA.SetDataTree(1, fset);
                 DA.SetDataTree(2, gGoo);
             }
             DA.SetDataTree(3, mapquery);
 
+        }
+
+        /// <summary>
+        /// Why GDAL couldn't read the service.  GDAL only says that it failed, so this asks the service once more to see its own answer.
+        /// </summary>
+        /// <param name="waitedSeconds">How long GDAL waited, if it gave up because the service was quiet, or 0.</param>
+        private static string WhyNot(string url, string gdalSays, int waitedSeconds)
+        {
+            ///After a long wait, don't make Rhino wait again.  GDAL names the error number if the service gave up by itself
+            var number = System.Text.RegularExpressions.Regex.Match(gdalSays, @"HTTP error code\s*:\s*(\d+)");
+            if (waitedSeconds > 0 && number.Success) return WebErrors.FromStatus(int.Parse(number.Groups[1].Value), null).Message;
+            if (waitedSeconds > 0) return $"The service didn't answer within {waitedSeconds} seconds.  Try again later, or use a smaller boundary.";
+            try { WebErrors.GetJson(url, 30); }
+            catch (System.Net.Http.HttpRequestException e) { return e.Message; }
+            catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
+            {
+                return "This isn't a complete web address: " + WebErrors.HideKeys(url.Split('?')[0]);
+            }
+            return "The service's answer couldn't be read as features.  Check that the address is that of one layer, and ends in its number.  " + WebErrors.HideKeys(gdalSays);
         }
 
 

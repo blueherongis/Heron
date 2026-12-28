@@ -222,7 +222,19 @@ namespace Heron
                 foreach (string u in urls)
                 {
                     List<IGH_GeometricGoo> gGoo = new List<IGH_GeometricGoo>();
-                    OSGeo.OGR.DataSource dataSource = OSGeo.OGR.Ogr.Open(u, 0);
+                    ///Download the answer first, so that Mapbox's own explanation can be shown if it is an error.  GDAL then reads the text
+                    string json;
+                    try
+                    {
+                        json = HeronHttp.GetString(u, 100);
+                        WebErrors.ReadJson(json, mbToken); // stops here if it is a web page or an error
+                    }
+                    catch (WebServiceException e)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The isochrone couldn't be downloaded.  " + e.Message);
+                        return;
+                    }
+                    OSGeo.OGR.DataSource dataSource = OSGeo.OGR.Ogr.Open(json, 0);
 
                     if (dataSource == null)
                     {
