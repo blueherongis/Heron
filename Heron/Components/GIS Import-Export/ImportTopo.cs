@@ -74,10 +74,7 @@ namespace Heron
 
             ///Get info about image
             string srcInfo = string.Empty;
-            List<string> infoOptions = new List<string> {
-                    "-stats"
-                    };
-            srcInfo = Gdal.GDALInfo(datasource, new GDALInfoOptions(infoOptions.ToArray()));
+            srcInfo = RasterSource.Info(datasource, IMG_files);
 
 
             ///Get the spatial reference of the input raster file and set to WGS84 if not known

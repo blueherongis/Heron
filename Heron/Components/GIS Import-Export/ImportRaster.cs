@@ -60,10 +60,9 @@ namespace Heron
             OSGeo.GDAL.Gdal.AllRegister();
             ///Specific settings for getting WMS images
             OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
-            OSGeo.GDAL.Gdal.SetConfigOption("GDAL_SKIP", "WMS");
 
             ///Read in the raster data
-            Dataset datasource = Gdal.Open(sourceFileLocation, Access.GA_ReadOnly);
+            Dataset datasource = RasterSource.Open(sourceFileLocation);
             OSGeo.GDAL.Driver drv = datasource.GetDriver();
 
             string srcInfo = string.Empty;
@@ -127,10 +126,7 @@ namespace Heron
             }
 
             ///Get info about image
-            List<string> infoOptions = new List<string> {
-                    "-stats"
-                    };
-            srcInfo = Gdal.GDALInfo(datasource, new GDALInfoOptions(infoOptions.ToArray()));
+            srcInfo = RasterSource.Info(datasource);
 
             ///Get HeronSRS
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
@@ -191,6 +187,11 @@ namespace Heron
 
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Original Resolution: " + datasource.RasterXSize.ToString() + "x" + datasource.RasterYSize.ToString());
 
+            ///An online map service can have pixels of a few millimeters, so even a small boundary could mean downloading for hours.
+            ///Its longest side is kept to this many pixels.  Files keep their own resolution.
+            const int mostOnlinePixels = 2048;
+            bool online = RasterSource.IsOnlineService(datasource);
+
             if (boundary != null)
             {
 
@@ -206,7 +207,7 @@ namespace Heron
                 double latSouth = clipperMax.Y;
 
                 ///GDALTranslate should also be its own component with full control over options
-                var translateOptions = new[]
+                var translateOptions = new List<string>
                 {
                     "-of", "GTiff",
                     //"-a_nodata", "0",
@@ -214,11 +215,29 @@ namespace Heron
                     "-projwin", $"{lonWest}", $"{latNorth}", $"{lonEast}", $"{latSouth}"
                 };
 
-                using (Dataset clippedDataset = Gdal.wrapper_GDALTranslate(clippedRasterFile, datasource, new GDALTranslateOptions(translateOptions), null, null))
+                if (online)
+                {
+                    ///Size of the boundary in the service's own pixels
+                    double[] corner1 = { lonWest, latNorth, 0 }, corner2 = { lonEast, latSouth, 0 };
+                    revTransform.TransformPoint(corner1);
+                    revTransform.TransformPoint(corner2);
+                    double pixelsX = Math.Abs((corner2[0] - corner1[0]) / adfGeoTransform[1]);
+                    double pixelsY = Math.Abs((corner2[1] - corner1[1]) / adfGeoTransform[5]);
+                    if (Math.Max(pixelsX, pixelsY) > mostOnlinePixels)
+                    {
+                        ///A size of 0 lets GDAL work out that side, to keep the proportions
+                        translateOptions.AddRange(pixelsX >= pixelsY
+                            ? new[] { "-outsize", mostOnlinePixels.ToString(), "0" } : new[] { "-outsize", "0", mostOnlinePixels.ToString() });
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "This is an online map service, so the image is limited to " + mostOnlinePixels +
+                            " pixels on its longest side.  For more detail, use a smaller boundary.");
+                    }
+                }
+
+                using (Dataset clippedDataset = Gdal.wrapper_GDALTranslate(clippedRasterFile, datasource, new GDALTranslateOptions(translateOptions.ToArray()), null, null))
                 {
                     Dataset previewDataset = Gdal.wrapper_GDALTranslate(previewPNG, clippedDataset, null, null, null);
 
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Clipped Resolution: " + clippedDataset.RasterXSize.ToString() + "x" + datasource.RasterYSize.ToString());
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Clipped Resolution: " + clippedDataset.RasterXSize.ToString() + "x" + clippedDataset.RasterYSize.ToString());
 
                     ///clean up
                     clippedDataset.FlushCache();
@@ -235,7 +254,15 @@ namespace Heron
 
             else
             {
-                Dataset previewDataset = Gdal.wrapper_GDALTranslate(previewPNG, datasource, null, null, null);
+                GDALTranslateOptions previewOptions = null;
+                if (online && Math.Max(width, height) > mostOnlinePixels)
+                {
+                    previewOptions = new GDALTranslateOptions(width >= height
+                        ? new[] { "-outsize", mostOnlinePixels.ToString(), "0" } : new[] { "-outsize", "0", mostOnlinePixels.ToString() });
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "This is an online map service, so the preview is limited to " + mostOnlinePixels +
+                        " pixels on its longest side.  Use a boundary to get part of it in more detail.");
+                }
+                Dataset previewDataset = Gdal.wrapper_GDALTranslate(previewPNG, datasource, previewOptions, null, null);
 
                 ///clean up
                 previewDataset.FlushCache();

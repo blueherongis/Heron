@@ -91,7 +91,7 @@ namespace Heron
 
             if (!string.IsNullOrEmpty(datasourceFileLocation))
             {
-                using (Dataset datasource = Gdal.Open(datasourceFileLocation, Access.GA_ReadOnly))
+                using (Dataset datasource = RasterSource.Open(datasourceFileLocation))
                 {
                     if (datasource == null)
                     {
@@ -133,10 +133,7 @@ namespace Heron
                     }
 
                     ///Get info about image
-                    List<string> infoOptions = new List<string> {
-                    "-stats"
-                    };
-                    datasourceInfo = Gdal.GDALInfo(datasource, new GDALInfoOptions(infoOptions.ToArray()));
+                    datasourceInfo = RasterSource.Info(datasource);
 
                     if (!string.IsNullOrEmpty(dstFileLocation))
                     {
@@ -160,14 +157,14 @@ namespace Heron
                                 //var dss = new SWIGTYPE_p_p_GDALDatasetShadow(gcHandle.AddrOfPinnedObject(), false, null);
                                 //Dataset dst = Gdal.wrapper_GDALWarpDestName(dstFileLocation, 1, dss, new GDALWarpAppOptions(translateOptions), null, null);
                                 Dataset[] dss = new Dataset[1];
-                                dss[0] = Gdal.Open(datasourceFileLocation, Access.GA_ReadOnly);
+                                dss[0] = RasterSource.Open(datasourceFileLocation);
                                 Dataset dst = Gdal.Warp(dstFileLocation, dss, new GDALWarpAppOptions(translateOptions), null, null);
                                 if (dst == null)
                                 {
                                     throw new Exception("GdalWarp failed: " + Gdal.GetLastErrorMsg());
                                 }
 
-                                dstInfo = Gdal.GDALInfo(dst, new GDALInfoOptions(infoOptions.ToArray()));
+                                dstInfo = RasterSource.Info(dst);
                                 dst.Dispose();
                                 dstOutput = dstFileLocation;
                             }

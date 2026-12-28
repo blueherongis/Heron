@@ -74,7 +74,6 @@ namespace Heron
             OSGeo.GDAL.Gdal.AllRegister();
             ///Specific settings for getting WMS images
             OSGeo.GDAL.Gdal.SetConfigOption("GDAL_HTTP_UNSAFESSL", "YES");
-            OSGeo.GDAL.Gdal.SetConfigOption("GDAL_SKIP", "WMS");
 
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Look for more information about options at:");
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "https://gdal.org/programs/gdalinfo.html");
@@ -82,7 +81,7 @@ namespace Heron
             if (!string.IsNullOrEmpty(datasourceFileLocation))
             {
                 //using (Dataset datasource = Gdal.OpenEx(datasourceFileLocation,0, null,null,null))
-                using (Dataset datasource = Gdal.Open(datasourceFileLocation, Access.GA_ReadOnly))
+                using (Dataset datasource = RasterSource.Open(datasourceFileLocation))
                 {
                     if (datasource == null)
                     {

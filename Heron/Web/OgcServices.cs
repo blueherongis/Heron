@@ -298,14 +298,6 @@ namespace Heron
         /// </summary>
         private static void AddWmsSources(OgcService service, XDocument xml)
         {
-            // Gdal Info, Gdal Translate and Import Raster tell GDAL to skip its WMS driver, and GDAL then drops it for as long as
-            // Rhino is open. If that has happened, clear the setting and let GDAL add its drivers again.
-            if (OSGeo.GDAL.Gdal.GetDriverByName("WMS") == null)
-            {
-                OSGeo.GDAL.Gdal.SetConfigOption("GDAL_SKIP", null);
-                OSGeo.GDAL.Gdal.AllRegister();
-            }
-
             // Only the root element is written, because GDAL looks for it at the very start of the file
             string file = "/vsimem/heron_wms_" + Guid.NewGuid().ToString("N") + ".xml";
             OSGeo.GDAL.Gdal.FileFromMemBuffer(file, new UTF8Encoding(false).GetBytes(xml.Root.ToString(SaveOptions.DisableFormatting)));
