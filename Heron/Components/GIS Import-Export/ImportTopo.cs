@@ -267,13 +267,13 @@ namespace Heron
 
                 using (Dataset clippedDataset = Gdal.wrapper_GDALTranslate(clippedTopoFile, datasource, new GDALTranslateOptions(translateOptions.ToArray()), null, null))
                 {
-                    ///Correct vertical units. Typically, vertical datum is in meters even if horizontal is feet.
-                    ///If the file names its vertical datum, that says the height unit (feet in some US files)
-                    var linearUnits = sr.GetLinearUnits();
-                    var verticalCorrection = 1.0;
-                    if (sr.IsVertical() == 0) { verticalCorrection = 1 / linearUnits; }
-                    else if (sr.IsCompound() == 1) { VerticalDatums.FromSrs(sr, out double heightUnits); verticalCorrection = heightUnits / linearUnits; }
-                     
+                    ///Heights go from the file's unit to the unit of the Heron SRS (from Set SRS), the same unit X and Y are in.
+                    ///If the file names its vertical datum, that says the height unit (feet in some US files).  Otherwise heights are
+                    ///taken to be in meters, as they usually are even when the file's X and Y are in feet
+                    VerticalDatums.FromSrs(sr, out double heightUnits);
+                    double heronUnits = heronSRS.IsGeographic() == 1 ? 1 : heronSRS.GetLinearUnits();
+                    double verticalCorrection = heightUnits / heronUnits;
+
                     Band band = clippedDataset.GetRasterBand(1);
                     width = clippedDataset.RasterXSize;
                     height = clippedDataset.RasterYSize;
