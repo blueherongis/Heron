@@ -18,6 +18,16 @@ namespace Heron.Topography
         ///Curved edges are replaced by short straight pieces that turn by at most this much (about 11 degrees)
         private const double AngleTolerance = 0.2;
 
+        /// <summary>
+        /// A footprint of one single place, for a block that stands on its insertion point.
+        /// </summary>
+        public static Footprint AtPoint(Point3d point)
+        {
+            Footprint footprint = new Footprint { BaseZ = point.Z };
+            footprint.Edges.Add(new Line(point, point));   // a piece without length
+            return footprint;
+        }
+
         public static Footprint FromExtrusion(Extrusion extrusion, double tolerance)
         {
             ///An upright extrusion, which is how Heron makes buildings: its lower profile is the base.

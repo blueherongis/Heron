@@ -17,6 +17,10 @@
 // ground, and only the ground under those counts.  Everything else in the group rides along.  So the upper floors of a tower stay
 // at their height, and one that sticks out over lower ground can't pull the tower down with it.
 //
+// A block, such as a tree, stands on its insertion point: only the ground at that one point counts, not the ground under the whole
+// tree, and the block's own geometry is never looked at.  Blocks don't make a group, so a thousand trees on one branch each find
+// their own place.  In a group with a building they ride along with it.
+//
 // Which branches make a group (see GroupsOf): normally each branch is one.  With Sub-Branches on, a branch and its sub-branches are.
 //
 // Finding the ground is explained in Topography/TerrainGround.cs and finding an object's base in Topography/FootprintFinder.cs.
@@ -37,10 +41,8 @@ namespace Heron
     {
         public MultiMoveToTopo()
           : base("Multi Move to Topo", "MMoveToTopo",
-              "Put buildings, roads, regions and other objects on a terrain mesh.  Buildings and other " +
-              "solid objects move straight up or down and keep their shape.  Points, curves, surfaces and open meshes are draped over the " +
-              "topography and trimmed at its edge.  Objects can start above or below the topography.  The output has the same branches as the " +
-              "input, so fields and values still match, and an object with no topography under it comes out as an empty item.",
+              "Place the buildings, roads, parks and other objects of a site model on a terrain (topography) mesh.  " +
+              "Solids move up or down and keep their shape.  Everything else is draped over the terrain.",
               "Utilities")
         {
         }
@@ -51,7 +53,8 @@ namespace Heron
         {
             pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Terrain mesh to put the objects on.", GH_ParamAccess.item);
             pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Objects to put on the topography: points, curves, surfaces, " +
-                "Breps, extrusions, boxes, meshes and SubDs.", GH_ParamAccess.tree);
+                "Breps, extrusions, boxes, meshes, SubDs and blocks.  A block, such as a tree, moves so that its insertion point lands on the " +
+                "topography, each one on its own.", GH_ParamAccess.tree);
             pManager.AddTextParameter("Placement", "placement", "Where a building or other solid object sits on sloping ground.  " +
                 "Lowest (the default): at the lowest ground under it, so nothing floats, but the uphill side is partly buried.  " +
                 "Highest: at the highest ground, so nothing is buried, but the downhill side floats.  Average: in between.",
@@ -63,11 +66,12 @@ namespace Heron
                 "its sub-branches together as one group.  Import OSM puts the parts of a building, such as the upper floors of a tower, on " +
                 "sub-branches like {1;7;0} and {1;7;1}, and without this every part drops to the ground.  False (the default) treats every " +
                 "branch as its own group.  It has no effect when Group is False.", GH_ParamAccess.item, false);
-            pManager.AddBooleanParameter("Detailed", "detailed", "True makes draped shapes follow the terrain everywhere.  Curves get a point " +
+            pManager.AddBooleanParameter("Detailed", "detailed", "True (the default) makes draped shapes follow the terrain everywhere.  Curves get a point " +
                 "at every edge of the topography mesh they cross.  Flat regions, such as parks, and open meshes, such as roads, are cut from " +
-                "the topography mesh, with their holes, and come out as meshes.  False (the default) only moves the corners of curves and open " +
-                "meshes, and flat Breps stay flat.  Surfaces that aren't flat always move by their control points and are not trimmed.  " +
-                "It makes no difference to buildings.", GH_ParamAccess.item, false);
+                "the topography mesh, with their holes, and come out as meshes.  False only moves the corners of curves and open " +
+                "meshes, and flat Breps stay flat.  Curves and open meshes are always trimmed at the edge of the topography, and flat regions " +
+                "only when this is True.  Surfaces that aren't flat always move by their control points and are not trimmed.  " +
+                "Turn it off for lighter results, or to keep flat Breps as Breps.  It makes no difference to buildings.", GH_ParamAccess.item, true);
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -86,6 +90,7 @@ namespace Heron
             public List<IGH_GeometricGoo> Pieces;   // all parts, if a curve was cut into several; Output is the first
             public Footprint Footprint;   // the base, if this object can move without changing shape
             public bool IsFlat;           // a flat region: it has a base, but it isn't a building
+            public bool IsBlock;          // a block: it stands on its insertion point
             public bool MovesWithGroup;   // in a group with a building
             public DrapedShape Shape;     // the shape to drape, or null if this object moves without changing shape
             public double BaseZ;
@@ -97,7 +102,7 @@ namespace Heron
         {
             GH_Mesh topo = null;
             string placement = "Lowest";
-            bool grouped = true, subBranches = false, detailed = false;
+            bool grouped = true, subBranches = false, detailed = true;
             if (!DA.GetData(0, ref topo) || topo?.Value == null) return;
             if (!DA.GetDataTree(1, out GH_Structure<IGH_GeometricGoo> features)) return;
             DA.GetData(2, ref placement);
@@ -132,9 +137,11 @@ namespace Heron
             foreach (Item item in items) Try(item, "could not be read", () => ReadSolid(item, tolerance));
 
             ///Step 2: the groups.  Everything that isn't in a group with a building is on its own, and draped if it can be.
+            string groupRemark = null;
             List<List<Item>> groups = grouped
-                ? GroupsOf(features.Paths, branches, subBranches).Where(g => g.Count > 1 && g.Any(i => i.Footprint != null && !i.IsFlat)).ToList()
+                ? GroupsOf(features.Paths, branches, subBranches, out groupRemark).Where(g => g.Count > 1 && g.Any(i => i.Footprint != null && !i.IsFlat && !i.IsBlock)).ToList()
                 : new List<List<Item>>();
+            if (groupRemark != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, groupRemark);
             foreach (List<Item> group in groups) foreach (Item item in group) item.MovesWithGroup = true;
             foreach (Item item in items)
             {
@@ -196,20 +203,34 @@ namespace Heron
         }
 
         /// <summary>
-        /// Sorts the objects into groups that move together.
+        /// Sorts the objects into groups that move together.  The remark tells the user when the paths alone don't show which
+        /// branches belong together, and is null otherwise.
         /// </summary>
-        private static IEnumerable<List<Item>> GroupsOf(IList<GH_Path> paths, List<Item[]> branches, bool subBranches)
+        private static IEnumerable<List<Item>> GroupsOf(IList<GH_Path> paths, List<Item[]> branches, bool subBranches, out string remark)
         {
+            remark = null;
             if (!subBranches) return branches.Select(b => b.ToList());
 
             ///A path is a list of numbers, and a sub-branch has the numbers of its branch plus one or more of its own.  To find the
             ///branch a path belongs to, we need to know how many numbers to keep.  Import OSM puts ways under {1;...}, relations
             ///under {2;...} and loose building parts under {3;...}, so look at each first number separately: the shortest path that
             ///starts with it shows how long a building's own path is.  For example, {1;5}, {1;6}, {1;7;0} and {1;7;1} are three
-            ///groups: {1;5}, {1;6} and {1;7}.  This also works if branch {1;7} itself was filtered out on the way here.
-            Dictionary<int, int> shortest = new Dictionary<int, int>();
+            ///groups: {1;5}, {1;6} and {1;7}.  This also works if branch {1;7} itself was filtered out on the way here, as long as one
+            ///other branch of that length, such as {1;5}, is left.
+            Dictionary<int, int> shortest = new Dictionary<int, int>(), longest = new Dictionary<int, int>();
             foreach (GH_Path path in paths)
-                if (path.Length > 0 && (!shortest.TryGetValue(path[0], out int length) || path.Length < length)) shortest[path[0]] = path.Length;
+            {
+                if (path.Length == 0) continue;
+                if (!shortest.TryGetValue(path[0], out int min) || path.Length < min) shortest[path[0]] = path.Length;
+                if (!longest.TryGetValue(path[0], out int max) || path.Length > max) longest[path[0]] = path.Length;
+            }
+
+            ///If only {1;7;0}, {1;7;1} and {1;9;0} are left, the shortest path is a part and not a building, and every part would
+            ///drop to the ground.  Import OSM always gives a building two numbers and a part three, and only numbers buildings with
+            ///parts under 1 and 2, so use the first two numbers there.  Don't do this for other paths: {0;1;5} and {0;1;6} may well
+            ///be two buildings, and grouping them would be wrong.
+            HashSet<int> partsOnly = new HashSet<int>(shortest.Keys.Where(k => (k == 1 || k == 2) && shortest[k] == 3 && longest[k] == 3));
+            foreach (int first in partsOnly) shortest[first] = 2;
 
             ///Use the path's text as the key, because a dictionary sees two GH_Paths with the same numbers as different
             Dictionary<string, List<Item>> groups = new Dictionary<string, List<Item>>();
@@ -220,6 +241,13 @@ namespace Heron
                 if (!groups.TryGetValue(key, out List<Item> group)) groups[key] = group = new List<Item>();
                 group.AddRange(branches[b]);
             }
+
+            ///Tell the user when we had to assume something, or found nothing to keep together
+            if (partsOnly.Count > 0)
+                remark = "Sub-Branches: the buildings' own branches, such as {1;7}, are missing.  Sub-branches were grouped by their first " +
+                    "two numbers, as Import OSM numbers them, so {1;7;0} and {1;7;1} moved together.";
+            else if (paths.Count > 1 && groups.Count == paths.Count)
+                remark = "Sub-Branches is on, but no branch here has sub-branches, so each branch was moved on its own.";
             return groups.Values;
         }
 
@@ -228,7 +256,8 @@ namespace Heron
         /// </summary>
         private static void PlaceGroup(List<Item> group, double tolerance)
         {
-            List<Item> solids = group.Where(i => i.Footprint != null).ToList();
+            ///A block rides along, so a tree beside a building can't pull it down
+            List<Item> solids = group.Where(i => i.Footprint != null && !i.IsBlock).ToList();
 
             ///Only the lowest objects stand on the ground
             double baseZ = solids.Min(i => i.BaseZ);
@@ -279,6 +308,11 @@ namespace Heron
                 case GH_SubD subD when subD.Value != null && subD.Value.IsSolid:
                     footprint = FootprintFinder.FromSubD(subD.Value, tolerance);
                     break;
+                case GH_InstanceReference block when block.Value != null:
+                    ///A block's transform turns the origin of its definition into the insertion point
+                    item.IsBlock = true;
+                    footprint = FootprintFinder.AtPoint(block.Value.Xform * Point3d.Origin);
+                    break;
                 default:
                     if (!item.Input.IsValid) item.Problem = "not valid geometry";
                     return;
@@ -315,7 +349,7 @@ namespace Heron
                     SubD s = (SubD)subD.Value.Duplicate();
                     s.Translate(move);
                     return new GH_SubD(s);
-                default:   // trimmed surfaces, and curves, points and so on in a group with a building
+                default:   // blocks, trimmed surfaces, and curves, points and so on in a group with a building
                     return input.DuplicateGeometry().Transform(Transform.Translation(move));
             }
         }
