@@ -17,7 +17,8 @@ namespace Heron
         private static readonly SocketsHttpHandler _handler = new SocketsHttpHandler
         {
             UseCookies = false,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(5)
+            PooledConnectionLifetime = TimeSpan.FromMinutes(5),
+            ConnectCallback = FastConnect.Connect // doesn't wait long for an address that doesn't answer
         };
         private static readonly HttpClient _http = new HttpClient(_handler, false);
 
@@ -65,6 +66,20 @@ namespace Heron
                     }
                 }
                 catch (OperationCanceledException e) { throw WebErrors.Explain(e, timeoutSeconds ?? 100); }
+            }
+        }
+
+        /// <summary>Sends a filled-in form (POST) and returns the text of the answer.  For questions that are too long for an address.</summary>
+        /// <param name="form">The fields the way they are in an address: "name=value&amp;name=value".</param>
+        public static string PostForm(string url, string form)
+        {
+            var content = new StringContent(form, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
+            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None, content))
+            using (var text = new MemoryStream())
+            {
+                Copy(response, text, CancellationToken.None);
+                text.Position = 0;
+                using (var reader = new StreamReader(text)) return reader.ReadToEnd();
             }
         }
 
@@ -263,9 +278,13 @@ namespace Heron
             }
         }
 
-        private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, params (string Name, string Value)[] headers)
+        private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, params (string Name, string Value)[] headers) =>
+            Send(url, wait, cancel, null, headers);
+
+        /// <param name="form">What to send with a POST, or null for a GET.</param>
+        private static HttpResponseMessage Send(string url, HttpCompletionOption wait, CancellationToken cancel, HttpContent form, params (string Name, string Value)[] headers)
         {
-            using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+            using (var request = new HttpRequestMessage(form == null ? HttpMethod.Get : HttpMethod.Post, url) { Content = form })
             {
                 foreach (var header in headers)
                     if (!string.IsNullOrEmpty(header.Value)) request.Headers.TryAddWithoutValidation(header.Name, header.Value);
