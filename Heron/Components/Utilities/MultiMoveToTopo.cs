@@ -37,7 +37,7 @@ namespace Heron
     {
         public MultiMoveToTopo()
           : base("Multi Move to Topo", "MMoveToTopo",
-              "Put buildings, roads, regions and other objects on a terrain mesh, for example everything from Import OSM.  Buildings and other " +
+              "Put buildings, roads, regions and other objects on a terrain mesh.  Buildings and other " +
               "solid objects move straight up or down and keep their shape.  Points, curves, surfaces and open meshes are draped over the " +
               "topography and trimmed at its edge.  Objects can start above or below the topography.  The output has the same branches as the " +
               "input, so fields and values still match, and an object with no topography under it comes out as an empty item.",

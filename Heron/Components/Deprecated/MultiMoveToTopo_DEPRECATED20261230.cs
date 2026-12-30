@@ -1,6 +1,9 @@
-﻿// Deprecated: Multi Move to Topo as it was up to v0.6.1. The new one places objects at other heights and gives more items.
-// It checks the ground under the whole base of a building, takes extrusions, and keeps an empty item for anything it can't move.
-// This one is kept as it was, so that definitions made with it keep giving the same results.
+﻿// Multi Move to Topo as released in v0.6.1. Retired on 2026-12-30 for the new Multi Move to Topo
+// (Components/Utilities/MultiMoveToTopo.cs), because fixing its problems changes the heights and the number of items it gives:
+// - It only looked at the ground under the corners of a building's base, and could place a building wrongly if it started above the terrain.
+// - It left out extrusions, boxes and SubDs, and anything without terrain under it, so its output no longer lined up with the input.
+// - In Detailed mode it was slow and lost some open meshes.
+// It is kept as it was and hidden from the ribbon, so definitions made with it still open and give the same results.
 
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
