@@ -3,11 +3,17 @@
 //
 // Solid objects move straight up or down without changing shape, in three steps:
 // 1. Find the base of every object, then the ground under it.
-// 2. Decide how far each object moves.  Objects in a group add up the ground under all of them and share one move.
+// 2. Decide how far each object moves.  Objects in a group share one move, so they keep their places relative to each other.
 // 3. Copy and move the objects.  The input geometry itself is never changed.
 //
 // Only finding the ground runs on several threads at once.  Finding the bases and copying the objects were measured to be two to
 // three times slower that way, because the threads keep waiting for each other to be given memory.
+//
+// How a group is placed (see PlaceGroup): the objects whose base is at the group's lowest height are the ones that stand on the
+// ground, and only the ground under those counts.  Everything else in the group rides along.  So the upper floors of a tower stay
+// at their height, and one that sticks out over lower ground can't pull the tower down with it.
+//
+// Which branches make a group (see GroupsOf): normally each branch is one.  With Sub-Branches on, a branch and its sub-branches are.
 //
 // Finding the ground is explained in Topography/TerrainGround.cs and finding an object's base in Topography/FootprintFinder.cs.
 
@@ -29,7 +35,8 @@ namespace Heron
           : base("Multi Move to Topo", "MMoveToTopo",
               "Move objects straight up or down onto a topography mesh.  Breps, extrusions, boxes, closed meshes and closed SubDs keep " +
               "their shape and come out as the type they went in.  The ground is checked under the whole base of each object, and it does " +
-              "not matter whether an object starts above or below the topography.  Objects with no topography under them come out as " +
+              "not matter whether an object starts above or below the topography.  Objects on one branch move together, so a building made of " +
+              "several parts stays in one piece.  Objects with no topography under them come out as " +
               "empty items, so the output still lines up with the input.",
               "Utilities")
         {
@@ -49,6 +56,11 @@ namespace Heron
                 GH_ParamAccess.item, "Lowest");
             pManager.AddBooleanParameter("Group", "group", "True (the default) moves all objects on a branch by the same amount, so they keep their " +
                 "places relative to each other.  False moves each object on its own.", GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Sub-Branches", "subBranches", "True moves a branch and its sub-branches together as one group.  Turn " +
+                "this on for buildings from Import OSM: it puts the parts of a building, such as the upper floors of a tower, on sub-branches of " +
+                "the building's branch, for example {1;7;0} and {1;7;1} under {1;7}, and without this every part drops to the ground.  " +
+                "False (the default) treats every branch as its own group.  It has no effect when Group is False.",
+                GH_ParamAccess.item, false);
             pManager.AddBooleanParameter("Detailed", "detailed", "For curves, surfaces and open meshes, which this version does not move yet.  " +
                 "It makes no difference to solid objects.", GH_ParamAccess.item, false);
         }
@@ -66,7 +78,8 @@ namespace Heron
         {
             public IGH_GeometricGoo Input;
             public IGH_GeometricGoo Output;
-            public Footprint Footprint;   // the base, or null if this type can't be moved
+            public Footprint Footprint;   // the base, or null if this is not a solid object
+            public bool RidesAlong;       // not a solid object, but in a group with one, so it moves with that
             public double BaseZ;
             public GroundHeights Ground;
             public string Problem;        // why it can't be moved, or null
@@ -76,11 +89,14 @@ namespace Heron
         {
             GH_Mesh topo = null;
             string placement = "Lowest";
-            bool grouped = true;
+            bool grouped = true, subBranches = false;
             if (!DA.GetData(0, ref topo) || topo?.Value == null) return;
             if (!DA.GetDataTree(1, out GH_Structure<IGH_GeometricGoo> features)) return;
             DA.GetData(2, ref placement);
             DA.GetData(3, ref grouped);
+            DA.GetData(4, ref subBranches);
+            if (subBranches && !grouped)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Sub-Branches has no effect while Group is False.");
 
             placement = (placement ?? "").Trim().ToLowerInvariant();
             if (placement != "lowest" && placement != "average" && placement != "highest")
@@ -118,22 +134,12 @@ namespace Heron
             TerrainGround terrain = new TerrainGround(topo.Value, solids.Select(i => i.Footprint), tolerance);
             Parallel.For(0, solids.Length, threads, i => solids[i].Ground = terrain.Under(solids[i].Footprint));
 
-            ///Step 2: the groups.  Every solid in a group gets the ground under the whole group and the lowest base in it.
+            ///Step 2: the groups
             if (grouped)
-            {
-                foreach (Item[] branch in branches)
-                {
-                    Item[] group = branch.Where(i => i.Footprint != null).ToArray();
-                    if (group.Length < 2) continue;
-                    GroundHeights ground = new GroundHeights();
-                    foreach (Item i in group) ground.Add(i.Ground);
-                    double baseZ = group.Min(i => i.BaseZ);
-                    foreach (Item i in group) { i.Ground = ground; i.BaseZ = baseZ; }
-                }
-            }
+                foreach (List<Item> group in GroupsOf(features.Paths, branches, subBranches)) PlaceGroup(group, tolerance);
 
             ///Step 3: move
-            foreach (Item item in solids)
+            foreach (Item item in items.Where(i => i.Footprint != null || i.RidesAlong))
             {
                 if (!item.Ground.Found) { item.Problem = "no topography under them"; continue; }
                 double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
@@ -147,6 +153,60 @@ namespace Heron
             for (int b = 0; b < branches.Count; b++)
                 moved.AppendRange(branches[b].Select(i => i.Output), features.Paths[b]);
             DA.SetDataTree(0, moved);
+        }
+
+        /// <summary>
+        /// Sorts the objects into groups that move together.
+        /// </summary>
+        private static IEnumerable<List<Item>> GroupsOf(IList<GH_Path> paths, List<Item[]> branches, bool subBranches)
+        {
+            if (!subBranches) return branches.Select(b => b.ToList());
+
+            ///A path is a list of numbers, and a sub-branch has the numbers of its branch plus one or more of its own.  To find the
+            ///branch a path belongs to, we need to know how many numbers to keep.  Import OSM puts ways under {1;...}, relations
+            ///under {2;...} and loose building parts under {3;...}, so look at each first number separately: the shortest path that
+            ///starts with it shows how long a building's own path is.  For example, {1;5}, {1;6}, {1;7;0} and {1;7;1} are three
+            ///groups: {1;5}, {1;6} and {1;7}.  This also works if branch {1;7} itself was filtered out on the way here.
+            Dictionary<int, int> shortest = new Dictionary<int, int>();
+            foreach (GH_Path path in paths)
+                if (path.Length > 0 && (!shortest.TryGetValue(path[0], out int length) || path.Length < length)) shortest[path[0]] = path.Length;
+
+            ///Use the path's text as the key, because a dictionary sees two GH_Paths with the same numbers as different
+            Dictionary<string, List<Item>> groups = new Dictionary<string, List<Item>>();
+            for (int b = 0; b < branches.Count; b++)
+            {
+                GH_Path path = paths[b];
+                string key = path.Length == 0 ? "" : string.Join(";", path.Indices.Take(shortest[path[0]]));
+                if (!groups.TryGetValue(key, out List<Item> group)) groups[key] = group = new List<Item>();
+                group.AddRange(branches[b]);
+            }
+            return groups.Values;
+        }
+
+        /// <summary>
+        /// Gives every object in a group the same base and the same ground, which makes them all move by the same amount.
+        /// </summary>
+        private static void PlaceGroup(List<Item> group, double tolerance)
+        {
+            if (group.Count < 2) return;
+            List<Item> solids = group.Where(i => i.Footprint != null).ToList();
+            if (solids.Count == 0) return;
+
+            ///Only the lowest objects stand on the ground
+            double baseZ = solids.Min(i => i.BaseZ);
+            GroundHeights ground = new GroundHeights();
+            foreach (Item i in solids) if (i.BaseZ <= baseZ + tolerance) ground.Add(i.Ground);
+
+            ///If those are all off the topography, the ground under the rest is the best there is
+            if (!ground.Found) foreach (Item i in solids) ground.Add(i.Ground);
+
+            foreach (Item i in group)
+            {
+                i.Ground = ground;
+                i.BaseZ = baseZ;
+                ///Curves, points and so on move with the solids, such as the outline Import OSM leaves on a building's own branch
+                if (i.Footprint == null && i.Input != null && i.Input.IsValid) { i.RidesAlong = true; i.Problem = null; }
+            }
         }
 
         /// <summary>
@@ -216,8 +276,8 @@ namespace Heron
                     SubD s = (SubD)subD.Value.Duplicate();
                     s.Translate(move);
                     return new GH_SubD(s);
-                default:
-                    return null;
+                default:   // anything that rides along in a group
+                    return input.DuplicateGeometry().Transform(Transform.Translation(move));
             }
         }
 
