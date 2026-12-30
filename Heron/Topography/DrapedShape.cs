@@ -6,6 +6,10 @@
 // - Detailed: a curve gets a new point wherever it crosses from one terrain triangle to the next, and an open mesh or flat region
 //   is replaced by the terrain's own triangles, cut to its outline.  So the result lies on the terrain everywhere.
 //
+// What reaches past the edge of the terrain, or over a hole in it, is trimmed off.  A curve that leaves the terrain and comes back
+// becomes several curves.  An open mesh with corners past the edge is cut as in Detailed mode, also in Fast mode.  Only a surface
+// that is moved by its control points can't be trimmed; it runs on level instead.
+//
 // The work is split in three, because reading and making Rhino geometry is faster on one thread, and the terrain search on many:
 // Read, then Find (on many threads), then Make.
 
@@ -27,16 +31,21 @@ namespace Heron.Topography
         private Mesh _mesh;
 
         private Point3d[] _places;       // Fast: the points to move
+        private bool _cornersOnly;       // Fast: move only the corners of a curve
         private Footprint _area;         // Detailed: the area to cut out of the terrain
         private bool[] _found;           // which of the places have terrain
         private List<Point3d> _points;   // Detailed: the points of the result
+        private List<List<Point3d>> _lines;   // the pieces of a draped curve
         private List<MeshFace> _faces;   // Detailed: the faces of the result
 
         /// <summary>What to look for on the terrain.</summary>
         public Footprint Footprint { get; private set; }
 
-        /// <summary>True if part of the shape has no terrain under it.</summary>
+        /// <summary>True if part of the shape has no terrain under it and it could not be trimmed.</summary>
         public bool PartlyOff { get; private set; }
+
+        /// <summary>True if part of the shape was cut off at the edge of the terrain.</summary>
+        public bool Trimmed { get; private set; }
 
         /// <summary>
         /// Reads a shape, or returns null if it is of a type that can't be draped.
@@ -78,7 +87,7 @@ namespace Heron.Topography
                 if (polyline == null) return null;
             }
             DrapedShape shape = new DrapedShape { _kind = Kind.Curve };
-            if (!detailed && straight) return AtPlaces(shape, polyline.ToArray());
+            shape._cornersOnly = !detailed && straight;
             shape.Footprint = new Footprint();
             shape.Footprint.Edges.AddRange(polyline.GetSegments());
             return shape;
@@ -95,7 +104,11 @@ namespace Heron.Topography
         private static DrapedShape OfMesh(Mesh mesh, bool detailed)
         {
             if (detailed) return OfArea(FootprintFinder.AreaOfMesh(mesh));
-            return AtPlaces(new DrapedShape { _kind = Kind.Mesh, _mesh = mesh }, mesh.Vertices.ToPoint3dArray());
+            DrapedShape shape = AtPlaces(new DrapedShape { _kind = Kind.Mesh, _mesh = mesh }, mesh.Vertices.ToPoint3dArray());
+            ///Have the terrain ready under the whole mesh, in case it has to be cut
+            Point3d[] around = mesh.GetBoundingBox(false).GetCorners();
+            shape.Footprint.Regions.Add(new List<Line> { new Line(around[0], around[2]) });
+            return shape;
         }
 
         private static DrapedShape OfArea(Footprint area)
@@ -108,16 +121,16 @@ namespace Heron.Topography
         /// </summary>
         public void Find(TerrainGround terrain)
         {
-            bool partlyOff = false;
+            bool trimmed = false;
             if (_area != null)
             {
                 _points = new List<Point3d>();
                 _faces = new List<MeshFace>();
-                terrain.CutTo(_area, _points, _faces, out partlyOff);
+                terrain.CutTo(_area, _points, _faces, out trimmed);
             }
             else if (_places == null)
             {
-                _points = terrain.Drape(Footprint.Edges, out partlyOff);
+                _lines = terrain.Drape(Footprint.Edges, _cornersOnly, out trimmed);
             }
             else
             {
@@ -125,16 +138,33 @@ namespace Heron.Topography
                 for (int i = 0; i < _places.Length; i++)
                 {
                     _found[i] = terrain.TryTop(_places[i].X, _places[i].Y, out double z);
-                    if (_found[i]) _places[i].Z = z; else partlyOff = true;
+                    if (_found[i]) _places[i].Z = z; else PartlyOff = true;
+                }
+                if (PartlyOff && _kind == Kind.Mesh)
+                {
+                    ///Moving the corners can't trim a mesh, so cut it out of the terrain instead
+                    PartlyOff = false;
+                    _area = FootprintFinder.AreaOfMesh(_mesh);
+                    _points = new List<Point3d>();
+                    _faces = new List<MeshFace>();
+                    terrain.CutTo(_area, _points, _faces, out trimmed);
                 }
             }
-            PartlyOff = partlyOff;
+            Trimmed = trimmed;
         }
 
         /// <summary>
-        /// Makes the draped geometry, or returns null if there is no terrain under the shape.
+        /// Makes the draped geometry.  This is empty if there is no terrain under the shape, and more than one curve if a curve
+        /// leaves the terrain and comes back.
         /// </summary>
-        public IGH_GeometricGoo Make()
+        public List<IGH_GeometricGoo> Make()
+        {
+            if (_lines != null) return _lines.Select(l => (IGH_GeometricGoo)new GH_Curve(new PolylineCurve(l))).ToList();
+            IGH_GeometricGoo one = MakeOne();
+            return one == null ? new List<IGH_GeometricGoo>() : new List<IGH_GeometricGoo> { one };
+        }
+
+        private IGH_GeometricGoo MakeOne()
         {
             if (_area != null)
             {
@@ -152,11 +182,6 @@ namespace Heron.Topography
             {
                 case Kind.Point:
                     return new GH_Point(_places[0]);
-
-                case Kind.Curve:
-                    ///Corners without terrain are left out
-                    Polyline polyline = new Polyline(_points ?? _places.Where((p, i) => _found[i]).ToList());
-                    return polyline.IsValid ? new GH_Curve(polyline.ToPolylineCurve()) : null;
 
                 case Kind.Surface:
                     FillMissing();

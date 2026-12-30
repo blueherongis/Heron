@@ -42,8 +42,9 @@ namespace Heron
               "their shape.  Points, curves, surfaces and open meshes are draped over the topography.  The " +
               "ground is checked under the whole base of each solid object, and it does not matter whether an object " +
               "starts above or below the topography.  Solid objects on one branch move together, so a building " +
-              "made of several parts stays in one piece.  Objects with no topography under them come out as " +
-              "empty items, so the output still lines up with the input.",
+              "made of several parts stays in one piece.  Draped shapes are trimmed at the edge of the " +
+              "topography; solid objects, flat Breps that stay flat and surfaces moved by their control points stay whole.  Objects with no " +
+              "topography under them come out as empty items.",
               "Utilities")
         {
             Message = "New";
@@ -87,6 +88,7 @@ namespace Heron
         {
             public IGH_GeometricGoo Input;
             public IGH_GeometricGoo Output;
+            public List<IGH_GeometricGoo> Pieces;   // all parts, if a curve was cut into several; Output is the first
             public Footprint Footprint;   // the base, if this object can move without changing shape
             public bool IsFlat;           // a flat region: it has a base, but it isn't a building
             public bool MovesWithGroup;   // in a group with a building
@@ -159,7 +161,11 @@ namespace Heron
             foreach (Item item in items)
             {
                 if (item.Problem != null) continue;
-                if (item.Shape != null) Try(item, "could not be draped", () => item.Output = item.Shape.Make());
+                if (item.Shape != null) Try(item, "could not be draped", () =>
+                {
+                    item.Pieces = item.Shape.Make();
+                    item.Output = item.Pieces.FirstOrDefault();
+                });
                 else if (item.Ground.Found)
                 {
                     double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
@@ -172,7 +178,16 @@ namespace Heron
 
             GH_Structure<IGH_GeometricGoo> moved = new GH_Structure<IGH_GeometricGoo>();
             for (int b = 0; b < branches.Count; b++)
-                moved.AppendRange(branches[b].Select(i => i.Output), features.Paths[b]);
+            {
+                ///Every branch comes out on its own path, also an empty one, so data on the same paths still belongs to it.
+                ///All pieces of a cut curve stay on the curve's branch.
+                moved.EnsurePath(features.Paths[b]);
+                foreach (Item item in branches[b])
+                {
+                    if (item.Pieces != null && item.Pieces.Count > 1) moved.AppendRange(item.Pieces, features.Paths[b]);
+                    else moved.Append(item.Output, features.Paths[b]);
+                }
+            }
             DA.SetDataTree(0, moved);
         }
 
@@ -323,8 +338,15 @@ namespace Heron
                 text = "Not moved, out of " + items.Length + " objects: " + string.Join(", ", parts) + ".  They are empty items in the output.";
             if (partly > 0)
                 text += (text == "" ? "" : "  ") + partly + " of " + items.Length + " objects are partly off the topography, alone or as part of a " +
-                    "group.  They were placed using the ground that is there.";
+                    "group.  They were placed whole, using the ground that is there.";
             if (text != "") AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, text);
+
+            ///Trimming is expected, so it is only a remark
+            int trimmed = items.Count(i => i.Output != null && i.Shape != null && i.Shape.Trimmed);
+            int split = items.Count(i => i.Pieces != null && i.Pieces.Count > 1);
+            if (trimmed > 0)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, trimmed + " of " + items.Length + " objects reach past the topography and were " +
+                    "trimmed at its edge." + (split == 0 ? "" : "  " + split + " of them became several curves, so items after them on the same branch have moved down."));
         }
 
         protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;

@@ -23,6 +23,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Rhino.Geometry;
 
@@ -366,7 +367,7 @@ namespace Heron.Topography
                     for (int k = _start[row * _nx + column]; k < _start[row * _nx + column + 1]; k++)
                     {
                         double t0 = c0, t1 = c1;
-                        if (!ClipToTriangle(_order[k], edge, dx, dy, ref t0, ref t1, out double z0, out double z1)) continue;
+                        if (!ClipToTriangle(_order[k], edge, dx, dy, ref t0, ref t1, out double z0, out double z1, _slack)) continue;
                         onTerrain += t1 - t0;
                         ///In a terrain with layers, leave out what is hidden underneath
                         if (_layered && !IsTop(edge, dx, dy, t0, t1, z0, z1, 0.01) && !IsTop(edge, dx, dy, t0, t1, z0, z1, 0.99)) continue;
@@ -382,43 +383,107 @@ namespace Heron.Topography
 
         /// <summary>
         /// Drapes a line made of straight edges over the terrain.  The result gets a point wherever the line crosses from one triangle
-        /// to the next, so it lies on the terrain everywhere.  Where there is no terrain it runs straight on to where the terrain
-        /// starts again, and partlyOff is true.
+        /// to the next, so it lies on the terrain everywhere.  With cornersOnly it only gets the corners of the line itself.
+        /// What lies past the edge of the terrain, or over a hole in it, is left out.  A line that leaves the terrain and comes back
+        /// gives several pieces, in order along the line; trimmed is true if anything was left out.
         /// </summary>
-        public List<Point3d> Drape(List<Line> edges, out bool partlyOff)
+        public List<List<Point3d>> Drape(List<Line> edges, bool cornersOnly, out bool trimmed)
         {
-            List<Point3d> draped = new List<Point3d>();
+            List<List<Point3d>> result = new List<List<Point3d>>();
+            List<Point3d> current = null;    // the piece being made, or null while off the terrain
             List<Piece> pieces = new List<Piece>();
-            partlyOff = false;
+            bool startsOn = false, first = true;
+            trimmed = false;
             foreach (Line edge in edges)
             {
                 double dx = edge.ToX - edge.FromX, dy = edge.ToY - edge.FromY, length = Math.Sqrt(dx * dx + dy * dy);
                 if (length <= _slack) continue;
                 pieces.Clear();
-                if (!FindPieces(edge, pieces)) partlyOff = true;
+                bool complete = FindPieces(edge, pieces);
                 pieces.Sort((p, q) => p.T0.CompareTo(q.T0));
-                double last = double.MinValue;   // how far along this edge the draped line has come
-                int triangle = -1;
+                double last = 0.0;                    // how far along this edge the draped line has come
+                double gap = 10.0 * _slack / length;  // a smaller opening is only rounding
+                int corners = 0;                      // how many points to keep when only corners are wanted
+                Piece before = new Piece { Triangle = -1 };
                 foreach (Piece piece in pieces)
                 {
                     if ((piece.T1 - last) * length <= _slack) continue;   // covered already
-                    if (last == double.MinValue || (piece.T0 - last) * length > _slack) AddPoint(draped, edge, dx, dy, piece.T0, piece.Z0);
+                    if (!complete && piece.T0 - last > gap)
+                    {
+                        ///There is no terrain between the last piece and this one: end the line there and start a new one here
+                        trimmed = true;
+                        if (current != null && before.Triangle >= 0) EndExactly(current, edge, dx, dy, before);
+                        current = null;
+                    }
+                    bool starting = before.Triangle < 0 || current == null;
+                    if (current == null)
+                    {
+                        result.Add(current = new List<Point3d>());
+                        if (first && piece.T0 <= gap) startsOn = true;
+                    }
+                    if (starting)
+                    {
+                        AddAt(current, edge, dx, dy, piece, piece.T0 <= gap ? piece.T0 : ExactReach(edge, dx, dy, piece).Item1);
+                        corners = current.Count;
+                    }
+                    else if (cornersOnly) current.RemoveRange(corners, current.Count - corners);
                     ///A triangle in two grid squares gives two pieces; leave out the point between them, which is not a real crossing
-                    else if (piece.Triangle == triangle) draped.RemoveAt(draped.Count - 1);
+                    else if (piece.Triangle == before.Triangle && current.Count > 1) current.RemoveAt(current.Count - 1);
                     ///Every piece runs a hair past the sides of its triangle, by the same distance on both sides of a crossing.
                     ///So the middle of the overlap is the exact crossing.
-                    else if (piece.T0 < last)
+                    else if (piece.T0 < last && current.Count > 1)
                     {
-                        draped.RemoveAt(draped.Count - 1);
-                        double t = 0.5 * (piece.T0 + last);
-                        AddPoint(draped, edge, dx, dy, t, piece.Z0 + (piece.Z1 - piece.Z0) * (t - piece.T0) / (piece.T1 - piece.T0));
+                        current.RemoveAt(current.Count - 1);
+                        AddAt(current, edge, dx, dy, piece, 0.5 * (piece.T0 + last));
                     }
-                    AddPoint(draped, edge, dx, dy, piece.T1, piece.Z1);
+                    AddAt(current, edge, dx, dy, piece, piece.T1);
                     last = piece.T1;
-                    triangle = piece.Triangle;
+                    before = piece;
+                    first = false;
+                }
+                first = false;
+                if (!complete && 1.0 - last > gap)
+                {
+                    ///The edge ends off the terrain
+                    trimmed = true;
+                    if (current != null && before.Triangle >= 0) EndExactly(current, edge, dx, dy, before);
+                    current = null;
                 }
             }
-            return draped;
+            ///A closed line that starts and ends on the terrain has its start in the middle of a piece, so join the two halves
+            if (result.Count > 1 && startsOn && current != null && edges[0].From.DistanceTo(edges[edges.Count - 1].To) <= _slack)
+            {
+                current.AddRange(result[0].Skip(1));
+                result[0] = current;
+                result.RemoveAt(result.Count - 1);
+            }
+            result.RemoveAll(p => p.Count < 2);
+            return result;
+        }
+
+        /// <summary>
+        /// Moves the end of a draped line back to exactly the edge of the terrain.
+        /// </summary>
+        private void EndExactly(List<Point3d> line, Line edge, double dx, double dy, Piece piece)
+        {
+            if (line.Count > 1) line.RemoveAt(line.Count - 1);
+            AddAt(line, edge, dx, dy, piece, ExactReach(edge, dx, dy, piece).Item2);
+        }
+
+        /// <summary>
+        /// Where an edge enters and leaves a triangle, without the hair of extra room that FindPieces allows.
+        /// </summary>
+        private (double, double) ExactReach(Line edge, double dx, double dy, Piece piece)
+        {
+            double t0 = piece.T0, t1 = piece.T1;
+            return ClipToTriangle(piece.Triangle, edge, dx, dy, ref t0, ref t1, out _, out _, 0.0) ? (t0, t1) : (piece.T0, piece.T1);
+        }
+
+        private void AddAt(List<Point3d> points, Line edge, double dx, double dy, Piece piece, double t)
+        {
+            ///Read the height from the triangle itself, because the ends of a piece can lie a hair past it
+            Point3d a = _points[_corners[3 * piece.Triangle]], b = _points[_corners[3 * piece.Triangle + 1]], c = _points[_corners[3 * piece.Triangle + 2]];
+            AddPoint(points, edge, dx, dy, t, HeightOn(a, b, c, Cross(a, b, c), edge.FromX + t * dx, edge.FromY + t * dy));
         }
 
         private void AddPoint(List<Point3d> points, Line edge, double dx, double dy, double t, double z)
@@ -574,25 +639,26 @@ namespace Heron.Topography
         /// <summary>
         /// Cuts a range of t down to the part over one triangle, and gives the terrain height at both ends of it.
         /// </summary>
-        private bool ClipToTriangle(int triangle, Line edge, double dx, double dy, ref double t0, ref double t1, out double z0, out double z1)
+        private bool ClipToTriangle(int triangle, Line edge, double dx, double dy, ref double t0, ref double t1, out double z0,
+            out double z1, double slack)
         {
             z0 = z1 = 0.0;
             Point3d a = _points[_corners[3 * triangle]], b = _points[_corners[3 * triangle + 1]], c = _points[_corners[3 * triangle + 2]];
             double area = Cross(a, b, c);
             if (area < 0) { Point3d swap = b; b = c; c = swap; area = -area; }   // make the inside always on the left
             if (IsUpright(a, b, c, area)) return false;
-            if (!ClipToSide(a, b, edge, dx, dy, ref t0, ref t1) || !ClipToSide(b, c, edge, dx, dy, ref t0, ref t1) ||
-                !ClipToSide(c, a, edge, dx, dy, ref t0, ref t1)) return false;
+            if (!ClipToSide(a, b, edge, dx, dy, ref t0, ref t1, slack) || !ClipToSide(b, c, edge, dx, dy, ref t0, ref t1, slack) ||
+                !ClipToSide(c, a, edge, dx, dy, ref t0, ref t1, slack)) return false;
             z0 = HeightOn(a, b, c, area, edge.FromX + t0 * dx, edge.FromY + t0 * dy);
             z1 = HeightOn(a, b, c, area, edge.FromX + t1 * dx, edge.FromY + t1 * dy);
             return true;
         }
 
-        private bool ClipToSide(Point3d p, Point3d q, Line edge, double dx, double dy, ref double t0, ref double t1)
+        private bool ClipToSide(Point3d p, Point3d q, Line edge, double dx, double dy, ref double t0, ref double t1, double slack)
         {
             ///How far the edge is on the inside of this side: d0 at its start, changing by d1 over its whole length
             double sx = q.X - p.X, sy = q.Y - p.Y;
-            double d0 = sx * (edge.FromY - p.Y) - sy * (edge.FromX - p.X) + _slack * Math.Sqrt(sx * sx + sy * sy);
+            double d0 = sx * (edge.FromY - p.Y) - sy * (edge.FromX - p.X) + slack * Math.Sqrt(sx * sx + sy * sy);
             double d1 = sx * dy - sy * dx;
             if (d1 > 0) t0 = Math.Max(t0, -d0 / d1);
             else if (d1 < 0) t1 = Math.Min(t1, -d0 / d1);
