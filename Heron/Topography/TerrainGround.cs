@@ -429,17 +429,26 @@ namespace Heron.Topography
         }
 
         /// <summary>
-        /// The even-odd rule: count the edges crossed by a line running from the point toward larger X.
+        /// The even-odd rule: count the edges crossed by a line running from the point toward larger X.  Points on the outline itself
+        /// don't count as inside, because AddAlong already finds the ground there.
         /// </summary>
-        private static bool IsInside(List<Line> region, double x, double y)
+        private bool IsInside(List<Line> region, double x, double y)
         {
             bool inside = false;
             foreach (Line e in region)
             {
+                if (IsOn(e, x, y)) return false;
                 if ((e.FromY > y) == (e.ToY > y)) continue;   // the edge is entirely above or entirely below
                 if (x < e.FromX + (y - e.FromY) / (e.ToY - e.FromY) * (e.ToX - e.FromX)) inside = !inside;
             }
             return inside;
+        }
+
+        private bool IsOn(Line e, double x, double y)
+        {
+            double dx = e.ToX - e.FromX, dy = e.ToY - e.FromY, length2 = dx * dx + dy * dy;
+            double across = dx * (y - e.FromY) - dy * (x - e.FromX), along = dx * (x - e.FromX) + dy * (y - e.FromY);
+            return across * across <= _slack * _slack * length2 && along >= 0.0 && along <= length2;
         }
     }
 }
