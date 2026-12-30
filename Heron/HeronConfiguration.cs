@@ -168,7 +168,7 @@ namespace Heron
                                     writer.Flush();
                                     stream.Position = 0;
                                     jsonStream = stream;
-                                    Console.WriteLine($"The decrypted original message: {decryptedMessage}");
+                                    ///Don't print decryptedMessage.  It holds the API key, and other programs can read Rhino's console.
                                 }
                             }
                         }
