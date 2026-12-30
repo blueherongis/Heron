@@ -1,5 +1,4 @@
-// The new version of Multi Move to Topo, which will replace the one in MultiMoveToTopo.cs.  While it is being built both are on
-// the Utilities tab with the same name; this one says "New" under the component.
+// Multi Move to Topo: puts buildings on a terrain and drapes everything else over it.
 //
 // Buildings and other solid objects move straight up or down without changing shape.  Points, curves, surfaces and open meshes are
 // draped: they take on the shape of the terrain (see Topography/DrapedShape.cs).  Flat regions, such as the parks and plazas from
@@ -34,45 +33,41 @@ using Rhino.Geometry;
 
 namespace Heron
 {
-    public class MultiMoveToTopoNew : HeronComponent
+    public class MultiMoveToTopo : HeronComponent
     {
-        public MultiMoveToTopoNew()
+        public MultiMoveToTopo()
           : base("Multi Move to Topo", "MMoveToTopo",
-              "Move objects straight up or down onto a topography mesh.  Breps, extrusions, boxes, closed meshes and closed SubDs keep " +
-              "their shape.  Points, curves, surfaces and open meshes are draped over the topography.  The " +
-              "ground is checked under the whole base of each solid object, and it does not matter whether an object " +
-              "starts above or below the topography.  Solid objects on one branch move together, so a building " +
-              "made of several parts stays in one piece.  Draped shapes are trimmed at the edge of the " +
-              "topography; solid objects, flat Breps that stay flat and surfaces moved by their control points stay whole.  Objects with no " +
-              "topography under them come out as empty items.",
+              "Put buildings, roads, regions and other objects on a terrain mesh, for example everything from Import OSM.  Buildings and other " +
+              "solid objects move straight up or down and keep their shape.  Points, curves, surfaces and open meshes are draped over the " +
+              "topography and trimmed at its edge.  Objects can start above or below the topography.  The output has the same branches as the " +
+              "input, so fields and values still match, and an object with no topography under it comes out as an empty item.",
               "Utilities")
         {
-            Message = "New";
         }
 
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
 
         protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
-            pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Mesh representing the topography to which to move objects.", GH_ParamAccess.item);
-            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Geometry to move to the topography: points, curves, surfaces, " +
+            pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Terrain mesh to put the objects on.", GH_ParamAccess.item);
+            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Objects to put on the topography: points, curves, surfaces, " +
                 "Breps, extrusions, boxes, meshes and SubDs.", GH_ParamAccess.tree);
-            pManager.AddTextParameter("Placement", "placement", "Where the base of a solid object sits when the ground under it is not level.  " +
-                "Lowest (the default) puts it at the lowest ground, so nothing floats, but the uphill side is partly buried.  " +
-                "Highest puts it at the highest ground, so nothing is buried, but the downhill side floats.  Average is in between.",
+            pManager.AddTextParameter("Placement", "placement", "Where a building or other solid object sits on sloping ground.  " +
+                "Lowest (the default): at the lowest ground under it, so nothing floats, but the uphill side is partly buried.  " +
+                "Highest: at the highest ground, so nothing is buried, but the downhill side floats.  Average: in between.",
                 GH_ParamAccess.item, "Lowest");
-            pManager.AddBooleanParameter("Group", "group", "True (the default) moves all objects on a branch by the same amount if there is a solid object " +
-                "among them, so the parts of a building keep their places relative to each other.  A branch without solid objects is not a " +
-                "group: each object on it is draped on its own.  False treats every object on its own.", GH_ParamAccess.item, true);
-            pManager.AddBooleanParameter("Sub-Branches", "subBranches", "True moves a branch and its sub-branches together as one group.  Turn " +
-                "this on for buildings from Import OSM: it puts the parts of a building, such as the upper floors of a tower, on sub-branches of " +
-                "the building's branch, for example {1;7;0} and {1;7;1} under {1;7}, and without this every part drops to the ground.  " +
-                "False (the default) treats every branch as its own group.  It has no effect when Group is False.",
-                GH_ParamAccess.item, false);
-            pManager.AddBooleanParameter("Detailed", "detailed", "True makes draped shapes lie on the topography everywhere: curves get a point " +
-                "at every edge of the topography mesh they cross, and open meshes and flat regions (such as roads and parks) become meshes cut " +
-                "from the topography mesh, with their holes.  False (the default) is faster: it only moves the corners of curves and open meshes " +
-                "and the control points of surfaces, and flat Breps stay flat.  It makes no difference to buildings.", GH_ParamAccess.item, false);
+            pManager.AddBooleanParameter("Group", "group", "True (the default) moves everything on a branch together if there is a solid object " +
+                "on it, so the parts of a building stay in place.  Branches without solid objects are not grouped; everything on them is " +
+                "draped on its own.  False moves or drapes every object on its own.", GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Sub-Branches", "subBranches", "Turn this on for buildings from Import OSM.  True keeps a branch and " +
+                "its sub-branches together as one group.  Import OSM puts the parts of a building, such as the upper floors of a tower, on " +
+                "sub-branches like {1;7;0} and {1;7;1}, and without this every part drops to the ground.  False (the default) treats every " +
+                "branch as its own group.  It has no effect when Group is False.", GH_ParamAccess.item, false);
+            pManager.AddBooleanParameter("Detailed", "detailed", "True makes draped shapes follow the terrain everywhere.  Curves get a point " +
+                "at every edge of the topography mesh they cross.  Flat regions, such as parks, and open meshes, such as roads, are cut from " +
+                "the topography mesh, with their holes, and come out as meshes.  False (the default) only moves the corners of curves and open " +
+                "meshes, and flat Breps stay flat.  Surfaces that aren't flat always move by their control points and are not trimmed.  " +
+                "It makes no difference to buildings.", GH_ParamAccess.item, false);
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
