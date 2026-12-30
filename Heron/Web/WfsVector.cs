@@ -107,7 +107,7 @@ namespace Heron
             // GDAL can also open a small XML text that gives the address together with settings for just this source
             string settings = "/vsimem/heron_wfs_" + Guid.NewGuid().ToString("N") + ".xml";
             long pageSize = Math.Min(PageSize, (long)req.MaximumFeatures + 1);
-            byte[] xml = Encoding.UTF8.GetBytes("<OGRWFSDataSource><URL>" + SecurityElement.Escape(req.Source.Substring(4)) + "</URL>" +
+            byte[] xml = Encoding.UTF8.GetBytes("<OGRWFSDataSource><URL>" + SecurityElement.Escape(NameLayerOnce(req.Source.Substring(4))) + "</URL>" +
                 (pages ? "<PageSize>" + pageSize + "</PageSize>" : "<PagingAllowed>OFF</PagingAllowed>") + "</OGRWFSDataSource>");
             Gdal.FileFromMemBuffer(settings, xml);
             try
@@ -127,6 +127,18 @@ namespace Heron
             {
                 Gdal.Unlink(settings);
             }
+        }
+
+        /// <summary>
+        /// The address with the layer as TYPENAMES instead of TYPENAME, for version 2 of WFS. That version uses the new name, so GDAL adds
+        /// TYPENAMES to each request, but it leaves a TYPENAME that is already in the address. ArcGIS then sees the layer twice and sends
+        /// every feature twice. GDAL also understands TYPENAMES in the address, and replaces it instead of adding a second one.
+        /// </summary>
+        internal static string NameLayerOnce(string url)
+        {
+            // Versions 1.0 and 1.1 only know TYPENAME
+            if ((OgcServices.Part(url, "VERSION") ?? "").StartsWith("1")) return url;
+            return System.Text.RegularExpressions.Regex.Replace(url, @"(?<=[?&])TYPENAME(?==)", "TYPENAMES", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
         }
 
         private static void Read(WfsRequest req, Layer layer, SpatialReference heronSrs, OgcLayer about, long pageSize, WfsResult result, Action<string> progress, CancellationToken cancel)
