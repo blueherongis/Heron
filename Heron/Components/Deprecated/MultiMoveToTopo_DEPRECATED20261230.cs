@@ -1,4 +1,8 @@
-﻿using Grasshopper.Kernel;
+﻿// Deprecated: Multi Move to Topo as it was up to v0.6.1. The new one places objects at other heights and gives more items.
+// It checks the ground under the whole base of a building, takes extrusions, and keeps an empty item for anything it can't move.
+// This one is kept as it was, so that definitions made with it keep giving the same results.
+
+using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
 using Rhino.Geometry;
@@ -11,12 +15,12 @@ using System.Linq;
 
 namespace Heron.Components.GIS_Tools
 {
-    public class MultiMoveToTopo : HeronComponent
+    public class MultiMoveToTopo_DEPRECATED20261230_OBSOLETE : HeronComponent
     {
         /// <summary>
         /// Initializes a new instance of the MultiMoveToMesh class.
         /// </summary>
-        public MultiMoveToTopo()
+        public MultiMoveToTopo_DEPRECATED20261230_OBSOLETE()
           : base("Multi Move to Topo", "MMoveToTopo",
               "Move breps, surfaces, meshes, polylines and points to a topography mesh.  Breps and closed meshes will be moved to the lowest point on the topography mesh within their footprint. " +
                 "Vertexes of curves and open meshes and control points of surfaces will be moved to the topography mesh." +
@@ -29,7 +33,7 @@ namespace Heron.Components.GIS_Tools
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
-            get { return GH_Exposure.tertiary; }
+            get { return GH_Exposure.hidden; }
         }
 
         /// <summary>
