@@ -1,800 +1,385 @@
-﻿using Grasshopper.Kernel;
-using Grasshopper.Kernel.Data;
-using Grasshopper.Kernel.Types;
-using Rhino.Geometry;
+// Multi Move to Topo: puts buildings on a terrain and drapes everything else over it.
+//
+// Buildings and other solid objects move straight up or down without changing shape.  Points, curves, surfaces and open meshes are
+// draped: they take on the shape of the terrain (see Topography/DrapedShape.cs).  Flat regions, such as the parks and plazas from
+// Import OSM, are draped in Detailed mode; otherwise they stay flat and move like a building.
+//
+// The steps:
+// 1. Read every object and decide what it is.
+// 2. Sort the objects into groups.  Only a group with a building in it moves as one piece.
+// 3. Find the ground under everything.
+// 4. Copy and move the solid objects, and make the draped ones.  The input geometry itself is never changed.
+//
+// Only finding the ground runs on several threads at once.  Finding the bases and copying the objects were measured to be two to
+// three times slower that way, because the threads keep waiting for each other to be given memory.
+//
+// How a group is placed (see PlaceGroup): the objects whose base is at the group's lowest height are the ones that stand on the
+// ground, and only the ground under those counts.  Everything else in the group rides along.  So the upper floors of a tower stay
+// at their height, and one that sticks out over lower ground can't pull the tower down with it.
+//
+// A block, such as a tree, stands on its insertion point: only the ground at that one point counts, not the ground under the whole
+// tree, and the block's own geometry is never looked at.  Blocks don't make a group, so a thousand trees on one branch each find
+// their own place.  In a group with a building they ride along with it.
+//
+// Which branches make a group (see GroupsOf): normally each branch is one.  With Sub-Branches on, a branch and its sub-branches are.
+//
+// Finding the ground is explained in Topography/TerrainGround.cs and finding an object's base in Topography/FootprintFinder.cs.
+
 using System;
 using System.Collections.Generic;
-using System.IO;
-using System.Windows.Forms;
 using System.Linq;
+using System.Threading.Tasks;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Data;
+using Grasshopper.Kernel.Types;
+using Heron.Topography;
+using Rhino.Geometry;
 
-
-namespace Heron.Components.GIS_Tools
+namespace Heron
 {
     public class MultiMoveToTopo : HeronComponent
     {
-        /// <summary>
-        /// Initializes a new instance of the MultiMoveToMesh class.
-        /// </summary>
         public MultiMoveToTopo()
           : base("Multi Move to Topo", "MMoveToTopo",
-              "Move breps, surfaces, meshes, polylines and points to a topography mesh.  Breps and closed meshes will be moved to the lowest point on the topography mesh within their footprint. " +
-                "Vertexes of curves and open meshes and control points of surfaces will be moved to the topography mesh." +
-                "Geometry on a branch will be moved together as a group, but can be moved independently by deselecting 'Group' from the component menu." +
-                "For a slower, but more detailed projection where curves and open meshes take on the vertexes of the topography mesh, " +
-                "select 'Detailed' from the component menu.",
+              "Place the buildings, roads, parks and other objects of a site model on a terrain (topography) mesh.  " +
+              "Solids move up or down and keep their shape.  Everything else is draped over the terrain.",
               "Utilities")
         {
         }
 
-        public override Grasshopper.Kernel.GH_Exposure Exposure
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
+
+        protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
-            get { return GH_Exposure.tertiary; }
+            pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Terrain mesh to put the objects on.", GH_ParamAccess.item);
+            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Objects to put on the topography: points, curves, surfaces, " +
+                "Breps, extrusions, boxes, meshes, SubDs and blocks.  A block, such as a tree, moves so that its insertion point lands on the " +
+                "topography, each one on its own.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Placement", "placement", "Where a building or other solid object sits on sloping ground.  " +
+                "Lowest (the default): at the lowest ground under it, so nothing floats, but the uphill side is partly buried.  " +
+                "Highest: at the highest ground, so nothing is buried, but the downhill side floats.  Average: in between.",
+                GH_ParamAccess.item, "Lowest");
+            pManager.AddBooleanParameter("Group", "group", "True (the default) moves everything on a branch together if there is a solid object " +
+                "on it, so the parts of a building stay in place.  Branches without solid objects are not grouped; everything on them is " +
+                "draped on its own.  False moves or drapes every object on its own.", GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Sub-Branches", "subBranches", "Turn this on for buildings from Import OSM.  True keeps a branch and " +
+                "its sub-branches together as one group.  Import OSM puts the parts of a building, such as the upper floors of a tower, on " +
+                "sub-branches like {1;7;0} and {1;7;1}, and without this every part drops to the ground.  False (the default) treats every " +
+                "branch as its own group.  It has no effect when Group is False.", GH_ParamAccess.item, false);
+            pManager.AddBooleanParameter("Detailed", "detailed", "True (the default) makes draped shapes follow the terrain everywhere.  Curves get a point " +
+                "at every edge of the topography mesh they cross.  Flat regions, such as parks, and open meshes, such as roads, are cut from " +
+                "the topography mesh, with their holes, and come out as meshes.  False only moves the corners of curves and open " +
+                "meshes, and flat Breps stay flat.  Curves and open meshes are always trimmed at the edge of the topography, and flat regions " +
+                "only when this is True.  Surfaces that aren't flat always move by their control points and are not trimmed.  " +
+                "Turn it off for lighter results, or to keep flat Breps as Breps.  It makes no difference to buildings.", GH_ParamAccess.item, true);
+        }
+
+        protected override void RegisterOutputParams(GH_OutputParamManager pManager)
+        {
+            pManager.AddGeometryParameter("Moved Geometry", "movedGeometry", "Resulting moved feature geometry, in the same order as the input.  " +
+                "Objects that could not be placed are empty items.", GH_ParamAccess.tree);
         }
 
         /// <summary>
-        /// Registers all the input parameters for this component.
+        /// What is known about one object while it is being worked on.
         /// </summary>
-        protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
+        private sealed class Item
         {
-            pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Mesh representing the topography to which to move objects.", GH_ParamAccess.item);
-            pManager.AddGeometryParameter("Feature Geometry", "featureGeomery", "Geometry to move to topography.  Geometry can be points, polylines, meshes, surfaces or breps.  " +
-                "Open meshes will be flattened to topography.", GH_ParamAccess.tree);
-            if (fast) { Message = "Fast"; }
-            else { Message = "Detailed"; }
+            public IGH_GeometricGoo Input;
+            public IGH_GeometricGoo Output;
+            public List<IGH_GeometricGoo> Pieces;   // all parts, if a curve was cut into several; Output is the first
+            public Footprint Footprint;   // the base, if this object can move without changing shape
+            public bool IsFlat;           // a flat region: it has a base, but it isn't a building
+            public bool IsBlock;          // a block: it stands on its insertion point
+            public bool MovesWithGroup;   // in a group with a building
+            public DrapedShape Shape;     // the shape to drape, or null if this object moves without changing shape
+            public double BaseZ;
+            public GroundHeights Ground;
+            public string Problem;        // why it can't be moved, or null
         }
 
-        /// <summary>
-        /// Registers all the output parameters for this component.
-        /// </summary>
-        protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
-        {
-            pManager.AddGeometryParameter("Moved Geometry", "movedGeomery", "Resulting moved feature geometry.", GH_ParamAccess.tree);
-        }
-
-        /// <summary>
-        /// This is the method that actually does the work.
-        /// </summary>
-        /// <param name="DA">The DA object is used to retrieve from inputs and store in outputs.</param>
         protected override void SolveInstance(IGH_DataAccess DA)
         {
-            Mesh topoMesh = new Mesh();
-            DA.GetData<Mesh>("Topography Mesh", ref topoMesh);
+            GH_Mesh topo = null;
+            string placement = "Lowest";
+            bool grouped = true, subBranches = false, detailed = true;
+            if (!DA.GetData(0, ref topo) || topo?.Value == null) return;
+            if (!DA.GetDataTree(1, out GH_Structure<IGH_GeometricGoo> features)) return;
+            DA.GetData(2, ref placement);
+            DA.GetData(3, ref grouped);
+            DA.GetData(4, ref subBranches);
+            DA.GetData(5, ref detailed);
+            if (subBranches && !grouped)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Sub-Branches has no effect while Group is False.");
 
-            GH_Structure<IGH_GeometricGoo> featureGoo = new GH_Structure<IGH_GeometricGoo>();
-            DA.GetDataTree<IGH_GeometricGoo>("Feature Geometry", out featureGoo);
-
-            ///Reserve one processor for GUI
-            totalMaxConcurrancy = System.Environment.ProcessorCount - 1;
-
-            ///Tells us how many threads were using
-            //Message = totalMaxConcurrancy + " threads";
-
-
-            ///Get Rtree of points and flat mesh for processing in detailed feature mesh projection
-            Mesh topoFlat = new Mesh();
-            Point3d[] topoFlatPoints = null;
-            RTree rTree = new RTree();
-            if (!fast)
+            placement = (placement ?? "").Trim().ToLowerInvariant();
+            if (placement != "lowest" && placement != "average" && placement != "highest")
             {
-                topoFlat = topoMesh.DuplicateMesh();
-                for (int i = 0; i < topoFlat.Vertices.Count; i++)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Placement must be Lowest, Average or Highest.");
+                return;
+            }
+            if (topo.Value.Faces.Count == 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The Topography Mesh has no faces.");
+                return;
+            }
+
+            double tolerance = DocumentTolerance();
+            ///Put the objects of all branches in one list, so the threads always have work, even when everything is on one branch.
+            ///Keep the branches as well, for the groups and the output.
+            List<Item[]> branches = features.Branches.Select(b => b.Select(g => new Item { Input = g }).ToArray()).ToList();
+            Item[] items = branches.SelectMany(b => b).ToArray();
+
+            ///Leave one processor free for the screen
+            ParallelOptions threads = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
+
+            ///Step 1: read every object.  An error is kept with its object, so one bad object can't stop the rest.
+            foreach (Item item in items) Try(item, "could not be read", () => ReadSolid(item, tolerance));
+
+            ///Step 2: the groups.  Everything that isn't in a group with a building is on its own, and draped if it can be.
+            string groupRemark = null;
+            List<List<Item>> groups = grouped
+                ? GroupsOf(features.Paths, branches, subBranches, out groupRemark).Where(g => g.Count > 1 && g.Any(i => i.Footprint != null && !i.IsFlat && !i.IsBlock)).ToList()
+                : new List<List<Item>>();
+            if (groupRemark != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, groupRemark);
+            foreach (List<Item> group in groups) foreach (Item item in group) item.MovesWithGroup = true;
+            foreach (Item item in items)
+            {
+                if (item.Problem != null || item.MovesWithGroup || item.Footprint != null && !(item.IsFlat && detailed)) continue;
+                Try(item, "could not be read", () => item.Shape = DrapedShape.Read(item.Input, detailed, tolerance));
+                if (item.Shape == null && item.Problem == null) item.Problem = item.Input.TypeName + " objects, not supported";
+            }
+
+            ///Step 3: the ground
+            Item[] placed = items.Where(i => i.Shape == null && i.Footprint != null).ToArray();
+            Item[] draped = items.Where(i => i.Shape != null).ToArray();
+            TerrainGround terrain = new TerrainGround(topo.Value,
+                placed.Select(i => i.Footprint).Concat(draped.Select(i => i.Shape.Footprint)), tolerance);
+            Parallel.For(0, placed.Length, threads, i => placed[i].Ground = terrain.Under(placed[i].Footprint));
+            Parallel.For(0, draped.Length, threads, i => Try(draped[i], "could not be draped", () => draped[i].Shape.Find(terrain)));
+            foreach (List<Item> group in groups) PlaceGroup(group, tolerance);
+
+            ///Step 4: move and make
+            foreach (Item item in items)
+            {
+                if (item.Problem != null) continue;
+                if (item.Shape != null) Try(item, "could not be draped", () =>
                 {
-                    Point3f v = topoFlat.Vertices[i];
-                    v.Z = 0;
-                    topoFlat.Vertices.SetVertex(i, v);
+                    item.Pieces = item.Shape.Make();
+                    item.Output = item.Pieces.FirstOrDefault();
+                });
+                else if (item.Ground.Found)
+                {
+                    double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
+                    Try(item, "could not be moved", () => item.Output = MovedCopy(item.Input, new Vector3d(0, 0, target - item.BaseZ)));
                 }
-
-                topoFlatPoints = topoFlat.Vertices.ToPoint3dArray();
-                rTree = RTree.CreateFromPointArray(topoFlatPoints);
+                if (item.Output == null && item.Problem == null) item.Problem = "no topography under them";
             }
 
-            ///Create a dictionary that works in parallel
-            var gooTree = new System.Collections.Concurrent.ConcurrentDictionary<GH_Path, List<IGH_GeometricGoo>>();
+            WarnAbout(items);
 
-            ///Multi-threading the loop
-            System.Threading.Tasks.Parallel.ForEach(featureGoo.Paths,
-              new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = totalMaxConcurrancy },
-              pth =>
-              {
-
-                  ///Create containers for translating from GH Goo
-                  Point3d pt = new Point3d();
-                  Polyline pLine = null;
-                  PolylineCurve pLineCurve = null;
-                  Curve curve = null;
-                  Mesh mesh = new Mesh();
-                  Surface surface = null;
-                  Brep brep = new Brep();
-
-                  ///Output container list
-                  List<IGH_GeometricGoo> gGooList = new List<IGH_GeometricGoo>();
-                  List<IGH_GeometricGoo> fGooList = new List<IGH_GeometricGoo>();
-                  var branchFeatures = featureGoo.get_Branch(pth);
-                  BoundingBox branchBox = new BoundingBox();
-
-                  if (branchFeatures.Count > 0)
-                  {
-                      foreach (var bGoo in branchFeatures)
-                      {
-
-                          ///Get geometry type(s) in branch
-                          string geomType = string.Empty;
-                          IGH_GeometricGoo fGoo = GH_Convert.ToGeometricGoo(bGoo);
-
-                          if (fGoo != null && fGoo.IsValid)
-                          {
-                              if (grouped)
-                              {
-                                  ///Need to duplicate geometry or else move vector piles on similar to the following
-                                  ///https://www.grasshopper3d.com/forum/topics/c-component-refresh-problem
-                                  fGooList.Add(fGoo.DuplicateGeometry());
-                                  branchBox.Union(fGoo.Boundingbox);
-                              }
-
-                              geomType = fGoo.TypeName;
-
-                              switch (geomType)
-                              {
-                                  case "Point":
-                                      fGoo.CastTo<Point3d>(out pt);
-                                      gGooList.Add(ProjectPointToTopo(topoMesh, pt));
-                                      break;
-
-                                  case "Line":
-                                  case "Polyline":
-                                      fGoo.CastTo<Polyline>(out pLine);
-
-                                      if (fast) { gGooList.Add(ProjectPolylineToTopo(topoMesh, pLine)); }
-                                      else
-                                      {
-                                          ///Lock topoMesh so it's not accessed by mutliple threads at once in a "deadlock"
-                                          ///https://docs.microsoft.com/en-us/dotnet/standard/threading/managed-threading-best-practices
-                                          lock (topoMesh)
-                                          {
-                                              gGooList.AddRange(ProjectCurveToTopo(topoMesh, pLine.ToNurbsCurve()));
-                                          }
-                                      }
-
-                                      break;
-
-                                  case "PolylineCurve":
-                                      fGoo.CastTo<PolylineCurve>(out pLineCurve);
-                                      if (fast) { gGooList.Add(ProjectPolylineToTopo(topoMesh, pLineCurve.ToPolyline())); }
-                                      else
-                                      {
-                                          lock (topoMesh)
-                                          {
-                                              gGooList.AddRange(ProjectCurveToTopo(topoMesh, pLineCurve.ToNurbsCurve()));
-                                          }
-                                      }
-                                      break;
-
-                                  case "Curve":
-                                      fGoo.CastTo<Curve>(out curve);
-                                      if (fast)
-                                      {
-                                          if (curve.TryGetPolyline(out pLine)) { gGooList.Add(ProjectPolylineToTopo(topoMesh, pLine)); }
-                                          else { gGooList.AddRange(ProjectCurveToTopo(topoMesh, curve)); }
-                                      }
-                                      else
-                                      {
-                                          lock (topoMesh)
-                                          {
-                                              gGooList.AddRange(ProjectCurveToTopo(topoMesh, curve));
-                                          }
-                                      }
-                                      break;
-
-                                  case "Mesh":
-                                      fGoo.CastTo<Mesh>(out mesh);
-                                      if (mesh.IsClosed)
-                                      {
-                                          gGooList.Add(ProjectSolidMeshToTopo(topoMesh, mesh));
-                                      }
-                                      else
-                                      {
-                                          if (fast) { gGooList.Add(ProjectMeshToTopoFast(topoMesh, mesh)); }
-                                          else
-                                          {
-                                              lock (topoMesh)
-                                              {
-                                                  gGooList.Add(ProjectMeshToTopoSlow(topoMesh, topoFlat, topoFlatPoints, rTree, mesh));
-                                              }
-                                          }
-                                      }
-                                      break;
-
-                                  case "Surface":
-                                      fGoo.CastTo<Surface>(out surface);
-                                      gGooList.Add(ProjectSurfaceToTopoFast(topoMesh, surface));
-                                      break;
-
-                                  case "Brep":
-                                      fGoo.CastTo<Brep>(out brep);
-                                      gGooList.Add(ProjectBrepToTopo(topoMesh, brep));
-                                      break;
-
-                                  default:
-                                      AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Not able to move " + geomType + " geometry to mesh" +
-                                          ". Geometry must be a Point, Curve, Mesh, Surface or Brep.");
-                                      break;
-                              }
-                          }
-                          else { }
-                      }
-
-                      ///Move objects in branch a minimum distance if grouped selected
-                      ///If only one feature in a branch, not need to group
-                      if (grouped && gGooList.Count > 1)
-                      {
-                          ///Get the minimum move vector
-                          Point3d lowestPoint = new Point3d();
-                          double minDistance = double.MaxValue;
-                          Vector3d minimumVec = new Vector3d();
-                          foreach (var gi in gGooList)
-                          {
-                              if (gi != null)
-                              {
-                                  Point3d gGooMin = gi.Boundingbox.Min;
-                                  Vector3d distVector = gGooMin - branchBox.Min;
-                                  if (distVector.Length < minDistance && distVector.Length > 0 && distVector.IsValid)
-                                  {
-                                      lowestPoint = gGooMin;
-                                      minDistance = distVector.Length;
-                                      minimumVec = new Vector3d(0, 0, distVector.Z);
-                                  }
-                              }
-
-                          }
-
-                          ///Move orignal feature geometry the minimum move vector
-                          if (minDistance != double.MaxValue)
-                          {
-                              Transform transform = Transform.Translation(minimumVec);
-                              for (int f = 0; f < fGooList.Count; f++)
-                              {
-                                  fGooList[f].Transform(transform);
-                              }
-                              gooTree[pth] = fGooList;
-                          }
-                      }
-                      else
-                      {
-                          gooTree[pth] = gGooList;
-                      }
-                  }
-              });
-            ///End of multi-threaded loop
-
-
-            ///Convert dictionary to regular old data tree
-            GH_Structure<IGH_GeometricGoo> gTree = new GH_Structure<IGH_GeometricGoo>();
-            foreach (KeyValuePair<GH_Path, List<IGH_GeometricGoo>> g in gooTree)
+            GH_Structure<IGH_GeometricGoo> moved = new GH_Structure<IGH_GeometricGoo>();
+            for (int b = 0; b < branches.Count; b++)
             {
-                gTree.AppendRange(g.Value, g.Key);
-            }
-
-            topoFlat.Dispose();
-            topoMesh.Dispose();
-
-            DA.SetDataTree(0, gTree);
-        }
-
-        ///Projection engines
-        public static GH_Point ProjectPointToTopo(Mesh topoMesh, Point3d pt)
-        {
-            GH_Point ghPoint = new GH_Point();
-            Ray3d ray = new Ray3d(pt, moveDir);
-            double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-            if (t >= 0.0)
-            {
-                GH_Convert.ToGHPoint(ray.PointAt(t), GH_Conversion.Primary, ref ghPoint);
-            }
-            else
-            {
-                Ray3d rayOpp = new Ray3d(pt, -moveDir);
-                double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                if (tOpp >= 0.0)
+                ///Every branch comes out on its own path, also an empty one, so data on the same paths still belongs to it.
+                ///All pieces of a cut curve stay on the curve's branch.
+                moved.EnsurePath(features.Paths[b]);
+                foreach (Item item in branches[b])
                 {
-                    GH_Convert.ToGHPoint(rayOpp.PointAt(tOpp), GH_Conversion.Primary, ref ghPoint);
-                }
-                else
-                {
-                    return null;
+                    if (item.Pieces != null && item.Pieces.Count > 1) moved.AppendRange(item.Pieces, features.Paths[b]);
+                    else moved.Append(item.Output, features.Paths[b]);
                 }
             }
-            return ghPoint;
-        }
-
-        public static GH_Curve ProjectPolylineToTopo(Mesh topoMesh, Polyline pLine)
-        {
-            GH_Curve ghCurve = new GH_Curve();
-
-
-            List<Point3d> projectedPts = new List<Point3d>();
-            for (int j = 0; j < pLine.Count; j++)
-            {
-                Ray3d ray = new Ray3d(pLine[j], moveDir);
-                double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-                if (t >= 0.0)
-                {
-                    projectedPts.Add(ray.PointAt(t));
-                }
-                else
-                {
-                    Ray3d rayOpp = new Ray3d(pLine[j], -moveDir);
-                    double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                    if (tOpp >= 0.0)
-                    {
-                        projectedPts.Add(rayOpp.PointAt(tOpp));
-                    }
-                    else
-                    {
-                        //return null;
-                    }
-                }
-            }
-            Polyline pLineOut = new Polyline(projectedPts);
-            if (pLineOut.IsValid)
-            {
-                GH_Convert.ToGHCurve(pLineOut.ToNurbsCurve(), GH_Conversion.Primary, ref ghCurve);
-                return ghCurve;
-            }
-            else { return null; }
-        }
-
-        public static List<GH_Curve> ProjectCurveToTopo(Mesh topoMesh, Curve crv)
-        {
-            List<GH_Curve> curves = new List<GH_Curve>();
-            foreach (Curve curve in Curve.ProjectToMesh(crv, topoMesh, moveDir, tol))
-            {
-                if (curve.IsValid)
-                {
-                    curves.Add(new GH_Curve(curve.ToNurbsCurve()));
-                }
-            }
-            return curves;
-        }
-
-        public static GH_Mesh ProjectMeshToTopoFast(Mesh topoMesh, Mesh featureMesh)
-        {
-            GH_Mesh ghMesh = new GH_Mesh();
-            Mesh mesh = featureMesh.DuplicateMesh();
-            ///Move patch verts to topo
-            for (int i = 0; i < mesh.Vertices.Count; i++)
-            {
-                Ray3d ray = new Ray3d((Point3d)mesh.Vertices[i], moveDir);
-                double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-
-                if (t >= 0.0)
-                {
-                    mesh.Vertices.SetVertex(i, (Point3f)ray.PointAt(t));
-                }
-                else
-                {
-                    Ray3d rayOpp = new Ray3d((Point3d)mesh.Vertices[i], -moveDir);
-                    double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                    if (tOpp >= 0.0)
-                    {
-                        mesh.Vertices.SetVertex(i, (Point3f)rayOpp.PointAt(tOpp));
-                    }
-                    else
-                    {
-                        //mesh.Vertices.SetVertex(i, new Point3f(0, 0, 0));
-                        //return null;
-                    }
-                }
-            }
-            GH_Convert.ToGHMesh(mesh, GH_Conversion.Primary, ref ghMesh);
-            return ghMesh;
-        }
-
-        public static GH_Mesh ProjectMeshToTopoSlow(Mesh topoMesh, Mesh topoFlatMesh, Point3d[] topoFlatPoints, RTree rTree, Mesh featureMesh)
-        {
-            ///TODO: Look into using Mesh.SplitWithProjectedPolylines available in RhinoCommon 7.0
-
-            GH_Mesh ghMesh = new GH_Mesh();
-            Mesh[] disjointMeshes = featureMesh.SplitDisjointPieces();
-            Mesh projectedDisjointMeshes = new Mesh();
-            foreach (Mesh disjointMesh in disjointMeshes)
-            {
-                ///Flatten disjointMesh first
-                for (int i = 0; i < disjointMesh.Vertices.Count; i++)
-                {
-                    Point3f v = disjointMesh.Vertices[i];
-                    v.Z = 0;
-                    disjointMesh.Vertices.SetVertex(i, v);
-                }
-
-                ///Get naked edges and sort list so that outer boundary is first
-                Polyline[] nakedEdges = disjointMesh.GetNakedEdges();
-                var nakedEdgesCurves = new Dictionary<Curve, double>();
-                foreach (Polyline p in nakedEdges)
-                {
-                    Curve pNurbs = p.ToNurbsCurve();
-                    nakedEdgesCurves.Add(pNurbs, AreaMassProperties.Compute(pNurbs).Area);
-                }
-                var nakedEdgesSorted = from pair in nakedEdgesCurves
-                                       orderby pair.Value descending
-                                       select pair.Key;
-
-                BoundingBox bbox = disjointMesh.GetBoundingBox(false);
-
-                ///Project naked edges to flat topo to add control points at mesh edge intersections
-                List<Curve> trimCurves = new List<Curve>();
-                foreach (Curve nakedEdge in nakedEdgesSorted)
-                {
-                    Curve[] projectedCurves = Curve.ProjectToMesh(nakedEdge, topoFlatMesh, moveDir, tol);
-                    ///If projection of naked edge results in more than one curve, join curves back into one closed curve.  
-                    ///Approximation at edge of topo is unavoidable
-                    if (projectedCurves.Length > 0)
-                    {
-                        if (projectedCurves.Length > 1)
-                        {
-                            ///Collector polyline to combine projectedCurves
-                            Polyline projBoundary = new Polyline();
-                            ///Add individual curves from Curve.ProjectToMesh together by converting to Polyline and appending the vetexes together
-                            foreach (Curve c in projectedCurves)
-                            {
-                                Polyline tempPolyline = new Polyline();
-                                c.TryGetPolyline(out tempPolyline);
-                                projBoundary.AddRange(tempPolyline);
-                            }
-                            ///Make sure polyine is closed
-                            projBoundary.Add(projBoundary[0]);
-                            trimCurves.Add(projBoundary.ToNurbsCurve());
-                        }
-                        else if (!projectedCurves[0].IsClosed)
-                        {
-                            Line closer = new Line(projectedCurves[0].PointAtEnd, projectedCurves[0].PointAtStart);
-                            Curve closedProjectedCurve = Curve.JoinCurves(new Curve[] { projectedCurves[0], closer.ToNurbsCurve() })[0];
-                            trimCurves.Add(closedProjectedCurve);
-                        }
-                        else
-                        {
-                            trimCurves.Add(projectedCurves[0]);
-                        }
-                    }
-                    else
-                    {
-                        ///Projection missed the topoFlatMesh
-                        return null;
-                    }
-                } ///End projected naked edges
-
-                Polyline pL = new Polyline();
-                trimCurves[0].TryGetPolyline(out pL);
-                trimCurves.RemoveAt(0);
-
-                ///Add points from topoMeshFlat to array used for Mesh.CreatePatch
-                List<Point3f> bboxPoints = new List<Point3f>();
-
-                ///Try RTree method. RTree of topoFlatPoints
-                ///https://discourse.mcneel.com/t/rtree-bounding-box-search/96282/6
-
-                var boxSearchData = new BoxSearchData();
-                rTree.Search(bbox, BoundingBoxCallback, boxSearchData);
-
-                foreach (int id in boxSearchData.Ids)
-                {
-                    Ray3d ray = new Ray3d((Point3d)topoFlatPoints[id], -moveDir);
-                    double t = Rhino.Geometry.Intersect.Intersection.MeshRay(disjointMesh, ray);
-                    if (t >= 0.0)
-                    {
-                        bboxPoints.Add((Point3f)ray.PointAt(t));
-                    }
-                    else
-                    {
-                        Ray3d rayOpp = new Ray3d((Point3d)topoFlatPoints[id], moveDir);
-                        double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(disjointMesh, rayOpp);
-                        if (tOpp >= 0.0)
-                        {
-                            bboxPoints.Add((Point3f)rayOpp.PointAt(tOpp));
-                        }
-                        else
-                        {
-                            //return null;
-                        }
-                    }
-
-                }
-
-                ///A hack way of adding points to newVerts which is needed in the form of an array for Mesh.CreatePatch
-                disjointMesh.Vertices.AddVertices(bboxPoints);
-                Point3d[] newVerts = disjointMesh.Vertices.ToPoint3dArray();
-
-                ///Create patch
-                Mesh mPatch = Mesh.CreatePatch(pL, tol, null, trimCurves, null, newVerts, true, 1);
-
-                ///Move patch verts to topo
-                for (int i = 0; i < mPatch.Vertices.Count; i++)
-                {
-                    Ray3d ray = new Ray3d((Point3d)mPatch.Vertices[i], moveDir);
-                    double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-                    if (t >= 0.0)
-                    {
-                        mPatch.Vertices.SetVertex(i, (Point3f)ray.PointAt(t));
-                    }
-                    else
-                    {
-                        Ray3d rayOpp = new Ray3d((Point3d)mPatch.Vertices[i], -moveDir);
-                        double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                        if (tOpp >= 0.0)
-                        {
-                            mPatch.Vertices.SetVertex(i, (Point3f)rayOpp.PointAt(tOpp));
-                        }
-                        else
-                        {
-                            return null;
-                        }
-                    }
-                }
-                ///Combine disjoint meshes
-                if (mPatch.IsValid)
-                {
-                    projectedDisjointMeshes.Append(mPatch);
-                    mPatch.Dispose();
-                }
-                else { return null; }
-
-            }
-            projectedDisjointMeshes.Ngons.AddPlanarNgons(tol);
-            projectedDisjointMeshes.Compact();
-            GH_Convert.ToGHMesh(projectedDisjointMeshes, GH_Conversion.Primary, ref ghMesh);
-            return ghMesh;
-
-        }
-
-        static void BoundingBoxCallback(object sender, RTreeEventArgs e)
-        {
-            var boxSearchData = e.Tag as BoxSearchData;
-            boxSearchData.Ids.Add(e.Id);
-        }
-
-        public class BoxSearchData
-        {
-            public BoxSearchData()
-            {
-                Ids = new List<int>();
-            }
-            public List<int> Ids { get; set; }
-        }
-
-        public static GH_Surface ProjectSurfaceToTopoFast(Mesh topoMesh, Surface featureSurface)
-        {
-            GH_Surface ghSurface = new GH_Surface();
-            NurbsSurface surface = featureSurface.ToNurbsSurface();
-
-            ///Move patch verts to topo
-            for (int u = 0; u < surface.Points.CountU; u++)
-            {
-                for (int v = 0; v < surface.Points.CountV; v++)
-                {
-                    Point3d controlPt;
-                    surface.Points.GetPoint(u, v, out controlPt);
-                    Ray3d ray = new Ray3d(controlPt, moveDir);
-                    double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-
-                    if (t >= 0.0)
-                    {
-                        surface.Points.SetPoint(u, v, ray.PointAt(t));
-                    }
-                    else
-                    {
-                        Ray3d rayOpp = new Ray3d(controlPt, -moveDir);
-                        double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                        if (tOpp >= 0.0)
-                        {
-                            surface.Points.SetPoint(u, v, rayOpp.PointAt(t));
-                        }
-                        else
-                        {
-                            //return null;
-                        }
-                    }
-                }
-
-            }
-            if (surface.IsValid)
-            {
-                GH_Convert.ToGHSurface(surface, GH_Conversion.Primary, ref ghSurface);
-                return ghSurface;
-            }
-            else { return null; }
-        }
-
-        public static GH_Mesh ProjectSolidMeshToTopo(Mesh topoMesh, Mesh solidMesh)
-        {
-            GH_Mesh ghMesh = new GH_Mesh();
-            List<Mesh> topoMeshList = new List<Mesh>();
-            topoMeshList.Add(topoMesh);
-            BoundingBox bb = solidMesh.GetBoundingBox(false);
-
-            ///get list of verteces from mesh to project
-            Point3d[] originalVerts = solidMesh.Vertices.ToPoint3dArray();
-
-            ///create a list of verteces who share the lowest Z value of the bounding box
-            List<Point3d> lowestVerts = originalVerts.Where(lowPoint => lowPoint.Z == bb.Min.Z).ToList();
-
-            ///transalte mesh to project up with move vector and save to output array
-            Vector3d moveV = GetMinProjectedPointToMesh(lowestVerts, topoMesh);
-            Vector3d maxV = new Vector3d(0, 0, Double.MaxValue);
-            if (moveV == maxV)
-            {
-                return null;
-            }
-
-            ///transalte mesh to project up with move vector and save to output array
-            solidMesh.Translate(moveV);
-
-            if (solidMesh.IsValid)
-            {
-                GH_Convert.ToGHMesh(solidMesh, GH_Conversion.Primary, ref ghMesh);
-                return ghMesh;
-            }
-            else { return null; }
-
-        }
-
-        public static GH_Brep ProjectBrepToTopo(Mesh topoMesh, Brep brep)
-        {
-            GH_Brep ghBrep = new GH_Brep();
-
-            List<Mesh> topoMeshList = new List<Mesh>();
-            topoMeshList.Add(topoMesh);
-            BoundingBox bb = brep.GetBoundingBox(false);
-
-            ///Get list of verteces from mesh to project
-            List<Point3d> originalVerts = new List<Point3d>();
-            foreach (var v in brep.Vertices)
-            {
-                originalVerts.Add(v.Location);
-            }
-
-            ///create a list of verteces who share the lowest Z value of the bounding box
-            List<Point3d> lowestVerts = originalVerts.Where(lowPoint => lowPoint.Z == bb.Min.Z).ToList();
-
-            ///transalte mesh to project up with move vector and save to output array
-            Vector3d moveV = GetMinProjectedPointToMesh(lowestVerts, topoMesh);
-            Vector3d maxV = new Vector3d(0, 0, Double.MaxValue);
-            if (moveV == maxV)
-            {
-                return null;
-            }
-            brep.Translate(moveV);
-
-            if (brep.IsValid)
-            {
-                GH_Convert.ToGHBrep(brep, GH_Conversion.Primary, ref ghBrep);
-                return ghBrep;
-            }
-            else { return null; }
-
-        }
-
-        public static Vector3d GetMinProjectedPointToMesh(List<Point3d> points, Mesh topoMesh)
-        {
-            List<Point3d> projectedPts = new List<Point3d>();
-            foreach (Point3d pt in points)
-            {
-                Ray3d ray = new Ray3d(pt, moveDir);
-                double t = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, ray);
-                if (t >= 0.0)
-                {
-                    projectedPts.Add(ray.PointAt(t));
-                }
-                else
-                {
-                    Ray3d rayOpp = new Ray3d(pt, -moveDir);
-                    double tOpp = Rhino.Geometry.Intersect.Intersection.MeshRay(topoMesh, rayOpp);
-                    if (tOpp >= 0.0)
-                    {
-                        projectedPts.Add(rayOpp.PointAt(tOpp));
-                    }
-                    else
-                    {
-                        return new Vector3d(0, 0, Double.MaxValue);
-                    }
-                }
-            }
-
-            Vector3d min_v = new Vector3d(0, 0, Double.MaxValue);
-
-            for (int i = 0; i < points.Count; i++)
-            {
-                Vector3d v = projectedPts[i] - points[i];
-                if (v.Length < min_v.Length) { min_v = v; }
-            }
-
-            return min_v;
-        }
-
-        private int totalMaxConcurrancy = 1;
-        private static Vector3d moveDir = Vector3d.ZAxis;
-        private static double tol = DocumentTolerance();
-        private bool fast = true;
-        private bool grouped = true;
-
-        public bool Fast
-        {
-            get { return fast; }
-            set
-            {
-                fast = value;
-                if ((!fast))
-                {
-                    Message = "Detailed";
-                }
-                else
-                {
-                    Message = "Fast";
-                }
-            }
-        }
-
-        public bool Grouped
-        {
-            get { return grouped; }
-            set
-            {
-                grouped = value;
-            }
-        }
-        protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
-        {
-            ToolStripMenuItem item = Menu_AppendItem(menu, "Detailed", Menu_FastChecked, true, !Fast);
-            item.ToolTipText = "If 'fast' is selected, vetexes of polylines and open meshes are moved to the topo mesh, " +
-                "otherwise they take on the vertexes of the topo mesh which can take significantly longer for larger topo meshes.";
-            ToolStripMenuItem groupedItem = Menu_AppendItem(menu, "Grouped", Menu_GroupedChecked, true, Grouped);
-            groupedItem.ToolTipText = "If 'grouped' is selected, all objects in a branch will be moved the same minimum distance to the topo mesh.";
-        }
-
-        private void Menu_FastChecked(object sender, EventArgs e)
-        {
-            RecordUndoEvent("Fast");
-            Fast = !Fast;
-            ExpireSolution(true);
-        }
-        private void Menu_GroupedChecked(object sender, EventArgs e)
-        {
-            RecordUndoEvent("Grouped");
-            Grouped = !Grouped;
-            ExpireSolution(true);
-        }
-
-        public override bool Write(GH_IO.Serialization.GH_IWriter writer)
-        {
-            writer.SetBoolean("Fast", Fast);
-            writer.SetBoolean("Grouped", Grouped);
-            return base.Write(writer);
-        }
-        public override bool Read(GH_IO.Serialization.GH_IReader reader)
-        {
-            Fast = reader.GetBoolean("Fast");
-            Grouped = reader.GetBoolean("Grouped");
-            return base.Read(reader);
+            DA.SetDataTree(0, moved);
         }
 
         /// <summary>
-        /// Provides an Icon for the component.
+        /// Runs one step for one object.  If it fails, the object is left out and the reason is kept for the warning.
         /// </summary>
-        protected override System.Drawing.Bitmap Icon
+        private static void Try(Item item, string problem, Action step)
         {
-            get
+            try { step(); }
+            catch (Exception) { item.Problem = problem; }
+        }
+
+        /// <summary>
+        /// Sorts the objects into groups that move together.  The remark tells the user when the paths alone don't show which
+        /// branches belong together, and is null otherwise.
+        /// </summary>
+        private static IEnumerable<List<Item>> GroupsOf(IList<GH_Path> paths, List<Item[]> branches, bool subBranches, out string remark)
+        {
+            remark = null;
+            if (!subBranches) return branches.Select(b => b.ToList());
+
+            ///A path is a list of numbers, and a sub-branch has the numbers of its branch plus one or more of its own.  To find the
+            ///branch a path belongs to, we need to know how many numbers to keep.  Import OSM puts ways under {1;...}, relations
+            ///under {2;...} and loose building parts under {3;...}, so look at each first number separately: the shortest path that
+            ///starts with it shows how long a building's own path is.  For example, {1;5}, {1;6}, {1;7;0} and {1;7;1} are three
+            ///groups: {1;5}, {1;6} and {1;7}.  This also works if branch {1;7} itself was filtered out on the way here, as long as one
+            ///other branch of that length, such as {1;5}, is left.
+            Dictionary<int, int> shortest = new Dictionary<int, int>(), longest = new Dictionary<int, int>();
+            foreach (GH_Path path in paths)
             {
-                //You can add image files to your project resources and access them like this:
-                // return Resources.IconForThisComponent;
-                return Properties.Resources.shp;
+                if (path.Length == 0) continue;
+                if (!shortest.TryGetValue(path[0], out int min) || path.Length < min) shortest[path[0]] = path.Length;
+                if (!longest.TryGetValue(path[0], out int max) || path.Length > max) longest[path[0]] = path.Length;
+            }
+
+            ///If only {1;7;0}, {1;7;1} and {1;9;0} are left, the shortest path is a part and not a building, and every part would
+            ///drop to the ground.  Import OSM always gives a building two numbers and a part three, and only numbers buildings with
+            ///parts under 1 and 2, so use the first two numbers there.  Don't do this for other paths: {0;1;5} and {0;1;6} may well
+            ///be two buildings, and grouping them would be wrong.
+            HashSet<int> partsOnly = new HashSet<int>(shortest.Keys.Where(k => (k == 1 || k == 2) && shortest[k] == 3 && longest[k] == 3));
+            foreach (int first in partsOnly) shortest[first] = 2;
+
+            ///Use the path's text as the key, because a dictionary sees two GH_Paths with the same numbers as different
+            Dictionary<string, List<Item>> groups = new Dictionary<string, List<Item>>();
+            for (int b = 0; b < branches.Count; b++)
+            {
+                GH_Path path = paths[b];
+                string key = path.Length == 0 ? "" : string.Join(";", path.Indices.Take(shortest[path[0]]));
+                if (!groups.TryGetValue(key, out List<Item> group)) groups[key] = group = new List<Item>();
+                group.AddRange(branches[b]);
+            }
+
+            ///Tell the user when we had to assume something, or found nothing to keep together
+            if (partsOnly.Count > 0)
+                remark = "Sub-Branches: the buildings' own branches, such as {1;7}, are missing.  Sub-branches were grouped by their first " +
+                    "two numbers, as Import OSM numbers them, so {1;7;0} and {1;7;1} moved together.";
+            else if (paths.Count > 1 && groups.Count == paths.Count)
+                remark = "Sub-Branches is on, but no branch here has sub-branches, so each branch was moved on its own.";
+            return groups.Values;
+        }
+
+        /// <summary>
+        /// Gives every object in a group the same base and the same ground, which makes them all move by the same amount.
+        /// </summary>
+        private static void PlaceGroup(List<Item> group, double tolerance)
+        {
+            ///A block rides along, so a tree beside a building can't pull it down
+            List<Item> solids = group.Where(i => i.Footprint != null && !i.IsBlock).ToList();
+
+            ///Only the lowest objects stand on the ground
+            double baseZ = solids.Min(i => i.BaseZ);
+            GroundHeights ground = new GroundHeights();
+            foreach (Item i in solids) if (i.BaseZ <= baseZ + tolerance) ground.Add(i.Ground);
+
+            ///If those are all off the topography, the ground under the rest is the best there is
+            if (!ground.Found) foreach (Item i in solids) ground.Add(i.Ground);
+
+            foreach (Item i in group)
+            {
+                i.Ground = ground;
+                i.BaseZ = baseZ;
+                ///This includes curves, points and so on, such as the outline Import OSM leaves on a building's own branch
             }
         }
 
         /// <summary>
-        /// Gets the unique ID for this component. Do not change this ID after release.
+        /// Finds the base of an object that can move without changing shape.  Leaves the base empty for shapes to drape.
         /// </summary>
-        public override Guid ComponentGuid
+        private static void ReadSolid(Item item, double tolerance)
         {
-            get { return new Guid("c12afc88-293d-46dd-9265-dea64f5840dd"); }
+            Footprint footprint = null;
+            switch (item.Input)
+            {
+                case null:
+                    item.Problem = "empty";
+                    return;
+                case GH_Brep brep when brep.Value != null:
+                    ///An open Brep that isn't flat, such as walls without a roof, keeps its shape like a building
+                    item.IsFlat = FootprintFinder.IsFlatRegion(brep.Value, tolerance);
+                    footprint = FootprintFinder.FromBrep(brep.Value, tolerance);
+                    break;
+                case GH_Surface surface when surface.Value != null && (surface.Value.IsSolid || surface.Value.Faces.Count > 1 || !surface.Value.IsSurface):
+                    ///A trimmed or closed surface.  Moving its control points would lose the trimming, so it is treated as a Brep.
+                    item.IsFlat = FootprintFinder.IsFlatRegion(surface.Value, tolerance);
+                    footprint = FootprintFinder.FromBrep(surface.Value, tolerance);
+                    break;
+                case GH_Extrusion extrusion when extrusion.Value != null:
+                    footprint = FootprintFinder.FromExtrusion(extrusion.Value, tolerance);
+                    break;
+                case GH_Box box when box.Value.IsValid:
+                    using (Brep boxBrep = box.Value.ToBrep()) footprint = FootprintFinder.FromBrep(boxBrep, tolerance);
+                    break;
+                case GH_Mesh mesh when mesh.Value != null && mesh.Value.IsClosed:
+                    footprint = FootprintFinder.FromMesh(mesh.Value, tolerance);
+                    break;
+                case GH_SubD subD when subD.Value != null && subD.Value.IsSolid:
+                    footprint = FootprintFinder.FromSubD(subD.Value, tolerance);
+                    break;
+                case GH_InstanceReference block when block.Value != null:
+                    ///A block's transform turns the origin of its definition into the insertion point
+                    item.IsBlock = true;
+                    footprint = FootprintFinder.AtPoint(block.Value.Xform * Point3d.Origin);
+                    break;
+                default:
+                    if (!item.Input.IsValid) item.Problem = "not valid geometry";
+                    return;
+            }
+            if (footprint.Edges.Count == 0) { item.Problem = "could not be read"; return; }
+            item.Footprint = footprint;
+            item.BaseZ = footprint.BaseZ;
         }
+
+        /// <summary>
+        /// Copies an object and moves the copy.  Moving the input itself would move it again every time Grasshopper recomputes.
+        /// </summary>
+        private static IGH_GeometricGoo MovedCopy(IGH_GeometricGoo input, Vector3d move)
+        {
+            switch (input)
+            {
+                case GH_Brep brep:
+                    Brep b = brep.Value.DuplicateBrep();
+                    b.Translate(move);
+                    return new GH_Brep(b);
+                case GH_Extrusion extrusion:
+                    Extrusion e = (Extrusion)extrusion.Value.Duplicate();
+                    e.Translate(move);
+                    return new GH_Extrusion(e);
+                case GH_Box box:
+                    Box x = box.Value;   // Box is a struct, so this is already a copy
+                    x.Transform(Transform.Translation(move));
+                    return new GH_Box(x);
+                case GH_Mesh mesh:
+                    Mesh m = mesh.Value.DuplicateMesh();
+                    m.Translate(move);
+                    return new GH_Mesh(m);
+                case GH_SubD subD:
+                    SubD s = (SubD)subD.Value.Duplicate();
+                    s.Translate(move);
+                    return new GH_SubD(s);
+                default:   // blocks, trimmed surfaces, and curves, points and so on in a group with a building
+                    return input.DuplicateGeometry().Transform(Transform.Translation(move));
+            }
+        }
+
+        /// <summary>
+        /// One warning for everything that was left out or only partly on the topography.
+        /// </summary>
+        private void WarnAbout(Item[] items)
+        {
+            List<string> parts = items.Where(i => i.Output == null && i.Problem != null).GroupBy(i => i.Problem)
+                .Select(g => g.Count() + " (" + g.Key + ")").ToList();
+            int partly = items.Count(i => i.Output != null && (i.Shape == null ? i.Ground.PartlyOff : i.Shape.PartlyOff));
+            string text = "";
+            if (parts.Count > 0)
+                text = "Not moved, out of " + items.Length + " objects: " + string.Join(", ", parts) + ".  They are empty items in the output.";
+            if (partly > 0)
+                text += (text == "" ? "" : "  ") + partly + " of " + items.Length + " objects are partly off the topography, alone or as part of a " +
+                    "group.  They were placed whole, using the ground that is there.";
+            if (text != "") AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, text);
+
+            ///Trimming is expected, so it is only a remark
+            int trimmed = items.Count(i => i.Output != null && i.Shape != null && i.Shape.Trimmed);
+            int split = items.Count(i => i.Pieces != null && i.Pieces.Count > 1);
+            if (trimmed > 0)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, trimmed + " of " + items.Length + " objects reach past the topography and were " +
+                    "trimmed at its edge." + (split == 0 ? "" : "  " + split + " of them became several curves, so items after them on the same branch have moved down."));
+        }
+
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+
+        public override Guid ComponentGuid => new Guid("51fbafe6-7e75-42c7-8d59-b578f9fbd6d5");
     }
 }
