@@ -1,10 +1,15 @@
 // The new version of Multi Move to Topo, which will replace the one in MultiMoveToTopo.cs.  While it is being built both are on
 // the Utilities tab with the same name; this one says "New" under the component.
 //
-// Solid objects move straight up or down without changing shape, in three steps:
-// 1. Find the base of every object, then the ground under it.
-// 2. Decide how far each object moves.  Objects in a group share one move, so they keep their places relative to each other.
-// 3. Copy and move the objects.  The input geometry itself is never changed.
+// Buildings and other solid objects move straight up or down without changing shape.  Points, curves, surfaces and open meshes are
+// draped: they take on the shape of the terrain (see Topography/DrapedShape.cs).  Flat regions, such as the parks and plazas from
+// Import OSM, are draped in Detailed mode; otherwise they stay flat and move like a building.
+//
+// The steps:
+// 1. Read every object and decide what it is.
+// 2. Sort the objects into groups.  Only a group with a building in it moves as one piece.
+// 3. Find the ground under everything.
+// 4. Copy and move the solid objects, and make the draped ones.  The input geometry itself is never changed.
 //
 // Only finding the ground runs on several threads at once.  Finding the bases and copying the objects were measured to be two to
 // three times slower that way, because the threads keep waiting for each other to be given memory.
@@ -34,9 +39,10 @@ namespace Heron
         public MultiMoveToTopoNew()
           : base("Multi Move to Topo", "MMoveToTopo",
               "Move objects straight up or down onto a topography mesh.  Breps, extrusions, boxes, closed meshes and closed SubDs keep " +
-              "their shape and come out as the type they went in.  The ground is checked under the whole base of each object, and it does " +
-              "not matter whether an object starts above or below the topography.  Objects on one branch move together, so a building made of " +
-              "several parts stays in one piece.  Objects with no topography under them come out as " +
+              "their shape.  Points, curves, surfaces and open meshes are draped over the topography.  The " +
+              "ground is checked under the whole base of each solid object, and it does not matter whether an object " +
+              "starts above or below the topography.  Solid objects on one branch move together, so a building " +
+              "made of several parts stays in one piece.  Objects with no topography under them come out as " +
               "empty items, so the output still lines up with the input.",
               "Utilities")
         {
@@ -48,21 +54,24 @@ namespace Heron
         protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
             pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Mesh representing the topography to which to move objects.", GH_ParamAccess.item);
-            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Geometry to move to the topography: Breps, extrusions, boxes, " +
-                "closed meshes and closed SubDs.", GH_ParamAccess.tree);
-            pManager.AddTextParameter("Placement", "placement", "Where the base of an object sits when the ground under it is not level.  " +
+            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Geometry to move to the topography: points, curves, surfaces, " +
+                "Breps, extrusions, boxes, meshes and SubDs.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Placement", "placement", "Where the base of a solid object sits when the ground under it is not level.  " +
                 "Lowest (the default) puts it at the lowest ground, so nothing floats, but the uphill side is partly buried.  " +
                 "Highest puts it at the highest ground, so nothing is buried, but the downhill side floats.  Average is in between.",
                 GH_ParamAccess.item, "Lowest");
-            pManager.AddBooleanParameter("Group", "group", "True (the default) moves all objects on a branch by the same amount, so they keep their " +
-                "places relative to each other.  False moves each object on its own.", GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Group", "group", "True (the default) moves all objects on a branch by the same amount if there is a solid object " +
+                "among them, so the parts of a building keep their places relative to each other.  A branch without solid objects is not a " +
+                "group: each object on it is draped on its own.  False treats every object on its own.", GH_ParamAccess.item, true);
             pManager.AddBooleanParameter("Sub-Branches", "subBranches", "True moves a branch and its sub-branches together as one group.  Turn " +
                 "this on for buildings from Import OSM: it puts the parts of a building, such as the upper floors of a tower, on sub-branches of " +
                 "the building's branch, for example {1;7;0} and {1;7;1} under {1;7}, and without this every part drops to the ground.  " +
                 "False (the default) treats every branch as its own group.  It has no effect when Group is False.",
                 GH_ParamAccess.item, false);
-            pManager.AddBooleanParameter("Detailed", "detailed", "For curves, surfaces and open meshes, which this version does not move yet.  " +
-                "It makes no difference to solid objects.", GH_ParamAccess.item, false);
+            pManager.AddBooleanParameter("Detailed", "detailed", "True makes draped shapes lie on the topography everywhere: curves get a point " +
+                "at every edge of the topography mesh they cross, and open meshes and flat regions (such as roads and parks) become meshes cut " +
+                "from the topography mesh, with their holes.  False (the default) is faster: it only moves the corners of curves and open meshes " +
+                "and the control points of surfaces, and flat Breps stay flat.  It makes no difference to buildings.", GH_ParamAccess.item, false);
         }
 
         protected override void RegisterOutputParams(GH_OutputParamManager pManager)
@@ -78,8 +87,10 @@ namespace Heron
         {
             public IGH_GeometricGoo Input;
             public IGH_GeometricGoo Output;
-            public Footprint Footprint;   // the base, or null if this is not a solid object
-            public bool RidesAlong;       // not a solid object, but in a group with one, so it moves with that
+            public Footprint Footprint;   // the base, if this object can move without changing shape
+            public bool IsFlat;           // a flat region: it has a base, but it isn't a building
+            public bool MovesWithGroup;   // in a group with a building
+            public DrapedShape Shape;     // the shape to drape, or null if this object moves without changing shape
             public double BaseZ;
             public GroundHeights Ground;
             public string Problem;        // why it can't be moved, or null
@@ -89,12 +100,13 @@ namespace Heron
         {
             GH_Mesh topo = null;
             string placement = "Lowest";
-            bool grouped = true, subBranches = false;
+            bool grouped = true, subBranches = false, detailed = false;
             if (!DA.GetData(0, ref topo) || topo?.Value == null) return;
             if (!DA.GetDataTree(1, out GH_Structure<IGH_GeometricGoo> features)) return;
             DA.GetData(2, ref placement);
             DA.GetData(3, ref grouped);
             DA.GetData(4, ref subBranches);
+            DA.GetData(5, ref detailed);
             if (subBranches && !grouped)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Sub-Branches has no effect while Group is False.");
 
@@ -119,32 +131,41 @@ namespace Heron
             ///Leave one processor free for the screen
             ParallelOptions threads = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
 
-            ///Step 1: the base of each object and the ground under it.  An error is kept with its object, so one bad object can't
-            ///stop the rest.
+            ///Step 1: read every object.  An error is kept with its object, so one bad object can't stop the rest.
+            foreach (Item item in items) Try(item, "could not be read", () => ReadSolid(item, tolerance));
+
+            ///Step 2: the groups.  Everything that isn't in a group with a building is on its own, and draped if it can be.
+            List<List<Item>> groups = grouped
+                ? GroupsOf(features.Paths, branches, subBranches).Where(g => g.Count > 1 && g.Any(i => i.Footprint != null && !i.IsFlat)).ToList()
+                : new List<List<Item>>();
+            foreach (List<Item> group in groups) foreach (Item item in group) item.MovesWithGroup = true;
             foreach (Item item in items)
             {
-                try
-                {
-                    item.Footprint = FindFootprint(item, tolerance);
-                    if (item.Footprint != null) item.BaseZ = item.Footprint.BaseZ;
-                }
-                catch (Exception) { item.Problem = "could not be read"; }
+                if (item.Problem != null || item.MovesWithGroup || item.Footprint != null && !(item.IsFlat && detailed)) continue;
+                Try(item, "could not be read", () => item.Shape = DrapedShape.Read(item.Input, detailed, tolerance));
+                if (item.Shape == null && item.Problem == null) item.Problem = item.Input.TypeName + " objects, not supported";
             }
-            Item[] solids = items.Where(i => i.Footprint != null).ToArray();
-            TerrainGround terrain = new TerrainGround(topo.Value, solids.Select(i => i.Footprint), tolerance);
-            Parallel.For(0, solids.Length, threads, i => solids[i].Ground = terrain.Under(solids[i].Footprint));
 
-            ///Step 2: the groups
-            if (grouped)
-                foreach (List<Item> group in GroupsOf(features.Paths, branches, subBranches)) PlaceGroup(group, tolerance);
+            ///Step 3: the ground
+            Item[] placed = items.Where(i => i.Shape == null && i.Footprint != null).ToArray();
+            Item[] draped = items.Where(i => i.Shape != null).ToArray();
+            TerrainGround terrain = new TerrainGround(topo.Value,
+                placed.Select(i => i.Footprint).Concat(draped.Select(i => i.Shape.Footprint)), tolerance);
+            Parallel.For(0, placed.Length, threads, i => placed[i].Ground = terrain.Under(placed[i].Footprint));
+            Parallel.For(0, draped.Length, threads, i => Try(draped[i], "could not be draped", () => draped[i].Shape.Find(terrain)));
+            foreach (List<Item> group in groups) PlaceGroup(group, tolerance);
 
-            ///Step 3: move
-            foreach (Item item in items.Where(i => i.Footprint != null || i.RidesAlong))
+            ///Step 4: move and make
+            foreach (Item item in items)
             {
-                if (!item.Ground.Found) { item.Problem = "no topography under them"; continue; }
-                double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
-                try { item.Output = MovedCopy(item.Input, new Vector3d(0, 0, target - item.BaseZ)); }
-                catch (Exception) { item.Problem = "could not be moved"; }
+                if (item.Problem != null) continue;
+                if (item.Shape != null) Try(item, "could not be draped", () => item.Output = item.Shape.Make());
+                else if (item.Ground.Found)
+                {
+                    double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
+                    Try(item, "could not be moved", () => item.Output = MovedCopy(item.Input, new Vector3d(0, 0, target - item.BaseZ)));
+                }
+                if (item.Output == null && item.Problem == null) item.Problem = "no topography under them";
             }
 
             WarnAbout(items);
@@ -153,6 +174,15 @@ namespace Heron
             for (int b = 0; b < branches.Count; b++)
                 moved.AppendRange(branches[b].Select(i => i.Output), features.Paths[b]);
             DA.SetDataTree(0, moved);
+        }
+
+        /// <summary>
+        /// Runs one step for one object.  If it fails, the object is left out and the reason is kept for the warning.
+        /// </summary>
+        private static void Try(Item item, string problem, Action step)
+        {
+            try { step(); }
+            catch (Exception) { item.Problem = problem; }
         }
 
         /// <summary>
@@ -188,9 +218,7 @@ namespace Heron
         /// </summary>
         private static void PlaceGroup(List<Item> group, double tolerance)
         {
-            if (group.Count < 2) return;
             List<Item> solids = group.Where(i => i.Footprint != null).ToList();
-            if (solids.Count == 0) return;
 
             ///Only the lowest objects stand on the ground
             double baseZ = solids.Min(i => i.BaseZ);
@@ -204,24 +232,30 @@ namespace Heron
             {
                 i.Ground = ground;
                 i.BaseZ = baseZ;
-                ///Curves, points and so on move with the solids, such as the outline Import OSM leaves on a building's own branch
-                if (i.Footprint == null && i.Input != null && i.Input.IsValid) { i.RidesAlong = true; i.Problem = null; }
+                ///This includes curves, points and so on, such as the outline Import OSM leaves on a building's own branch
             }
         }
 
         /// <summary>
-        /// Finds the base of an object, or returns null and says why it can't be moved.
+        /// Finds the base of an object that can move without changing shape.  Leaves the base empty for shapes to drape.
         /// </summary>
-        private static Footprint FindFootprint(Item item, double tolerance)
+        private static void ReadSolid(Item item, double tolerance)
         {
             Footprint footprint = null;
             switch (item.Input)
             {
                 case null:
                     item.Problem = "empty";
-                    return null;
+                    return;
                 case GH_Brep brep when brep.Value != null:
+                    ///An open Brep that isn't flat, such as walls without a roof, keeps its shape like a building
+                    item.IsFlat = FootprintFinder.IsFlatRegion(brep.Value, tolerance);
                     footprint = FootprintFinder.FromBrep(brep.Value, tolerance);
+                    break;
+                case GH_Surface surface when surface.Value != null && (surface.Value.IsSolid || surface.Value.Faces.Count > 1 || !surface.Value.IsSurface):
+                    ///A trimmed or closed surface.  Moving its control points would lose the trimming, so it is treated as a Brep.
+                    item.IsFlat = FootprintFinder.IsFlatRegion(surface.Value, tolerance);
+                    footprint = FootprintFinder.FromBrep(surface.Value, tolerance);
                     break;
                 case GH_Extrusion extrusion when extrusion.Value != null:
                     footprint = FootprintFinder.FromExtrusion(extrusion.Value, tolerance);
@@ -235,18 +269,13 @@ namespace Heron
                 case GH_SubD subD when subD.Value != null && subD.Value.IsSolid:
                     footprint = FootprintFinder.FromSubD(subD.Value, tolerance);
                     break;
-                case GH_Mesh mesh when mesh.Value != null:
-                    item.Problem = "open meshes, not supported in this version yet";
-                    return null;
-                case GH_SubD subD when subD.Value != null:
-                    item.Problem = "open SubDs, not supported in this version yet";
-                    return null;
                 default:
-                    item.Problem = item.Input.IsValid ? item.Input.TypeName + " objects, not supported in this version yet" : "not valid geometry";
-                    return null;
+                    if (!item.Input.IsValid) item.Problem = "not valid geometry";
+                    return;
             }
-            if (footprint.Edges.Count == 0) { item.Problem = "could not be read"; return null; }
-            return footprint;
+            if (footprint.Edges.Count == 0) { item.Problem = "could not be read"; return; }
+            item.Footprint = footprint;
+            item.BaseZ = footprint.BaseZ;
         }
 
         /// <summary>
@@ -276,7 +305,7 @@ namespace Heron
                     SubD s = (SubD)subD.Value.Duplicate();
                     s.Translate(move);
                     return new GH_SubD(s);
-                default:   // anything that rides along in a group
+                default:   // trimmed surfaces, and curves, points and so on in a group with a building
                     return input.DuplicateGeometry().Transform(Transform.Translation(move));
             }
         }
@@ -288,7 +317,7 @@ namespace Heron
         {
             List<string> parts = items.Where(i => i.Output == null && i.Problem != null).GroupBy(i => i.Problem)
                 .Select(g => g.Count() + " (" + g.Key + ")").ToList();
-            int partly = items.Count(i => i.Output != null && i.Ground.PartlyOff);
+            int partly = items.Count(i => i.Output != null && (i.Shape == null ? i.Ground.PartlyOff : i.Shape.PartlyOff));
             string text = "";
             if (parts.Count > 0)
                 text = "Not moved, out of " + items.Length + " objects: " + string.Join(", ", parts) + ".  They are empty items in the output.";
