@@ -88,11 +88,11 @@ namespace Heron
                     bbox = new BoundingBox(area.minLon, area.minLat, 0, area.maxLon, area.maxLat, 0);
                 }
 
-                string restquery = URL +
-                  "query?where=&text=&objectIds=&time=&geometry=" + bbox.Min.X + "%2C" + bbox.Min.Y + "%2C" + bbox.Max.X + "%2C" + bbox.Max.Y +
+                ///The query in two parts, because the features that don't fit in one answer are asked for by ID instead of by area
+                string where = "geometry=" + bbox.Min.X + "%2C" + bbox.Min.Y + "%2C" + bbox.Max.X + "%2C" + bbox.Max.Y +
                   "&geometryType=esriGeometryEnvelope&inSR=" + askIn +
-                  "&spatialRel=esriSpatialRelIntersects" +
-                  "&relationParam=&outFields=*" +
+                  "&spatialRel=esriSpatialRelIntersects";
+                string answer = "relationParam=&outFields=*" +
                   "&returnGeometry=true" +
                   "&maxAllowableOffset=" +
                   "&geometryPrecision=" +
@@ -106,6 +106,7 @@ namespace Heron
                   "&gdbVersion=" +
                   "&returnDistinctValues=false" +
                   "&f=json";
+                string restquery = URL + "query?where=&text=&objectIds=&time=&" + where + "&" + answer;
 
                 mapquery.Append(new GH_String(restquery), cpath);
 
@@ -113,21 +114,44 @@ namespace Heron
                 {
                     //string result = Heron.Convert.HttpToJson(restquery);
 
-                    ///GDAL reads the service itself, because it also asks for the next page of a large layer.  Without a limit it would wait
-                    ///forever for a service that has gone quiet.  "using" keeps the limit until the end of this block
+                    ///Heron downloads the features itself, so that it can check that each one came exactly once (issue #100).  See Web/RestFeatures.cs
+                    RestFeatures download;
+                    try { download = RestFeatures.Download(URL, where, answer, restquery); }
+                    catch (System.Net.Http.HttpRequestException e)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  " + e.Message);
+                        continue;
+                    }
+                    catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
+                    {
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  This isn't a complete web address: " + WebErrors.HideKeys(URL));
+                        continue;
+                    }
+
+                    if (download.Missing > 0)
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i}: {download.Missing} of the {download.InArea} features didn't come, even after asking again.  " +
+                            "Try again later, or use a smaller boundary.");
+                    else if (download.SentAtOnce > 0)
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Boundary {i}: the service sends {download.SentAtOnce} features at once, so the {download.InArea} features were downloaded in parts, in order of their ID.");
+                    if (download.NoIds)
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i} has more features than the service sends at once, and this layer has no IDs to check them with.  " +
+                            "Some features may be missing or there twice.  Use smaller boundaries to be sure.");
+
+                    ///GDAL reads the features from memory.  Only for a layer without IDs does it ask the service for the next pages itself.  Without a
+                    ///limit it would wait forever for a service that has gone quiet.  "using" keeps the limit until the end of this block
                     const int quietSeconds = 100;
                     using var limit = new GdalTimeLimit(quietSeconds);
+                    using var memory = new GdalMemoryFile(download.NoIds ? "" : download.Json, ".json");
 
                     OSGeo.OGR.DataSource dataSource = null;
                     string gdalSays = "";
-                    var waited = System.Diagnostics.Stopwatch.StartNew();
-                    try { dataSource = OSGeo.OGR.Ogr.Open("ESRIJSON:" + restquery, 0); }
+                    try { dataSource = OSGeo.OGR.Ogr.Open("ESRIJSON:" + (download.NoIds ? restquery : memory.Path), 0); }
                     catch (ApplicationException e) { gdalSays = e.Message; }
 
                     if (dataSource == null)
                     {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  " +
-                            WhyNot(restquery, gdalSays, waited.Elapsed.TotalSeconds >= 29 ? (int)waited.Elapsed.TotalSeconds : 0));
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the service's answer couldn't be read as features.  " +
+                            "Check that the address is that of one layer, and ends in its number.  " + WebErrors.HideKeys(gdalSays));
                         continue;
                     }
 
@@ -346,27 +370,6 @@ namespace Heron
             DA.SetDataTree(3, mapquery);
 
         }
-
-        /// <summary>
-        /// Why GDAL couldn't read the service.  GDAL only says that it failed, so this asks the service once more to see its own answer.
-        /// </summary>
-        /// <param name="waitedSeconds">How long GDAL waited, if it gave up because the service was quiet, or 0.</param>
-        private static string WhyNot(string url, string gdalSays, int waitedSeconds)
-        {
-            ///After a long wait, don't make Rhino wait again.  GDAL names the error number if the service gave up by itself
-            var number = System.Text.RegularExpressions.Regex.Match(gdalSays, @"HTTP error code\s*:\s*(\d+)");
-            if (waitedSeconds > 0 && number.Success) return WebErrors.FromStatus(int.Parse(number.Groups[1].Value), null).Message;
-            if (waitedSeconds > 0) return $"The service didn't answer within {waitedSeconds} seconds.  Try again later, or use a smaller boundary.";
-            try { WebErrors.GetJson(url, 30); }
-            catch (System.Net.Http.HttpRequestException e) { return e.Message; }
-            catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
-            {
-                return "This isn't a complete web address: " + WebErrors.HideKeys(url.Split('?')[0]);
-            }
-            return "The service's answer couldn't be read as features.  Check that the address is that of one layer, and ends in its number.  " + WebErrors.HideKeys(gdalSays);
-        }
-
-
 
         private bool pointsOnly = false;
         public bool PointsOnly
