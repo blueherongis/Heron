@@ -1,4 +1,4 @@
-// Finds the height of the ground under an object, used by Multi Move to Topo.
+// Finds the height of the ground under an object, and drapes lines and areas over it, used by Multi Move to Topo.
 //
 // The idea in one paragraph: a terrain mesh is made of flat triangles, and on a flat triangle the lowest and highest places are
 // always at its border.  So the lowest and highest ground under a building can only be in two kinds of places: at a terrain point
@@ -11,6 +11,7 @@
 // - Counting sort: puts the triangles in order of their grid square.
 // - Line clipping (Cyrus and Beck 1978): cuts a straight edge down to the part that lies over one triangle.
 // - Plane equation: the height of a triangle at any place, from its three corners.
+// - Polygon clipping (Sutherland and Hodgman 1974): cuts a terrain triangle down to the part inside an area, such as a road.
 // - Even-odd rule (crossing number): decides whether a point is inside an outline.  Walk from the point in a straight line
 //   and count how often you cross the outline: an odd number means you started inside.  Holes work without extra code.
 //
@@ -35,7 +36,7 @@ namespace Heron.Topography
         /// <summary>The height of the object's lowest point.</summary>
         public double BaseZ;
 
-        /// <summary>Straight pieces along which to look for the ground.</summary>
+        /// <summary>Straight pieces along which to look for the ground.  A piece without length is a single place.</summary>
         public readonly List<Line> Edges = new List<Line>();
 
         /// <summary>Closed outlines.  A terrain point inside any of them is under the object.</summary>
@@ -117,9 +118,13 @@ namespace Heron.Topography
             bool[] needed = new bool[_nx * _ny];
             foreach (Footprint footprint in footprints)
             {
-                BoundsOf(footprint.Edges, out double x0, out double y0, out double x1, out double y1);
-                for (int row = Row(y0 - _slack); row <= Row(y1 + _slack); row++)
-                    for (int column = Column(x0 - _slack); column <= Column(x1 + _slack); column++) needed[row * _nx + column] = true;
+                foreach (List<Line> region in footprint.Regions)
+                {
+                    BoundsOf(region, out double x0, out double y0, out double x1, out double y1);
+                    MarkNeeded(needed, x0, y0, x1, y1);
+                }
+                foreach (Line e in footprint.Edges)
+                    MarkNeeded(needed, Math.Min(e.FromX, e.ToX), Math.Min(e.FromY, e.ToY), Math.Max(e.FromX, e.ToX), Math.Max(e.FromY, e.ToY));
             }
 
             ///Find the squares each triangle touches.  This looks at every triangle, so the work is shared by several threads,
@@ -146,7 +151,7 @@ namespace Heron.Topography
                         int from = column0, to = column1;
                         ///A long, thin triangle lying diagonally touches few of the squares in the box around it, so for a wide one
                         ///work out how far it reaches in this row
-                        if (to - from > 2) RowReach(a, b, c, row, ref from, ref to);
+                        if (to - from > 2) RowReach(new[] { a, b, c }, row, ref from, ref to);
                         for (int column = from; column <= to; column++)
                             if (needed[row * _nx + column]) list.Add((row * _nx + column, t));
                     }
@@ -211,6 +216,12 @@ namespace Heron.Topography
             corners[i + 3] = b; corners[i + 4] = c; corners[i + 5] = d;
         }
 
+        private void MarkNeeded(bool[] needed, double x0, double y0, double x1, double y1)
+        {
+            for (int row = Row(y0 - _slack); row <= Row(y1 + _slack); row++)
+                for (int column = Column(x0 - _slack); column <= Column(x1 + _slack); column++) needed[row * _nx + column] = true;
+        }
+
         private int Column(double x) => Math.Max(0, Math.Min(_nx - 1, (int)((x - _minX) / _cell)));
         private int Row(double y) => Math.Max(0, Math.Min(_ny - 1, (int)((y - _minY) / _cell)));
 
@@ -218,15 +229,13 @@ namespace Heron.Topography
         private static double Cross(Point3d a, Point3d b, Point3d p) => (b.X - a.X) * (p.Y - a.Y) - (b.Y - a.Y) * (p.X - a.X);
 
         /// <summary>
-        /// Narrows a range of columns to the ones a triangle reaches in one row of the grid.
+        /// Narrows a range of columns to the ones a triangle or other polygon reaches in one row of the grid.
         /// </summary>
-        private void RowReach(Point3d a, Point3d b, Point3d c, int row, ref int from, ref int to)
+        private void RowReach(Point3d[] corners, int row, ref int from, ref int to)
         {
             double low = _minY + row * _cell - _slack, high = _minY + (row + 1) * _cell + _slack;
             double x0 = double.MaxValue, x1 = double.MinValue;
-            Reach(a, b, low, high, ref x0, ref x1);
-            Reach(b, c, low, high, ref x0, ref x1);
-            Reach(c, a, low, high, ref x0, ref x1);
+            for (int i = 0; i < corners.Length; i++) Reach(corners[i], corners[(i + 1) % corners.Length], low, high, ref x0, ref x1);
             if (x0 > x1) return;
             from = Column(x0 - _slack);
             to = Column(x1 + _slack);
@@ -276,8 +285,15 @@ namespace Heron.Topography
         private void AddPointsInside(List<Line> region, HashSet<int> used, ref GroundHeights heights)
         {
             BoundsOf(region, out double x0, out double y0, out double x1, out double y1);
+            List<Line> near = new List<Line>();
             for (int row = Row(y0); row <= Row(y1); row++)
             {
+                ///Whether a point is inside depends only on the edges at its own height on the map.  Leaving out the rest matters for
+                ///large outlines with many edges, such as a park.
+                near.Clear();
+                foreach (Line e in region)
+                    if (Row(Math.Min(e.FromY, e.ToY) - _slack) <= row && Row(Math.Max(e.FromY, e.ToY) + _slack) >= row) near.Add(e);
+
                 ///Squares in one row follow each other in _order, so the whole row is one run of triangles
                 int end = _start[row * _nx + Column(x1) + 1];
                 for (int k = _start[row * _nx + Column(x0)]; k < end; k++)
@@ -286,13 +302,24 @@ namespace Heron.Topography
                     {
                         int i = _corners[3 * _order[k] + corner];
                         Point3d p = _points[i];
-                        if (p.X < x0 || p.X > x1 || p.Y < y0 || p.Y > y1 || !IsInside(region, p.X, p.Y) || !used.Add(i)) continue;
+                        if (p.X < x0 || p.X > x1 || p.Y < y0 || p.Y > y1 || Row(p.Y) != row) continue;   // a point in another row gets its turn there
+                        if (!IsInside(near, p.X, p.Y) || !used.Add(i)) continue;
                         ///In a terrain with layers this point may be underneath, so ask for the top instead
                         if (!_layered) heights.Add(p.Z, 1.0);
                         else if (TryTop(p.X, p.Y, out double z)) heights.Add(z, 1.0);
                     }
                 }
             }
+        }
+
+        /// <summary>
+        /// The part of a straight edge that lies over one terrain triangle.  Places along the edge are given by a number T from 0 (its
+        /// start) to 1 (its end); Z0 and Z1 are the terrain heights at both ends of the piece.
+        /// </summary>
+        private struct Piece
+        {
+            public int Triangle;
+            public double T0, T1, Z0, Z1;
         }
 
         /// <summary>
@@ -306,9 +333,25 @@ namespace Heron.Topography
                 if (TryTop(edge.FromX, edge.FromY, out double z)) heights.Add(z, 0.0); else heights.PartlyOff = true;
                 return;
             }
+            List<Piece> pieces = new List<Piece>();
+            if (!FindPieces(edge, pieces)) heights.PartlyOff = true;
+            foreach (Piece piece in pieces)
+            {
+                ///The weight is the length in grid squares, so in the average a long piece counts for more than a short one
+                double weight = 0.5 * (piece.T1 - piece.T0) * length / _cell;
+                heights.Add(piece.Z0, weight);
+                heights.Add(piece.Z1, weight);
+            }
+        }
 
-            ///Places along the edge are given by a number t from 0 (its start) to 1 (its end).  Go through the grid squares the edge
-            ///crosses, and in each square through the triangles.  Taking one square at a time means no part is counted twice.
+        /// <summary>
+        /// Cuts a straight edge into pieces, one for each terrain triangle it crosses.  True if there is terrain under all of it.
+        /// </summary>
+        private bool FindPieces(Line edge, List<Piece> pieces)
+        {
+            ///Go through the grid squares the edge crosses, and in each square through the triangles.  Taking one square at a time
+            ///means no part is counted twice.
+            double dx = edge.ToX - edge.FromX, dy = edge.ToY - edge.FromY, length = Math.Sqrt(dx * dx + dy * dy);
             double covered = 0.0;
             for (int row = Row(Math.Min(edge.FromY, edge.ToY)); row <= Row(Math.Max(edge.FromY, edge.ToY)); row++)
             {
@@ -324,18 +367,194 @@ namespace Heron.Topography
                     {
                         double t0 = c0, t1 = c1;
                         if (!ClipToTriangle(_order[k], edge, dx, dy, ref t0, ref t1, out double z0, out double z1)) continue;
-                        ///The weight is the length in grid squares, so in the average a long piece counts for more than a short one
-                        double weight = 0.5 * (t1 - t0) * length / _cell;
                         onTerrain += t1 - t0;
-                        if (!_layered || IsTop(edge, dx, dy, t0, t1, z0, z1, 0.01)) heights.Add(z0, weight);
-                        if (!_layered || IsTop(edge, dx, dy, t0, t1, z0, z1, 0.99)) heights.Add(z1, weight);
+                        ///In a terrain with layers, leave out what is hidden underneath
+                        if (_layered && !IsTop(edge, dx, dy, t0, t1, z0, z1, 0.01) && !IsTop(edge, dx, dy, t0, t1, z0, z1, 0.99)) continue;
+                        pieces.Add(new Piece { Triangle = _order[k], T0 = t0, T1 = t1, Z0 = z0, Z1 = z1 });
                     }
                     ///An edge running exactly along the border of two triangles lies on both, so don't count it as more than it is
                     covered += Math.Min(onTerrain, c1 - c0);
                 }
             }
             ///Allow a little more for rounding here, because it adds up over many triangles
-            if ((1.0 - covered) * length > 10.0 * _slack) heights.PartlyOff = true;
+            return (1.0 - covered) * length <= 10.0 * _slack;
+        }
+
+        /// <summary>
+        /// Drapes a line made of straight edges over the terrain.  The result gets a point wherever the line crosses from one triangle
+        /// to the next, so it lies on the terrain everywhere.  Where there is no terrain it runs straight on to where the terrain
+        /// starts again, and partlyOff is true.
+        /// </summary>
+        public List<Point3d> Drape(List<Line> edges, out bool partlyOff)
+        {
+            List<Point3d> draped = new List<Point3d>();
+            List<Piece> pieces = new List<Piece>();
+            partlyOff = false;
+            foreach (Line edge in edges)
+            {
+                double dx = edge.ToX - edge.FromX, dy = edge.ToY - edge.FromY, length = Math.Sqrt(dx * dx + dy * dy);
+                if (length <= _slack) continue;
+                pieces.Clear();
+                if (!FindPieces(edge, pieces)) partlyOff = true;
+                pieces.Sort((p, q) => p.T0.CompareTo(q.T0));
+                double last = double.MinValue;   // how far along this edge the draped line has come
+                int triangle = -1;
+                foreach (Piece piece in pieces)
+                {
+                    if ((piece.T1 - last) * length <= _slack) continue;   // covered already
+                    if (last == double.MinValue || (piece.T0 - last) * length > _slack) AddPoint(draped, edge, dx, dy, piece.T0, piece.Z0);
+                    ///A triangle in two grid squares gives two pieces; leave out the point between them, which is not a real crossing
+                    else if (piece.Triangle == triangle) draped.RemoveAt(draped.Count - 1);
+                    ///Every piece runs a hair past the sides of its triangle, by the same distance on both sides of a crossing.
+                    ///So the middle of the overlap is the exact crossing.
+                    else if (piece.T0 < last)
+                    {
+                        draped.RemoveAt(draped.Count - 1);
+                        double t = 0.5 * (piece.T0 + last);
+                        AddPoint(draped, edge, dx, dy, t, piece.Z0 + (piece.Z1 - piece.Z0) * (t - piece.T0) / (piece.T1 - piece.T0));
+                    }
+                    AddPoint(draped, edge, dx, dy, piece.T1, piece.Z1);
+                    last = piece.T1;
+                    triangle = piece.Triangle;
+                }
+            }
+            return draped;
+        }
+
+        private void AddPoint(List<Point3d> points, Line edge, double dx, double dy, double t, double z)
+        {
+            Point3d p = new Point3d(edge.FromX + t * dx, edge.FromY + t * dy, z);
+            ///The end of one edge is the start of the next, so don't add it again
+            if (points.Count == 0 || points[points.Count - 1].DistanceTo(p) > _slack) points.Add(p);
+        }
+
+        /// <summary>
+        /// Cuts the terrain's own triangles to an area, such as a road or a park.  The area is given as polygons that lie side by side.
+        /// The result is made of pieces of terrain triangles, so it can't rise above the terrain or sink below it anywhere.
+        /// </summary>
+        public void CutTo(Footprint area, List<Point3d> points, List<MeshFace> faces, out bool partlyOff)
+        {
+            ///Neighboring pieces share corners.  Give corners at the same place the same number, so the pieces join up.
+            Dictionary<(long, long, long), int> numbers = new Dictionary<(long, long, long), int>();
+            HashSet<int> seen = new HashSet<int>();
+            List<Point3d> piece = new List<Point3d>(), spare = new List<Point3d>();
+            List<int> corners = new List<int>();
+            double wanted = 0.0, covered = 0.0, around = 0.0;
+
+            foreach (List<Line> region in area.Regions)
+                foreach (Point3d[] polygon in ConvexParts(region))
+                {
+                    wanted += AreaOf(polygon);
+                    double y0 = double.MaxValue, y1 = double.MinValue;
+                    for (int i = 0; i < polygon.Length; i++)
+                    {
+                        y0 = Math.Min(y0, polygon[i].Y); y1 = Math.Max(y1, polygon[i].Y);
+                        around += polygon[i].DistanceTo(polygon[(i + 1) % polygon.Length]);
+                    }
+                    seen.Clear();   // a triangle in several grid squares should be cut only once
+                    for (int row = Row(y0); row <= Row(y1); row++)
+                    {
+                        int from = 0, to = -1;
+                        RowReach(polygon, row, ref from, ref to);
+                        if (to < from) continue;
+                        for (int k = _start[row * _nx + from]; k < _start[row * _nx + to + 1]; k++)
+                        {
+                            int t = _order[k];
+                            if (!seen.Add(t)) continue;
+                            Point3d a = _points[_corners[3 * t]], b = _points[_corners[3 * t + 1]], c = _points[_corners[3 * t + 2]];
+                            double twice = Cross(a, b, c);
+                            if (twice < 0) { Point3d swap = b; b = c; c = swap; twice = -twice; }
+                            if (IsUpright(a, b, c, twice)) continue;
+
+                            ///Sutherland-Hodgman: start with the whole triangle and cut off what lies outside each side of the polygon
+                            piece.Clear();
+                            piece.Add(a); piece.Add(b); piece.Add(c);
+                            for (int i = 0; i < polygon.Length && piece.Count > 0; i++)
+                            {
+                                CutOff(piece, spare, polygon[i], polygon[(i + 1) % polygon.Length]);
+                                List<Point3d> swap = piece; piece = spare; spare = swap;
+                            }
+                            if (piece.Count < 3) continue;
+                            if (_layered && !IsTopPiece(piece)) continue;
+
+                            double size = 0.0;
+                            for (int i = 2; i < piece.Count; i++) size += 0.5 * Cross(piece[0], piece[i - 1], piece[i]);
+                            covered += size;
+
+                            corners.Clear();
+                            foreach (Point3d p in piece)
+                            {
+                                (long, long, long) key = ((long)Math.Round(p.X / _slack), (long)Math.Round(p.Y / _slack), (long)Math.Round(p.Z / _slack));
+                                if (!numbers.TryGetValue(key, out int number)) { numbers[key] = number = points.Count; points.Add(p); }
+                                if (corners.Count == 0 || corners[corners.Count - 1] != number && corners[0] != number) corners.Add(number);
+                            }
+                            ///The piece is flat and has no dents, so it can be split into faces fanning out from its first corner
+                            if (corners.Count == 4) faces.Add(new MeshFace(corners[0], corners[1], corners[2], corners[3]));
+                            else for (int i = 2; i < corners.Count; i++) faces.Add(new MeshFace(corners[0], corners[i - 1], corners[i]));
+                        }
+                    }
+                }
+            partlyOff = wanted - covered > 10.0 * _slack * around;
+        }
+
+        /// <summary>
+        /// Keeps the part of a polygon on the left of the line from a to b.  New corners get the height of the edge they are on.
+        /// </summary>
+        private static void CutOff(List<Point3d> polygon, List<Point3d> result, Point3d a, Point3d b)
+        {
+            result.Clear();
+            Point3d previous = polygon[polygon.Count - 1];
+            double before = Cross(a, b, previous);
+            foreach (Point3d current in polygon)
+            {
+                double now = Cross(a, b, current);
+                if (before > 0 && now < 0 || before < 0 && now > 0) result.Add(previous + before / (before - now) * (current - previous));
+                if (now >= 0) result.Add(current);
+                previous = current;
+                before = now;
+            }
+        }
+
+        private bool IsTopPiece(List<Point3d> piece)
+        {
+            Point3d middle = Point3d.Origin;
+            foreach (Point3d p in piece) middle += p;
+            middle /= piece.Count;
+            return !TryTop(middle.X, middle.Y, out double top) || top - middle.Z <= 100.0 * _slack;
+        }
+
+        /// <summary>
+        /// Gives a mesh face as polygons without dents, running counterclockwise, which the cutting needs.
+        /// </summary>
+        private static IEnumerable<Point3d[]> ConvexParts(List<Line> region)
+        {
+            Point3d[] p = new Point3d[region.Count];
+            for (int i = 0; i < p.Length; i++) p[i] = region[i].From;
+            if (p.Length == 4)
+            {
+                ///Split along each diagonal gives two triangles.  In a quad without dents they turn the same way for both diagonals.
+                bool ac = Cross(p[0], p[1], p[2]) * Cross(p[0], p[2], p[3]) > 0, bd = Cross(p[0], p[1], p[3]) * Cross(p[1], p[2], p[3]) > 0;
+                if (!ac || !bd)
+                {
+                    Point3d[][] halves = ac || !bd ? new[] { new[] { p[0], p[1], p[2] }, new[] { p[0], p[2], p[3] } }
+                                                   : new[] { new[] { p[0], p[1], p[3] }, new[] { p[1], p[2], p[3] } };
+                    foreach (Point3d[] half in halves)
+                    {
+                        if (Cross(half[0], half[1], half[2]) < 0) Array.Reverse(half);
+                        if (AreaOf(half) > 0) yield return half;
+                    }
+                    yield break;
+                }
+            }
+            if (Cross(p[0], p[1], p[2]) < 0) Array.Reverse(p);
+            if (AreaOf(p) > 0) yield return p;   // an upright face has no area seen from above
+        }
+
+        private static double AreaOf(Point3d[] polygon)
+        {
+            double twice = 0.0;
+            for (int i = 2; i < polygon.Length; i++) twice += Cross(polygon[0], polygon[i - 1], polygon[i]);
+            return 0.5 * twice;
         }
 
         /// <summary>
@@ -400,7 +619,7 @@ namespace Heron.Topography
         /// <summary>
         /// The height of the top of the terrain at one place.  False if there is no terrain there.
         /// </summary>
-        private bool TryTop(double x, double y, out double top)
+        public bool TryTop(double x, double y, out double top)
         {
             top = double.MinValue;
             int square = Row(y) * _nx + Column(x);

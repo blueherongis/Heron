@@ -108,6 +108,45 @@ namespace Heron.Topography
             return footprint;
         }
 
+        /// <summary>
+        /// Is this a flat region, such as a park, rather than a building?  It is if it is open and all at one height.
+        /// </summary>
+        public static bool IsFlatRegion(Brep brep, double tolerance)
+        {
+            if (brep.IsSolid) return false;
+            BoundingBox box = brep.GetBoundingBox(false);
+            if (box.Max.Z - box.Min.Z > tolerance) box = brep.GetBoundingBox(true);   // slower, but exact
+            return box.Max.Z - box.Min.Z <= tolerance;
+        }
+
+        /// <summary>
+        /// The area of a mesh seen from above, as one small region for each face.
+        /// </summary>
+        public static Footprint AreaOfMesh(Mesh mesh)
+        {
+            Footprint area = new Footprint();
+            AddFaces(mesh, area, double.MaxValue);
+            area.Edges.Clear();   // only the regions are needed to cut the terrain
+            return area;
+        }
+
+        /// <summary>
+        /// The area of a flat region, with its holes.
+        /// </summary>
+        public static Footprint AreaOfBrep(Brep brep, double tolerance)
+        {
+            ///Simple planes gives as few faces as possible.  Curved outlines are followed to within ten times the model tolerance.
+            Footprint area = new Footprint();
+            using (MeshingParameters settings = new MeshingParameters { SimplePlanes = true, Tolerance = 10.0 * tolerance, JaggedSeams = false })
+                foreach (Mesh part in Mesh.CreateFromBrep(brep, settings) ?? new Mesh[0])
+                {
+                    AddFaces(part, area, double.MaxValue);
+                    part.Dispose();
+                }
+            area.Edges.Clear();
+            return area;
+        }
+
         private static bool IsBaseFace(BrepFace face, HashSet<int> baseEdges, double lowest, double tolerance)
         {
             ///Check the middle first, because it rules out walls straight away
