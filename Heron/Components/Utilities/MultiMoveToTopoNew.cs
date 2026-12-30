@@ -1,0 +1,245 @@
+// The new version of Multi Move to Topo, which will replace the one in MultiMoveToTopo.cs.  While it is being built both are on
+// the Utilities tab with the same name; this one says "New" under the component.
+//
+// Solid objects move straight up or down without changing shape, in three steps:
+// 1. Find the base of every object, then the ground under it.
+// 2. Decide how far each object moves.  Objects in a group add up the ground under all of them and share one move.
+// 3. Copy and move the objects.  The input geometry itself is never changed.
+//
+// Only finding the ground runs on several threads at once.  Finding the bases and copying the objects were measured to be two to
+// three times slower that way, because the threads keep waiting for each other to be given memory.
+//
+// Finding the ground is explained in Topography/TerrainGround.cs and finding an object's base in Topography/FootprintFinder.cs.
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Threading.Tasks;
+using Grasshopper.Kernel;
+using Grasshopper.Kernel.Data;
+using Grasshopper.Kernel.Types;
+using Heron.Topography;
+using Rhino.Geometry;
+
+namespace Heron
+{
+    public class MultiMoveToTopoNew : HeronComponent
+    {
+        public MultiMoveToTopoNew()
+          : base("Multi Move to Topo", "MMoveToTopo",
+              "Move objects straight up or down onto a topography mesh.  Breps, extrusions, boxes, closed meshes and closed SubDs keep " +
+              "their shape and come out as the type they went in.  The ground is checked under the whole base of each object, and it does " +
+              "not matter whether an object starts above or below the topography.  Objects with no topography under them come out as " +
+              "empty items, so the output still lines up with the input.",
+              "Utilities")
+        {
+            Message = "New";
+        }
+
+        public override GH_Exposure Exposure => GH_Exposure.tertiary;
+
+        protected override void RegisterInputParams(GH_InputParamManager pManager)
+        {
+            pManager.AddMeshParameter("Topography Mesh", "topoMesh", "Mesh representing the topography to which to move objects.", GH_ParamAccess.item);
+            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Geometry to move to the topography: Breps, extrusions, boxes, " +
+                "closed meshes and closed SubDs.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Placement", "placement", "Where the base of an object sits when the ground under it is not level.  " +
+                "Lowest (the default) puts it at the lowest ground, so nothing floats, but the uphill side is partly buried.  " +
+                "Highest puts it at the highest ground, so nothing is buried, but the downhill side floats.  Average is in between.",
+                GH_ParamAccess.item, "Lowest");
+            pManager.AddBooleanParameter("Group", "group", "True (the default) moves all objects on a branch by the same amount, so they keep their " +
+                "places relative to each other.  False moves each object on its own.", GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Detailed", "detailed", "For curves, surfaces and open meshes, which this version does not move yet.  " +
+                "It makes no difference to solid objects.", GH_ParamAccess.item, false);
+        }
+
+        protected override void RegisterOutputParams(GH_OutputParamManager pManager)
+        {
+            pManager.AddGeometryParameter("Moved Geometry", "movedGeometry", "Resulting moved feature geometry, in the same order as the input.  " +
+                "Objects that could not be placed are empty items.", GH_ParamAccess.tree);
+        }
+
+        /// <summary>
+        /// What is known about one object while it is being worked on.
+        /// </summary>
+        private sealed class Item
+        {
+            public IGH_GeometricGoo Input;
+            public IGH_GeometricGoo Output;
+            public Footprint Footprint;   // the base, or null if this type can't be moved
+            public double BaseZ;
+            public GroundHeights Ground;
+            public string Problem;        // why it can't be moved, or null
+        }
+
+        protected override void SolveInstance(IGH_DataAccess DA)
+        {
+            GH_Mesh topo = null;
+            string placement = "Lowest";
+            bool grouped = true;
+            if (!DA.GetData(0, ref topo) || topo?.Value == null) return;
+            if (!DA.GetDataTree(1, out GH_Structure<IGH_GeometricGoo> features)) return;
+            DA.GetData(2, ref placement);
+            DA.GetData(3, ref grouped);
+
+            placement = (placement ?? "").Trim().ToLowerInvariant();
+            if (placement != "lowest" && placement != "average" && placement != "highest")
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Placement must be Lowest, Average or Highest.");
+                return;
+            }
+            if (topo.Value.Faces.Count == 0)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The Topography Mesh has no faces.");
+                return;
+            }
+
+            double tolerance = DocumentTolerance();
+            ///Put the objects of all branches in one list, so the threads always have work, even when everything is on one branch.
+            ///Keep the branches as well, for the groups and the output.
+            List<Item[]> branches = features.Branches.Select(b => b.Select(g => new Item { Input = g }).ToArray()).ToList();
+            Item[] items = branches.SelectMany(b => b).ToArray();
+
+            ///Leave one processor free for the screen
+            ParallelOptions threads = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Environment.ProcessorCount - 1) };
+
+            ///Step 1: the base of each object and the ground under it.  An error is kept with its object, so one bad object can't
+            ///stop the rest.
+            foreach (Item item in items)
+            {
+                try
+                {
+                    item.Footprint = FindFootprint(item, tolerance);
+                    if (item.Footprint != null) item.BaseZ = item.Footprint.BaseZ;
+                }
+                catch (Exception) { item.Problem = "could not be read"; }
+            }
+            Item[] solids = items.Where(i => i.Footprint != null).ToArray();
+            TerrainGround terrain = new TerrainGround(topo.Value, solids.Select(i => i.Footprint), tolerance);
+            Parallel.For(0, solids.Length, threads, i => solids[i].Ground = terrain.Under(solids[i].Footprint));
+
+            ///Step 2: the groups.  Every solid in a group gets the ground under the whole group and the lowest base in it.
+            if (grouped)
+            {
+                foreach (Item[] branch in branches)
+                {
+                    Item[] group = branch.Where(i => i.Footprint != null).ToArray();
+                    if (group.Length < 2) continue;
+                    GroundHeights ground = new GroundHeights();
+                    foreach (Item i in group) ground.Add(i.Ground);
+                    double baseZ = group.Min(i => i.BaseZ);
+                    foreach (Item i in group) { i.Ground = ground; i.BaseZ = baseZ; }
+                }
+            }
+
+            ///Step 3: move
+            foreach (Item item in solids)
+            {
+                if (!item.Ground.Found) { item.Problem = "no topography under them"; continue; }
+                double target = placement == "lowest" ? item.Ground.Lowest : placement == "highest" ? item.Ground.Highest : item.Ground.Average;
+                try { item.Output = MovedCopy(item.Input, new Vector3d(0, 0, target - item.BaseZ)); }
+                catch (Exception) { item.Problem = "could not be moved"; }
+            }
+
+            WarnAbout(items);
+
+            GH_Structure<IGH_GeometricGoo> moved = new GH_Structure<IGH_GeometricGoo>();
+            for (int b = 0; b < branches.Count; b++)
+                moved.AppendRange(branches[b].Select(i => i.Output), features.Paths[b]);
+            DA.SetDataTree(0, moved);
+        }
+
+        /// <summary>
+        /// Finds the base of an object, or returns null and says why it can't be moved.
+        /// </summary>
+        private static Footprint FindFootprint(Item item, double tolerance)
+        {
+            Footprint footprint = null;
+            switch (item.Input)
+            {
+                case null:
+                    item.Problem = "empty";
+                    return null;
+                case GH_Brep brep when brep.Value != null:
+                    footprint = FootprintFinder.FromBrep(brep.Value, tolerance);
+                    break;
+                case GH_Extrusion extrusion when extrusion.Value != null:
+                    footprint = FootprintFinder.FromExtrusion(extrusion.Value, tolerance);
+                    break;
+                case GH_Box box when box.Value.IsValid:
+                    using (Brep boxBrep = box.Value.ToBrep()) footprint = FootprintFinder.FromBrep(boxBrep, tolerance);
+                    break;
+                case GH_Mesh mesh when mesh.Value != null && mesh.Value.IsClosed:
+                    footprint = FootprintFinder.FromMesh(mesh.Value, tolerance);
+                    break;
+                case GH_SubD subD when subD.Value != null && subD.Value.IsSolid:
+                    footprint = FootprintFinder.FromSubD(subD.Value, tolerance);
+                    break;
+                case GH_Mesh mesh when mesh.Value != null:
+                    item.Problem = "open meshes, not supported in this version yet";
+                    return null;
+                case GH_SubD subD when subD.Value != null:
+                    item.Problem = "open SubDs, not supported in this version yet";
+                    return null;
+                default:
+                    item.Problem = item.Input.IsValid ? item.Input.TypeName + " objects, not supported in this version yet" : "not valid geometry";
+                    return null;
+            }
+            if (footprint.Edges.Count == 0) { item.Problem = "could not be read"; return null; }
+            return footprint;
+        }
+
+        /// <summary>
+        /// Copies an object and moves the copy.  Moving the input itself would move it again every time Grasshopper recomputes.
+        /// </summary>
+        private static IGH_GeometricGoo MovedCopy(IGH_GeometricGoo input, Vector3d move)
+        {
+            switch (input)
+            {
+                case GH_Brep brep:
+                    Brep b = brep.Value.DuplicateBrep();
+                    b.Translate(move);
+                    return new GH_Brep(b);
+                case GH_Extrusion extrusion:
+                    Extrusion e = (Extrusion)extrusion.Value.Duplicate();
+                    e.Translate(move);
+                    return new GH_Extrusion(e);
+                case GH_Box box:
+                    Box x = box.Value;   // Box is a struct, so this is already a copy
+                    x.Transform(Transform.Translation(move));
+                    return new GH_Box(x);
+                case GH_Mesh mesh:
+                    Mesh m = mesh.Value.DuplicateMesh();
+                    m.Translate(move);
+                    return new GH_Mesh(m);
+                case GH_SubD subD:
+                    SubD s = (SubD)subD.Value.Duplicate();
+                    s.Translate(move);
+                    return new GH_SubD(s);
+                default:
+                    return null;
+            }
+        }
+
+        /// <summary>
+        /// One warning for everything that was left out or only partly on the topography.
+        /// </summary>
+        private void WarnAbout(Item[] items)
+        {
+            List<string> parts = items.Where(i => i.Output == null && i.Problem != null).GroupBy(i => i.Problem)
+                .Select(g => g.Count() + " (" + g.Key + ")").ToList();
+            int partly = items.Count(i => i.Output != null && i.Ground.PartlyOff);
+            string text = "";
+            if (parts.Count > 0)
+                text = "Not moved, out of " + items.Length + " objects: " + string.Join(", ", parts) + ".  They are empty items in the output.";
+            if (partly > 0)
+                text += (text == "" ? "" : "  ") + partly + " of " + items.Length + " objects are partly off the topography, alone or as part of a " +
+                    "group.  They were placed using the ground that is there.";
+            if (text != "") AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, text);
+        }
+
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+
+        public override Guid ComponentGuid => new Guid("51fbafe6-7e75-42c7-8d59-b578f9fbd6d5");
+    }
+}
