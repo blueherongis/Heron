@@ -258,8 +258,7 @@ namespace Heron
             else if (unsure.Count > 0)
                 remark = "Sub-Branches: each branch was moved on its own, because the branches could be whole buildings or the parts of one building.  " +
                     "If they are parts, also connect the building's own branch, " + First(unsure, 1) + ".";
-            else if (paths.Count > 1 && groups.Count == paths.Count)
-                remark = "Sub-Branches is on, but no branch here has sub-branches, so each branch was moved on its own.";
+            ///Without any sub-branches there is nothing to say: Import OSM only makes them for buildings with parts, and many places have none
             return groups.Values;
         }
 

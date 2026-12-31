@@ -11,6 +11,7 @@
 // mesh for each color in a layer is enough.
 //
 // The Color Preview component uses this too, for shapes of any kind, which may lie on a terrain.  There, one area can hide another behind a hill, so the depth of all areas is stored first, a little too low.  Then they are drawn in the same order, but only where they are in front of that.
+// The terrain itself is drawn by another component, at the same height as the areas on it.  So the areas are drawn a little closer to the viewer, see TowardViewer.
 
 using System;
 using System.Collections.Generic;
@@ -48,12 +49,22 @@ namespace Heron.Osm
         public void Clear()
         {
             _flat.Clear(); _solids.Clear(); _lines.Clear(); _curves.Clear(); _points.Clear();
+            Changed();
+        }
+
+        /// <summary>
+        /// Forgets the joined meshes, so that the next drawing joins them again.  Needed whenever a shape is added, not only when all are cleared: Rhino can
+        /// draw at any time, also between clearing and adding.  It would then keep the empty result, and show curves and points but no buildings or parks.
+        /// </summary>
+        private void Changed()
+        {
             _ground = null; _built = null; _edges = null;
         }
 
         /// <summary>Adds all results of a run.</summary>
         public void Add(OsmTrees trees)
         {
+            Changed();
             foreach (var curve in trees.Extents.AllData(true).OfType<GH_Curve>()) Add(curve, OsmColors.Neutral);
             // Every item has its color at the same place in the other tree
             for (int b = 0; b < trees.Geometry.PathCount; b++)
@@ -71,6 +82,7 @@ namespace Heron.Osm
         /// <param name="given">The color to use, or null for the colors stored in the mesh, or gray if there are none.</param>
         public bool AddAny(IGH_GeometricGoo shape, Color? given)
         {
+            Changed();
             if (given != null) given = Color.FromArgb(255, given.Value);
             var color = given ?? OsmColors.Neutral;
             if (shape is GH_Mesh goo) return AddMesh(goo, given);
@@ -166,10 +178,11 @@ namespace Heron.Osm
         {
             Prepare(args.MeshingParameters);
             var display = args.Display;
+            if (OnTerrain) display.PushModelTransform(TowardViewer(args.Viewport));
             if (OnTerrain && !selected)
             {
                 // A little lower than the areas are, because Rhino can't tell which of two things is in front if they are at the same place
-                display.PushModelTransform(Transform.Translation(0, 0, -_lower));
+                display.PushModelTransform(TowardViewer(args.Viewport) * Transform.Translation(0, 0, -_lower));
                 StoreDepth(display);
                 display.PopModelTransform();
             }
@@ -178,7 +191,21 @@ namespace Heron.Osm
             display.PopDepthWriting();
             // The selected look is see-through, so there it doesn't matter
             if (!selected) StoreDepth(display);
+            if (OnTerrain) display.PopModelTransform();
             foreach (var (mesh, material) in _built) display.DrawMeshShaded(mesh, selected ? args.ShadeMaterial_Selected : material);
+        }
+
+        /// <summary>
+        /// Brings the flat areas a thousandth of the way closer to the viewer, along the line from the eye to each point.  They look exactly the same
+        /// from there, but the terrain they lie on doesn't show through in patches any more.  Only the picture changes, not the shapes.
+        /// </summary>
+        private Transform TowardViewer(RhinoViewport viewport)
+        {
+            const double Part = 0.001;
+            if (!viewport.IsParallelProjection) return Transform.Scale(viewport.CameraLocation, 1 - Part);
+            // Without perspective all lines of sight are parallel
+            var back = -viewport.CameraDirection;
+            return back.Unitize() ? Transform.Translation(back * _lower) : Transform.Identity;
         }
 
         /// <summary>Lets Rhino remember how far away the flat areas are, without drawing them.</summary>
