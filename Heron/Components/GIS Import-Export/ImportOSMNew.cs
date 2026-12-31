@@ -29,7 +29,7 @@ namespace Heron
         protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Closed curves around the area to import.  They can have any shape.  Everything that touches the inside, or goes around it, " +
-                "is imported whole.  Curves on the same branch are one boundary, and a curve inside another one is a hole.  Without a boundary, everything in the file is imported.", GH_ParamAccess.tree);
+                "is imported whole, except that a route or another group of separate lines only keeps the lines that touch it.  Curves on the same branch are one boundary, and a curve inside another one is a hole.  Without a boundary, everything in the file is imported.", GH_ParamAccess.tree);
             pManager.AddTextParameter("OSM Data Location", "filePath", "File paths of the OpenStreetMap files (.osm).  Branches of files are matched one to one with branches of Boundary; " +
                 "a single branch of either is used with every branch of the other.  Several files on one branch each get their own sub-branch.  " +
                 "A feature that is in two files comes in twice.", GH_ParamAccess.tree);
@@ -63,6 +63,9 @@ namespace Heron
             pManager.AddGeometryParameter("Buildings", "buildings", "Buildings and building parts as closed solids, on the same branches as Fields.  They are primary feature 6.  The parts of a building are on " +
                 "sub-branches, such as {0;0;6;7;0} and {0;0;6;7;1} for the building on {0;0;6;7}.  The building's own branch then has what fills the gap between the parts, or nothing.  " +
                 "Parts without a building have a branch like a building.  Towers, chimneys and bridge piers with a height are here too, on the branch of their own primary feature.", GH_ParamAccess.tree);
+            // New outputs go at the end too, for the same reason
+            pManager.AddTextParameter("Info", "info", "What was imported from each file, and a list of the features that need a look, such as a roof that could not be built.  " +
+                "Each one has its branch in the other outputs, its OpenStreetMap id and its name.", GH_ParamAccess.tree);
         }
 
         /// <summary>
@@ -112,7 +115,7 @@ namespace Heron
                     string path = files.Branches[fileBranch][i]?.Value;
                     if (path == null || !read.TryGetValue(path, out var file)) continue;   // ReadFiles said why
                     if (!places.TryGetValue(file, out var points)) places.Add(file, points = settings.Place(file.Lon.ToArray(), file.Lat.ToArray()));
-                    ImportFile(file, points, files.DataCount > 1 ? Path.GetFileName(path) + ": " : "", pairPath.AppendElement(i), settings, trees);
+                    ImportFile(file, points, Path.GetFileName(path), files.DataCount > 1 ? Path.GetFileName(path) + ": " : "", pairPath.AppendElement(i), settings, trees);
                 }
             }
 
@@ -121,6 +124,7 @@ namespace Heron
             DA.SetDataTree(2, trees.Values);
             DA.SetDataTree(3, trees.Geometry);
             DA.SetDataTree(4, trees.Buildings);
+            DA.SetDataTree(5, trees.Info);
         }
 
         /// <summary>Reads the filters.  Gives false if none of the primary features to keep exist, because importing everything would be a surprise.</summary>
@@ -180,14 +184,21 @@ namespace Heron
 
         /// <summary>Imports one file with one boundary.</summary>
         /// <param name="places">The model points of the file's points.</param>
+        /// <param name="fileName">The file's name, for Info.</param>
         /// <param name="name">What messages start with, to tell several files apart.</param>
-        private void ImportFile(OsmFile file, Point3d[] places, string name, GH_Path branch, OsmSettings settings, OsmTrees trees)
+        private void ImportFile(OsmFile file, Point3d[] places, string fileName, string name, GH_Path branch, OsmSettings settings, OsmTrees trees)
         {
             int before = trees.Fields.PathCount;
-            string notes = OsmImport.Run(file, places, settings, trees, branch).Text();
-            if (notes != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + notes);
-            // Say why nothing came in, unless one of the warnings above already does
-            if (trees.Fields.PathCount == before && file.Problem == null && (notes == null || settings.Boundary != null))
+            var notes = OsmImport.Run(file, places, settings, trees, branch);
+            int count = trees.Fields.PathCount - before;
+            // Info is on the branch of the file, {input path;file}, with one line per item so that it reads well in a Panel
+            var info = new List<string> { fileName + ": " + count + (count == 1 ? " feature" : " features") + " imported" };
+            if (settings.About != null) info.Add(settings.About);
+            trees.Info.AppendRange(info.Concat(notes.Lines()).Select(line => new GH_String(line)), branch);
+            // Say why nothing came in, unless the file's own warning already does
+            if (count == 0 && file.Problem == null && notes.Any && settings.Boundary == null)
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + "Nothing was imported.  The Info output says why.");
+            else if (count == 0 && file.Problem == null)
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + (file.Features.Count == 0 ? "The file is empty." :
                     settings.Boundary != null ? "Nothing was imported.  Check that the boundary is where the data is, and the primary features and filters." :
                     "Nothing was imported: nothing in the file is one of the primary features to keep and has tags that match the filters."));
@@ -319,7 +330,7 @@ namespace Heron
                         srs = horizontal;
                         toMeters = given.GetLinearUnits();
                         Message = SrsText.Label(given);
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Coordinates are in meters, in " + Message + " from the SRS input." +
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, settings.About = "Coordinates are in meters, in " + Message + " from the SRS input." +
                             (Math.Abs(toMeters - 1) > 1e-9 ? "  That system uses " + given.GetLinearUnitsName() + ", so its coordinates were multiplied by " + toMeters.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + ".  The boundary has to be in meters too." : ""));
                     }
                     else
@@ -329,7 +340,7 @@ namespace Heron
                     }
                 }
             }
-            if (!own) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Coordinates are in meters, in " + name + ", the zone of the " + (anchor.IsValid ? "Earth Anchor Point." : files.Count > 1 ? "first file." : "file."));
+            if (!own) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, settings.About = "Coordinates are in meters, in " + name + ", the zone of the " + (anchor.IsValid ? "Earth Anchor Point." : files.Count > 1 ? "first file." : "file."));
 
             var move = Transform.Scale(Point3d.Origin, toMeters);
             if (anchor.IsValid)

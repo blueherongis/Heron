@@ -25,7 +25,7 @@ namespace Heron.Osm
     internal sealed class OsmTrees
     {
         public readonly GH_Structure<GH_Curve> Extents = new GH_Structure<GH_Curve>();
-        public readonly GH_Structure<GH_String> Fields = new GH_Structure<GH_String>(), Values = new GH_Structure<GH_String>();
+        public readonly GH_Structure<GH_String> Fields = new GH_Structure<GH_String>(), Values = new GH_Structure<GH_String>(), Info = new GH_Structure<GH_String>();
         public readonly GH_Structure<IGH_GeometricGoo> Geometry = new GH_Structure<IGH_GeometricGoo>(), Buildings = new GH_Structure<IGH_GeometricGoo>();
 
         /// <summary>Takes a branch out again, for a feature that failed halfway.</summary>
@@ -43,6 +43,9 @@ namespace Heron.Osm
 
         /// <summary>The smallest angle that matters, in radians.</summary>
         public double AngleTolerance = Math.PI / 180;
+
+        /// <summary>A line for the Info output about the coordinate system, or null.</summary>
+        public string About;
 
         /// <summary>How many model units there are in a meter.</summary>
         public double MetersToModel = 1;
@@ -159,8 +162,11 @@ namespace Heron.Osm
             {
                 // Not expected, but one feature should never stop the others
                 _trees.Remove(branch);
-                Notes.Branches.Remove(feature);
-                foreach (var part in footprint?.Parts ?? new List<OsmFootprint>()) Notes.Branches.Remove(part.Feature);
+                foreach (var gone in (footprint?.Parts ?? new List<OsmFootprint>()).Select(p => p.Feature).Append(feature))
+                {
+                    Notes.Branches.Remove(gone);
+                    Notes.DefaultHeight.Remove(gone);
+                }
                 for (int i = 0; i < footprint?.Parts.Count; i++) _trees.Remove(OsmBranches.Part(branch, i));
                 Notes.Add("skipped because of an error", feature, ex.Message);
             }
@@ -350,8 +356,11 @@ namespace Heron.Osm
                 return true;
             }
             if (shape.IsRegion && shape.Lines.Count > 0) Notes.Add("with an outline that doesn't close, so its lines came in as curves", f);
-            foreach (int p in shape.Points) _trees.Geometry.Append(new GH_Point(_places[p]), path);
-            foreach (var line in shape.Lines) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(Points(line.At))), path);
+            // A group of separate lines, such as a bus route, can go on for many kilometers.  With a boundary, only the lines and stops that touch it are
+            // kept.  Each line stays whole.  Its tags still describe all of the route
+            var boundary = f.Kind == OsmKind.Group && !shape.IsRegion ? _settings.Boundary : null;
+            foreach (int p in shape.Points.Where(p => boundary == null || boundary.Touches(_places[p]))) _trees.Geometry.Append(new GH_Point(_places[p]), path);
+            foreach (var line in shape.Lines.Where(l => boundary == null || boundary.Touches(Points(l.At)))) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(Points(line.At))), path);
             return true;
         }
 
@@ -412,7 +421,8 @@ namespace Heron.Osm
             {
                 // A building without a height of its own is as tall as its tallest part.  6 m would be far too low for a tower
                 if (!heights.IsTagged && !heights.IsUnderground && tallest > heights.From) heights = new OsmHeights { From = heights.From, To = tallest, IsTagged = true };
-                _trees.Buildings.AppendRange(_buildings.Solids(f, building.Pieces, heights), path);
+                // A building that has parts gets a flat top, also with Parts off: its roof tags are most likely about one of the parts
+                _trees.Buildings.AppendRange(building.Parts.Count == 0 ? _buildings.WithRoof(f, building.Pieces, heights) : _buildings.Solids(f, building.Pieces, heights), path);
                 return;
             }
 
@@ -426,12 +436,14 @@ namespace Heron.Osm
                 else _trees.Buildings.AppendRange(_buildings.Solids(f, gap, heights), path);
             }
 
+            var pyramid = _buildings.Pyramid(building, out var pyramidHeights, out var insidePyramid);
             for (int i = 0; i < building.Parts.Count; i++)
             {
                 var part = building.Parts[i];
                 var branch = OsmBranches.Part(path, i);
                 AddFields(part.Feature, branch);
-                _trees.Buildings.AppendRange(PartSolids(part), branch);
+                if (insidePyramid.Contains(part)) Notes.Add("left out because a pyramid roof takes up the same place", part.Feature);
+                else _trees.Buildings.AppendRange(part == pyramid ? _buildings.WithRoof(part.Feature, part.Pieces, pyramidHeights) : PartSolids(part), branch);
                 part.Done = true;
             }
         }
@@ -443,12 +455,6 @@ namespace Heron.Osm
         private const double NarrowGap = 0.2, SameHeight = 0.5;
 
         /// <summary>The solids of a building part, with a roof if it has one that Heron can build.</summary>
-        private List<IGH_GeometricGoo> PartSolids(OsmFootprint part)
-        {
-            var heights = _buildings.Heights(part.Feature);
-            // As before, only parts drawn as a single line get a roof.  Step 4 of the overhaul changes that
-            var roof = part.Feature.Kind == OsmKind.Way && part.Pieces.Count == 1 ? _buildings.WithRoof(part.Feature, part.Pieces[0], heights) : null;
-            return roof != null ? new List<IGH_GeometricGoo> { roof } : _buildings.Solids(part.Feature, part.Pieces, heights);
-        }
+        private List<IGH_GeometricGoo> PartSolids(OsmFootprint part) => _buildings.WithRoof(part.Feature, part.Pieces, _buildings.Heights(part.Feature));
     }
 }
