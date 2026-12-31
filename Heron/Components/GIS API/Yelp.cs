@@ -1,36 +1,40 @@
-﻿using Grasshopper.Kernel;
-using GH_IO.Serialization;
-using Rhino.Geometry;
+﻿// Yelp: searches for businesses. The search runs in the background (see BackgroundJobs.cs), one job for each set of inputs.
+//
+// The results are kept until the inputs or menu choices change, so recomputing the definition doesn't use up the daily limit
+// of Yelp searches. Search Again, in the right-click menu, asks Yelp again.
+
 using System;
-using System.IO;
 using System.Collections.Generic;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Linq;
-using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
-using GrasshopperAsyncComponent;
 using System.Windows.Forms;
-using Newtonsoft;
+using GH_IO.Serialization;
+using Grasshopper.Kernel;
 using Newtonsoft.Json.Linq;
-using GrasshopperAsyncComponent.Yelp;
-
-
 
 namespace Heron
 {
-    public class Yelp : GH_AsyncComponentYelp
+    public class Yelp : HeronComponent
     {
+        /// <summary>What a background search gives back: Yelp's answer, or what went wrong (or both, if only some pages arrived).</summary>
+        private sealed class Answer
+        {
+            public string Json;
+            public string Problem;
+        }
+
+        private readonly BackgroundJobs<Answer> _jobs;
+        private bool _anyError;
+
         /// <summary>
         /// Initializes a new instance of the Yelp class.
         /// </summary>
         public Yelp()
           : base("Yelp", "Yelp",
               "Search business on Yelp.",
-              "Heron", "GIS API")
+              "GIS API")
         {
-            BaseWorker = new YelpWorker(this);
+            _jobs = new BackgroundJobs<Answer>(this);
         }
         public override Grasshopper.Kernel.GH_Exposure Exposure
         {
@@ -76,6 +80,120 @@ namespace Heron
             pManager.AddTextParameter("URL", "Url", "URL queried", GH_ParamAccess.item);
         }
 
+        // ---- Solving ----
+
+        protected override void BeforeSolveInstance()
+        {
+            _anyError = false;
+            _jobs.BeginSolve();
+            base.BeforeSolveInstance();
+        }
+
+        protected override void AfterSolveInstance()
+        {
+            _jobs.EndSolve();
+            // Under the component: progress while searching, then how it ended
+            if (_anyError) Message = "Error";
+            else if (_jobs.Count == 0) Message = "";
+            else Message = _jobs.AllDone ? "Done" : _jobs.ProgressMessage();
+            base.AfterSolveInstance();
+        }
+
+        public override void RemovedFromDocument(GH_Document document)
+        {
+            _jobs.CancelAll();
+            base.RemovedFromDocument(document);
+        }
+
+        protected override void SolveInstance(IGH_DataAccess DA)
+        {
+            string term = "", location = "", apiKey = "";
+            double? lat = null, lon = null;
+            int returns = 0;
+            DA.GetData(0, ref term);
+            DA.GetData(1, ref location);
+            DA.GetData(2, ref lat);
+            DA.GetData(3, ref lon);
+            DA.GetData(4, ref returns);
+            DA.GetData(5, ref apiKey);
+
+            void Fail(string message) { _anyError = true; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, message); }
+
+            string url = @"https://api.yelp.com/v3/businesses/search?";
+            if (!String.IsNullOrEmpty(term)) { url = url + "term=" + term; }
+            if (!String.IsNullOrEmpty(location)) { url = url + "&location=" + location; }
+            // Only send what is set: without an input, lat and lon are null, and "none" isn't one of Yelp's ways to sort
+            if (lat != null && lat != 0.0) { url = url + "&latitude=" + lat; }
+            if (lon != null && lon != 0.0) { url = url + "&longitude=" + lon; }
+            if (!String.IsNullOrEmpty(SortBy) && SortBy != "none") { url = url + "&sort_by=" + SortBy; }
+            int dollars = (Price ?? "").Count(f => f == '$');
+            if (dollars > 0) { url = url + "&price=" + dollars; }
+
+            DA.SetData(1, url);
+
+            if (String.IsNullOrEmpty(location) && (lat == null || lon == null))
+            {
+                Fail("Yelp needs to know where to search.  Add a Location, or both a Latitude and a Longitude.");
+                return;
+            }
+
+            ///Make sure there's an API key
+            if (String.IsNullOrEmpty(apiKey)) { apiKey = HeronHttp.EnvironmentValue("YELPAPIKEY"); }
+            if (String.IsNullOrEmpty(apiKey))
+            {
+                Fail("No Yelp API key is specified.  Please get a valid key from yelp.com, and use it as an input or in the environment variable YELPAPIKEY.");
+                return;
+            }
+
+            // The key of the job has everything that changes the answer in it, so a change to any of it starts a new search
+            string jobKey = String.Join("\n", url, returns, apiKey);
+            bool done = _jobs.Get(jobKey,
+                (cancel, progress) => Search(url, returns, apiKey, progress, cancel),
+                error => new Answer { Problem = error.Message },
+                out Answer answer, out _);
+            if (!done) return; // the component is solved again when the search has finished
+
+            if (answer.Problem != null)
+            {
+                string problem = answer.Problem + "  To try again, right-click the component and choose Search Again.";
+                if (answer.Json == null) Fail(problem);
+                else AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, problem);
+            }
+            if (answer.Json != null) DA.SetData(0, answer.Json);
+        }
+
+        /// <summary>
+        /// Asks Yelp for the businesses, up to 50 at a time, and joins the answers into one.  Runs in the background, so it must not
+        /// touch the component.  Each page counts against the limit of 5,000 searches a day.
+        /// </summary>
+        private static Answer Search(string url, int returns, string apiKey, Action<string> progress, CancellationToken cancel)
+        {
+            var all = new JObject();
+            string problem = null;
+            for (int offset = 0; offset < returns; offset += 50)
+            {
+                cancel.ThrowIfCancellationRequested();
+                progress(offset + " of " + returns);
+                string pageUrl = url + "&limit=" + Math.Min(50, returns - offset) + "&offset=" + offset;
+                try
+                {
+                    all.Merge(WebErrors.GetJson(pageUrl, null, ("Accept", "application/json"), ("Authorization", "Bearer " + apiKey)));
+                }
+                catch (Exception e)
+                {
+                    // Explain hides the API key, in case the message repeats it
+                    string message = WebErrors.Explain(e, 100, apiKey).Message;
+                    if (offset == 0) return new Answer { Problem = message };
+                    ///Keep the results that did arrive
+                    problem = "Only the first " + offset + " results were downloaded.  " + message;
+                    break;
+                }
+            }
+            return new Answer { Json = all.ToString(), Problem = problem };
+        }
+
+        // ---- Right-click menu ----
+
         private bool IsSortBySelected(string sortByString)
         {
             return sortByString.Equals(sortBy);
@@ -91,8 +209,16 @@ namespace Heron
             //base.AppendAdditionalMenuItems(menu);
             Menu_AppendItem(menu, "Cancel", (s, e) =>
             {
-                RequestCancellation();
+                _jobs.CancelAll();
+                Message = "Cancelled";
+                OnDisplayExpired(true);
             });
+            var again = Menu_AppendItem(menu, "Search Again", (s, e) =>
+            {
+                _jobs.CancelAll();
+                ExpireSolution(true);
+            });
+            again.ToolTipText = "Ask Yelp again with the same inputs.  Counts against the daily limit of searches.";
 
             Yelp.Menu_AppendSeparator(menu);
 
@@ -233,154 +359,5 @@ namespace Heron
         {
             get { return new Guid("8a9b856a-0506-4ad6-8cce-d69cb4829529"); }
         }
-    }
-
-    public class YelpWorker : WorkerInstanceYelp
-    {
-        public YelpWorker(GH_Component parent) : base(parent) { }
-
-        ///What went wrong, for SetData to show.  Messages can only be added while the component is being solved
-        string Error { get; set; }
-
-        GH_RuntimeMessageLevel ErrorLevel { get; set; } = GH_RuntimeMessageLevel.Error;
-
-        string Term { get; set; } = string.Empty;
-
-        string Location { get; set; } = string.Empty;
-
-        double? Lat { get; set; }
-
-        double? Lon { get; set; }
-
-        int Returns { get; set; }
-
-        string ApiKey { get; set; } = string.Empty;
-
-        string Json { get; set; } = string.Empty;
-
-        string Url { get; set; } = string.Empty;
-
-        /// <summary>Runs in the background.  Done must always be called at the end, or the component never finishes.</summary>
-        public override void DoWork(Action<string, double> ReportProgress, Action Done)
-        {
-            try { Search(ReportProgress); }
-            catch (Exception e) { Error = WebErrors.Explain(e, 100, ApiKey).Message; }
-            if (!CancellationToken.IsCancellationRequested) Done();
-        }
-
-        private void Search(Action<string, double> ReportProgress)
-        {
-            // Checking for cancellation
-            if (CancellationToken.IsCancellationRequested) { return; }
-
-            int returns = Returns;
-            int offset = 0;
-            int limit = 0;
-
-            string url = @"https://api.yelp.com/v3/businesses/search?";
-            if (!String.IsNullOrEmpty(Term)) { url = url + "term=" + Term; }
-            if (!String.IsNullOrEmpty(Location)) { url = url + "&location=" + Location; }
-            if (Lat!=0.0) { url = url + "&latitude=" + Lat; }
-            if (Lon != 0.0) { url = url + "&longitude=" + Lon; }
-            if (Yelp.SortBy != "" || Yelp.SortBy != "none") { url = url + "&sort_by=" + Yelp.SortBy; }
-            if (Yelp.Price.Count(f => (f == '$')) > 0) { url = url + "&price=" + Yelp.Price.Count(f => (f == '$')).ToString(); }
-
-            Url = url;
-
-            JObject o1 = new JObject();
-
-            ///Expire component if no Location or Lat/Lon inputs
-            if (Location == "" && (Lat == null || Lon == null))
-            {
-                Error = "Yelp needs to know where to search.  Add a Location, or both a Latitude and a Longitude.";
-                return;
-            }
-
-            ///Make sure there's an API key
-            if (ApiKey == "")
-            {
-                string hApiKey = HeronHttp.EnvironmentValue("YELPAPIKEY");
-                if (hApiKey != null)
-                {
-                    ApiKey = hApiKey;
-                    //Parent.AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Using Yelp API key stored in Environment Variable YELPAPIKEY.");
-                }
-                else
-                {
-                    Error = "No Yelp API key is specified.  Please get a valid key from yelp.com, and use it as an input or in the environment variable YELPAPIKEY.";
-                    return;
-                }
-            }
-
-            ///This while loop allows paging offsets for queries as results per query are limited to 50 max
-            ///Note that each time this loop runs counts against the 5,000/day query limit
-            while (returns > 0)
-            {
-                if (CancellationToken.IsCancellationRequested) { return; }
-
-                if (returns > 50) { limit = 50; }
-                else { limit = returns; }
-
-                string limitedUrl = url + "&limit=" + limit + "&offset=" + offset;
-
-                JObject o2;
-                try { o2 = WebErrors.GetJson(limitedUrl, null, ("Accept", "application/json"), ("Authorization", "Bearer " + ApiKey)); }
-                catch (WebServiceException e) when (offset > 0)
-                {
-                    ///Keep the results that did arrive
-                    Error = "Only the first " + offset + " results were downloaded.  " + e.Message;
-                    ErrorLevel = GH_RuntimeMessageLevel.Warning;
-                    break;
-                }
-                ///Combine each json return into one
-                o1.Merge(o2);
-
-                returns = returns - 50;
-                offset = offset + 50;
-
-                ReportProgress(Id, Math.Min(1.0, (double)(Returns - returns) / (double)Returns));
-
-                //Url = limitedUrl;
-            }
-
-            Json = o1.ToString();
-        }
-
-        public override WorkerInstanceYelp Duplicate() => new YelpWorker(Parent);
-
-        public override void GetData(IGH_DataAccess DA, GH_ComponentParamServer Params)
-        {
-            if (CancellationToken.IsCancellationRequested) return;
-
-            string _term = string.Empty;
-            string _location = string.Empty;
-            double? _lat = null;
-            double? _lon = null;
-            int _returns = 0;
-            string _apiKey = string.Empty;
-
-            DA.GetData(0, ref _term);
-            DA.GetData(1, ref _location);
-            DA.GetData(2, ref _lat);
-            DA.GetData(3, ref _lon);
-            DA.GetData(4, ref _returns);
-            DA.GetData(5, ref _apiKey);
-
-            Term = _term;
-            Location = _location;
-            Lat = _lat;
-            Lon = _lon;
-            Returns = _returns;
-            ApiKey = _apiKey;
-        }
-
-        public override void SetData(IGH_DataAccess DA)
-        {
-            if (CancellationToken.IsCancellationRequested) return;
-            if (Error != null) Parent.AddRuntimeMessage(ErrorLevel, Error);
-            if (Json != "") DA.SetData(0, Json); // nothing if the search failed
-            DA.SetData(1, Url);
-        }
-
     }
 }
