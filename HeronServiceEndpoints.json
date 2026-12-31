@@ -95,6 +95,19 @@
 			"description" : "OpenStreetMap API instance. No search term is available and max area is limited to 0.25deg square. Please consider using one of the other sources."
 		}
 	],
+	"OSM Overpass":
+	[
+		{
+			"service" : "Overpass API",
+			"url" : "https://overpass-api.de/api/interpreter",
+			"description" : "Main Overpass server, run by FOSSGIS, the German OpenStreetMap association.  For a small download now and then, not for heavy or commercial use."
+		},
+		{
+			"service" : "Private.coffee",
+			"url" : "https://overpass.private.coffee/api/interpreter",
+			"description" : "Free server run by Private.coffee, for any project, also commercial.  Can be busy."
+		}
+	],
 	"REST Topo":
 	[
 		{
