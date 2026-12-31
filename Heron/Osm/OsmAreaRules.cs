@@ -67,6 +67,27 @@ namespace Heron.Osm
             return isArea && !isLine;
         }
 
+        // Things that stand up like a building, although OpenStreetMap doesn't call them one
+        private static readonly HashSet<string> Structures = new HashSet<string> { "tower", "communications_tower", "water_tower", "chimney", "silo", "storage_tank",
+            "gasometer", "lighthouse", "windmill", "obelisk", "mast", "beacon" };
+
+        /// <summary>
+        /// True if a feature is built as a solid although it isn't tagged as a building, such as a chimney or the pier of a bridge.  It needs a height that
+        /// can be read, and one of these tags:
+        /// - man_made with one of the values above
+        /// - bridge:support, for the piers and pylons of a bridge
+        /// - tower:type, for towers that have no other tag that says so, such as four of Sagrada Familia's
+        /// - historic=tower or historic=monument
+        /// So the deck of a bridge, a pier in the sea and a wall stay flat or a line, also if they have a height.  building=no is never built.
+        /// </summary>
+        public static bool IsStructure(OsmFeature f)
+        {
+            if (f.Tag("building") != null || f.Is("building:part")) return false;
+            if (!OsmText.Length(f.Tag("height"), out double height) || height <= 0) return false;
+            string historic = f.Tag("historic");
+            return Structures.Contains(f.Tag("man_made") ?? "") || f.Is("bridge:support") || f.Is("tower:type") || historic == "tower" || historic == "monument";
+        }
+
         /// <summary>
         /// True if a group describes an area.  Only these two types do.  Others, such as bus routes, sites and the groups that tie a building
         /// to its parts, can also hold lines that go around, but there is nothing between those lines to fill.

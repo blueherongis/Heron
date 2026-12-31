@@ -42,6 +42,9 @@ namespace Heron
                 "Regions are flat and keep their holes.", GH_ParamAccess.item, true);
             pManager.AddBooleanParameter("Clipped", "clipped", "True (the default) imports only what touches or surrounds the boundary.  False imports everything in the file.",
                 GH_ParamAccess.item, true);
+            // New inputs go at the end, so that the wires of saved definitions stay on the right input
+            pManager.AddBooleanParameter("Parts", "parts", "True (the default) builds the parts of a building that has them, such as a tower and its base.  Where the parts leave a gap, " +
+                "a simple shape with the building's own height fills it.  False gives one simple shape for each building, without its parts.", GH_ParamAccess.item, true);
 
             pManager[0].Optional = true;
             pManager[2].Optional = true;
@@ -57,15 +60,17 @@ namespace Heron
             pManager.AddTextParameter("Values", "values", "Values of the fields, in the same order as Fields.", GH_ParamAccess.tree);
             pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Points, lines and areas, on the same branches as Fields.  Areas are flat meshes or Breps.  " +
                 "Lines, including walls and roads that go around, are curves.  The branches of building parts are empty.", GH_ParamAccess.tree);
-            pManager.AddGeometryParameter("Buildings", "buildings", "Buildings and building parts as solids, on the same branches as Fields.  All are primary feature 6.  The parts of a building are on " +
-                "sub-branches, such as {0;0;6;7;0} and {0;0;6;7;1} for the building on {0;0;6;7}.  Parts without a building have a branch like a building.", GH_ParamAccess.tree);
+            pManager.AddGeometryParameter("Buildings", "buildings", "Buildings and building parts as closed solids, on the same branches as Fields.  They are primary feature 6.  The parts of a building are on " +
+                "sub-branches, such as {0;0;6;7;0} and {0;0;6;7;1} for the building on {0;0;6;7}.  The building's own branch then has what fills the gap between the parts, or nothing.  " +
+                "Parts without a building have a branch like a building.  Towers, chimneys and bridge piers with a height are here too, on the branch of their own primary feature.", GH_ParamAccess.tree);
         }
 
         /// <summary>
         /// Fills in the settings that depend on the coordinate system: where a latitude and longitude goes, the units and the tolerance.
         /// Gives false, after saying why on the component, if that isn't possible.
         /// </summary>
-        internal abstract bool SetPlacement(OsmSettings settings);
+        /// <param name="files">All files that could be read, in the order of the input.  There is at least one.</param>
+        internal abstract bool SetPlacement(IGH_DataAccess DA, OsmSettings settings, List<OsmFile> files);
 
         protected override void SolveInstance(IGH_DataAccess DA)
         {
@@ -74,22 +79,25 @@ namespace Heron
             var primary = new List<int>();
             var keys = new List<string>();
             var keyValues = new List<string>();
-            bool mesh = true, clipped = true;
+            bool mesh = true, clipped = true, parts = true;
             DA.GetDataList(2, primary);
             DA.GetDataList(3, keys);
             DA.GetDataList(4, keyValues);
             DA.GetData(5, ref mesh);
             DA.GetData(6, ref clipped);
+            DA.GetData(7, ref parts);
 
             if (!GdalConfiguration.Configure(this)) return;
-            var settings = new OsmSettings { AsMesh = mesh };
-            if (!SetPlacement(settings)) return;
+            // All files are read first, because where Lite puts them depends on where they are
+            var read = ReadFiles(files);
+            var settings = new OsmSettings { AsMesh = mesh, Parts = parts };
+            if (read.Count == 0 || !SetPlacement(DA, settings, read.Values.ToList())) return;
             if (!SetFilters(settings, primary, keys, keyValues)) return;
 
             // Pair the branches of files and boundaries the way Import Vector does: branch 1 with branch 1, branch 2 with branch 2 and so on.
             // A tree with fewer branches repeats its last branch for the rest.  Outputs follow the paths of the tree with more branches
             var trees = new OsmTrees();
-            var read = new Dictionary<string, (OsmFile File, Point3d[] Places)>();
+            var places = new Dictionary<OsmFile, Point3d[]>();   // a file used with several boundaries is only placed once
             int boundaryCount = boundaries?.Branches.Count ?? 0, fileCount = files.Branches.Count;
             for (int pair = 0; pair < Math.Max(boundaryCount, fileCount); pair++)
             {
@@ -100,7 +108,12 @@ namespace Heron
 
                 // Each file gets its number, also if it is the only one, so the branches are always equally long
                 for (int i = 0; i < files.Branches[fileBranch].Count; i++)
-                    ImportFile(files.Branches[fileBranch][i]?.Value, pairPath.AppendElement(i), settings, trees, read, files.DataCount > 1);
+                {
+                    string path = files.Branches[fileBranch][i]?.Value;
+                    if (path == null || !read.TryGetValue(path, out var file)) continue;   // ReadFiles said why
+                    if (!places.TryGetValue(file, out var points)) places.Add(file, points = settings.Place(file.Lon.ToArray(), file.Lat.ToArray()));
+                    ImportFile(file, points, files.DataCount > 1 ? Path.GetFileName(path) + ": " : "", pairPath.AppendElement(i), settings, trees);
+                }
             }
 
             DA.SetDataTree(0, trees.Extents);
@@ -144,38 +157,40 @@ namespace Heron
             return boundary;
         }
 
-        /// <summary>Imports one file with one boundary.  A file that can't be read gives a message, and the others still come in.</summary>
-        /// <param name="read">The files read so far.  A file used with several boundaries is only read and placed once.</param>
-        /// <param name="several">True to put the name of the file in messages.</param>
-        private void ImportFile(string path, GH_Path branch, OsmSettings settings, OsmTrees trees, Dictionary<string, (OsmFile File, Point3d[] Places)> read, bool several)
+        /// <summary>Reads each file once.  A file that can't be read gives a message, and the others still come in.</summary>
+        private Dictionary<string, OsmFile> ReadFiles(GH_Structure<GH_String> files)
         {
-            void Tell(GH_RuntimeMessageLevel level, string text) => AddRuntimeMessage(level, several && !string.IsNullOrEmpty(path) ? Path.GetFileName(path) + ": " + text : text);
-
-            string problem = string.IsNullOrWhiteSpace(path) ? "A file path is empty." : SourceFile.Problem(path) ?? (File.Exists(path) ? null : "There is no file at " + path);
-            if (problem != null) { Tell(GH_RuntimeMessageLevel.Error, problem); return; }
-
-            if (!read.TryGetValue(path, out var source))
+            var read = new Dictionary<string, OsmFile>();
+            foreach (string path in files.AllData(false).Select(p => (p as GH_String)?.Value ?? "").Distinct())
             {
-                try { source.File = OsmFile.Read(path); }
-                catch (Exception ex) when (ex is InvalidOperationException || ex is IOException || ex is UnauthorizedAccessException)
+                string name = files.DataCount > 1 && !string.IsNullOrWhiteSpace(path) ? Path.GetFileName(path) + ": " : "";
+                string problem = string.IsNullOrWhiteSpace(path) ? "A file path is empty." : SourceFile.Problem(path) ?? (File.Exists(path) ? null : "There is no file at " + path);
+                if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, name + problem); continue; }
+                try
                 {
-                    Tell(GH_RuntimeMessageLevel.Error, ex.Message);
-                    return;
+                    var file = OsmFile.Read(path);
+                    read.Add(path, file);
+                    if (file.Problem != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + file.Problem);
+                    if (!string.IsNullOrEmpty(file.Remark)) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + "The server that made this file wrote: " + file.Remark);
                 }
-                source.Places = settings.Place(source.File.Lon.ToArray(), source.File.Lat.ToArray());
-                read.Add(path, source);
-                if (source.File.Problem != null) Tell(GH_RuntimeMessageLevel.Warning, source.File.Problem);
-                if (!string.IsNullOrEmpty(source.File.Remark)) Tell(GH_RuntimeMessageLevel.Warning, "The server that made this file wrote: " + source.File.Remark);
+                catch (Exception ex) when (ex is InvalidOperationException || ex is IOException || ex is UnauthorizedAccessException) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, name + ex.Message); }
             }
+            return read;
+        }
 
+        /// <summary>Imports one file with one boundary.</summary>
+        /// <param name="places">The model points of the file's points.</param>
+        /// <param name="name">What messages start with, to tell several files apart.</param>
+        private void ImportFile(OsmFile file, Point3d[] places, string name, GH_Path branch, OsmSettings settings, OsmTrees trees)
+        {
             int before = trees.Fields.PathCount;
-            string notes = OsmImport.Run(source.File, source.Places, settings, trees, branch).Text();
-            if (notes != null) Tell(GH_RuntimeMessageLevel.Warning, notes);
+            string notes = OsmImport.Run(file, places, settings, trees, branch).Text();
+            if (notes != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + notes);
             // Say why nothing came in, unless one of the warnings above already does
-            if (trees.Fields.PathCount == before && source.File.Problem == null && (notes == null || settings.Boundary != null))
-                Tell(GH_RuntimeMessageLevel.Warning, source.File.Features.Count == 0 ? "The file is empty." :
+            if (trees.Fields.PathCount == before && file.Problem == null && (notes == null || settings.Boundary != null))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, name + (file.Features.Count == 0 ? "The file is empty." :
                     settings.Boundary != null ? "Nothing was imported.  Check that the boundary is where the data is, and the primary features and filters." :
-                    "Nothing was imported: nothing in the file is one of the primary features to keep and has tags that match the filters.");
+                    "Nothing was imported: nothing in the file is one of the primary features to keep and has tags that match the filters."));
         }
 
         /// <summary>
@@ -220,7 +235,7 @@ namespace Heron
         {
         }
 
-        internal override bool SetPlacement(OsmSettings settings)
+        internal override bool SetPlacement(IGH_DataAccess DA, OsmSettings settings, List<OsmFile> files)
         {
             AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
             Transform toModel;
@@ -242,21 +257,101 @@ namespace Heron
         public override Guid ComponentGuid => new Guid("6E1B7C5A-2D0F-4B83-9A64-51C7E0B3F2D8");
     }
 
-    /// <summary>Import OSM Lite: keeps to Web Mercator meters, so it needs no location and no open Rhino file.</summary>
+    /// <summary>
+    /// Import OSM Lite: works in meters in a map system of its own, so it needs no location and no open Rhino file.  It uses nothing from Set SRS or
+    /// Set EAP by itself, because those settings are shared by everything that runs in the same Rhino.
+    /// </summary>
     public class ImportOSMLiteNew : ImportOsmBase
     {
         public ImportOSMLiteNew()
           : base("Import OSM Lite New", "IOL",
-              "A lite version of Import OSM that also runs without an open Rhino file, such as in Rhino Compute.  Everything is in meters in Web Mercator (EPSG:3857), " +
-              "and the boundary has to be too.  Set EAP and Set SRS are not used.")
+              "A lite version of Import OSM that also runs without an open Rhino file, such as in Rhino Compute.  Everything is in meters, in the UTM zone the data is in, " +
+              "and the boundary has to be too.  Set EAP and the units of the Rhino file are not used.")
         {
         }
 
-        internal override bool SetPlacement(OsmSettings settings)
+        protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
-            settings.Place = (lon, lat) => ToPoints(lon, lat, "EPSG:3857", Transform.Identity);
-            Message = "EPSG:3857";
+            base.RegisterInputParams(pManager);
+            int anchor = pManager.AddPointParameter("Earth Anchor Point", "eap", "Optional point with the longitude as X and the latitude as Y, in degrees, such as {-122.4058, 37.8024}.  This place goes to 0,0, " +
+                "and its UTM zone is used.  Draw the boundary around 0,0 then.  Without it, the results are at their UTM coordinates, often millions of meters from 0,0.", GH_ParamAccess.item);
+            int srs = pManager.AddTextParameter("SRS", "SRS", "Optional coordinate system to use instead of UTM: a code such as EPSG:26910, or the WKT output of Set SRS.  " +
+                "The results are always in meters, also if the coordinate system is in feet.", GH_ParamAccess.item);
+            pManager[anchor].Optional = true;
+            pManager[srs].Optional = true;
+        }
+
+        internal override bool SetPlacement(IGH_DataAccess DA, OsmSettings settings, List<OsmFile> files)
+        {
+            // Without an anchor point, the first file with points in it decides the zone.  All files use the same one, so they fit together
+            var middles = files.Select(MiddleOf).Where(p => p.IsValid).ToList();
+            Point3d anchor = Point3d.Unset;
+            if (DA.GetData(8, ref anchor))
+            {
+                if (!anchor.IsValid || Math.Abs(anchor.X) > 180 || Math.Abs(anchor.Y) > 90)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Earth Anchor Point needs the longitude as X, from -180 to 180, and the latitude as Y, from -90 to 90." +
+                        (Math.Abs(anchor.X) <= 90 && Math.Abs(anchor.Y) <= 180 ? "  Are the two switched?" : ""));
+                    return false;
+                }
+            }
+            else if (middles.Count == 0) return true;   // nothing to place, and the user was told why
+
+            var center = anchor.IsValid ? anchor : middles[0];
+            int zone = Utm.Zone(center.X, center.Y);
+            string srs = "EPSG:" + Utm.Epsg(zone, center.Y), name = "UTM zone " + zone + (center.Y < 0 ? "S" : "N") + " (" + srs + ")";
+            double toMeters = 1;
+            Message = "UTM " + zone + (center.Y < 0 ? "S" : "N");
+
+            string text = null;
+            bool own = DA.GetData(9, ref text) && !string.IsNullOrWhiteSpace(text);
+            if (own)
+            {
+                // Set SRS text can end with a vertical datum, such as +NAVD88.  Everything here is on the ground, so only the first half counts
+                HeronSRS.Split(text, out string horizontal, out _);
+                using (var given = new OSGeo.OSR.SpatialReference(""))
+                {
+                    bool isRead = false;
+                    try { isRead = given.SetFromUserInput(horizontal) == 0; } catch (ApplicationException) { /* told below */ }
+                    if (!isRead) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "SRS is not a coordinate system that can be read.  Use a code such as EPSG:26910, or the WKT output of Set SRS."); return false; }
+                    if (given.IsProjected() == 1)
+                    {
+                        srs = horizontal;
+                        toMeters = given.GetLinearUnits();
+                        Message = SrsText.Label(given);
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Coordinates are in meters, in " + Message + " from the SRS input." +
+                            (Math.Abs(toMeters - 1) > 1e-9 ? "  That system uses " + given.GetLinearUnitsName() + ", so its coordinates were multiplied by " + toMeters.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + ".  The boundary has to be in meters too." : ""));
+                    }
+                    else
+                    {
+                        own = false;
+                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "The SRS " + SrsText.Label(given) + " is not used, because it is in degrees and buildings need meters.  " + name + " was used instead.");
+                    }
+                }
+            }
+            if (!own) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Coordinates are in meters, in " + name + ", the zone of the " + (anchor.IsValid ? "Earth Anchor Point." : files.Count > 1 ? "first file." : "file."));
+
+            var move = Transform.Scale(Point3d.Origin, toMeters);
+            if (anchor.IsValid)
+            {
+                var origin = ToPoints(new[] { anchor.X }, new[] { anchor.Y }, srs, Transform.Identity)[0];
+                if (!origin.IsValid) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Earth Anchor Point is outside the area that " + Message + " can be used for."); return false; }
+                move *= Transform.Translation(-origin.X, -origin.Y, 0);
+            }
+            settings.Place = (lon, lat) => ToPoints(lon, lat, srs, move);
+
+            // UTM stretches lengths by about 1% at 10 degrees from the middle of its zone, and more beyond that
+            if (!own && middles.Any(p => Math.Abs(Utm.FromMiddle(p.X, zone)) > 10))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Some of the data is far away from " + name + ", so its size and shape are off there." + (anchor.IsValid ? "  Check the Earth Anchor Point: the longitude is X and the latitude is Y." : ""));
             return true;
+        }
+
+        /// <summary>The middle of a file as a longitude and latitude: of the area it says it covers, or else of its points.</summary>
+        private static Point3d MiddleOf(OsmFile file)
+        {
+            if (file.Lon.Count == 0) return Point3d.Unset;
+            var b = file.Bounds ?? new[] { file.Lon.Min(), file.Lat.Min(), file.Lon.Max(), file.Lat.Max() };
+            return new Point3d((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, 0);
         }
 
         public override Guid ComponentGuid => new Guid("C94D2E17-83AF-4F6B-B1D5-7A20E6F8439C");

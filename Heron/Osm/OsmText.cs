@@ -3,6 +3,9 @@
 //
 // OpenStreetMap always writes a point in decimal numbers.  A computer set to German or French reads 12.5 as 125 unless told
 // otherwise, so numbers are always read with InvariantCulture: the same way on every computer.
+//
+// Some people type a comma instead: 12,5 is read as 12.5.  With three digits after it, as in 1,200, the comma could also separate the
+// thousands.  Then nothing is guessed, and the tag counts as one that can't be read.
 
 using System;
 using System.Globalization;
@@ -12,8 +15,8 @@ namespace Heron.Osm
 {
     internal static class OsmText
     {
-        // A number, an optional unit, and optional inches: 12 | 12.5m | 12.5 m | 40 ft | 40' | 41'6" | 41' 6.5"
-        private static readonly Regex LengthText = new Regex(@"^(\d+(?:\.\d+)?|\.\d+)\s*(m|meters?|metres?|ft|feet|foot|')?\s*(?:(\d+(?:\.\d+)?)\s*(?:""|''|in|inch|inches))?$",
+        // A number, an optional unit, and optional inches: 12 | 12.5m | 12,5 m | 40 ft | 40' | 41'6" | 41' 6.5"
+        private static readonly Regex LengthText = new Regex(@"^(\d+(?:\.\d+|,\d{1,2})?|\.\d+)\s*(m|meters?|metres?|ft|feet|foot|')?\s*(?:(\d+(?:\.\d+)?)\s*(?:""|''|in|inch|inches))?$",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         // The 16 directions of a compass, clockwise from north, 22.5 degrees apart
@@ -30,7 +33,7 @@ namespace Heron.Osm
             if (text == null) return false;
             // Curly quotes and the real signs for feet and inches count as ' and "
             var match = LengthText.Match(text.Trim().Replace('’', '\'').Replace('′', '\'').Replace('”', '"').Replace('″', '"'));
-            if (!match.Success || !Number(match.Groups[1].Value, out double number)) return false;
+            if (!match.Success || !Number(match.Groups[1].Value.Replace(',', '.'), out double number)) return false;
             string unit = match.Groups[2].Value.ToLowerInvariant();
             bool feet = unit == "'" || unit.StartsWith("f");
             bool hasInches = match.Groups[3].Success;
@@ -39,6 +42,15 @@ namespace Heron.Osm
             if (hasInches) Number(match.Groups[3].Value, out inches);
             meters = feet ? number * 0.3048 + inches * 0.0254 : number;
             return true;
+        }
+
+        private static readonly Regex CountText = new Regex(@"^\d+(?:\.\d+|,\d{1,2})?$", RegexOptions.CultureInvariant);
+
+        /// <summary>Reads a number of floors, such as 3 or 2.5.  False if the text isn't one.</summary>
+        public static bool Count(string text, out double number)
+        {
+            number = 0;
+            return text != null && CountText.IsMatch(text.Trim()) && Number(text.Trim().Replace(',', '.'), out number);
         }
 
         /// <summary>Reads a direction in degrees clockwise from north, given as a number or as a compass direction such as NW.</summary>

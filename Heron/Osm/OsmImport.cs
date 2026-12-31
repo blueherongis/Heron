@@ -5,10 +5,11 @@
 // those of the buildings and their parts.  OsmPrimaryFeatures.cs explains the numbers of the branches.
 //
 // Import does the work in this order:
-// 1. Find the features to import: those with tags, of the primary features to keep, that pass the filters.
-// 2. Collect the lines of each, and leave out those that don't touch the boundary.
-// 3. Make points, curves, regions and buildings.
-// 4. Put building parts on a branch under their building.
+// 1. Find all buildings and building parts in the file, and which parts belong to which building (see OsmParts.cs).
+// 2. Find the features to import: those with tags, of the primary features to keep, that pass the filters.
+// 3. Collect the lines of each, and leave out those that don't touch the boundary.
+// 4. Make points, curves, regions and buildings.  The parts of a building come along with it, on branches under its own.
+// 5. Add the parts that have no building.
 // A feature that can't be made is noted and passed over, and the rest goes on.
 
 using System;
@@ -52,6 +53,9 @@ namespace Heron.Osm
         /// <summary>True for meshes, false for Breps.</summary>
         public bool AsMesh = true;
 
+        /// <summary>True to build the parts of a building, false for one simple shape for each building.</summary>
+        public bool Parts = true;
+
         /// <summary>Only features that touch this are imported.  Null for everything.</summary>
         public OsmBoundary Boundary;
 
@@ -79,29 +83,30 @@ namespace Heron.Osm
         {
             public List<int> At;
             public string Role;
-            public bool IsClosed => At[0] == At[At.Count - 1];
         }
 
-        /// <summary>A building's outline, to look for its parts.</summary>
-        private sealed class Outline
+        /// <summary>The lines and points a way or group is made of.</summary>
+        private sealed class Shape
         {
-            public List<Point3d> Points;
-            public BoundingBox Box;
-            public GH_Path Path;
-            public int Parts;
+            public List<Line> Lines = new List<Line>();
+            public List<int> Points = new List<int>();
+
+            /// <summary>True if the lines go around an area, false if they are just lines.</summary>
+            public bool IsRegion;
+
+            /// <summary>For a region: its outlines and holes.  Null if the lines don't close.</summary>
+            public List<OsmPiece> Pieces;
+
+            /// <summary>False if a part of a group is missing from the file.</summary>
+            public bool IsComplete = true;
+
+            /// <summary>Why nothing can be drawn at all, or null.</summary>
+            public string Problem;
         }
 
-        /// <summary>A building part, to be put under its building.</summary>
-        private sealed class Part
-        {
-            public OsmFeature Feature;
-            public List<IGH_GeometricGoo> Shapes;
-            public Point3d Inside;   // a point inside the part, to find its building with
-            public bool Touches;
-        }
-
-        private readonly List<Outline> _outlines = new List<Outline>();
-        private readonly List<Part> _parts = new List<Part>();
+        // The buildings and building parts of the whole file that have an area
+        private readonly Dictionary<OsmFeature, OsmFootprint> _footprints = new Dictionary<OsmFeature, OsmFootprint>();
+        private readonly Dictionary<OsmFeature, Shape> _shapes = new Dictionary<OsmFeature, Shape>();   // their lines, so they are made only once
 
         private OsmImport(OsmFile file, Point3d[] places, OsmSettings settings, OsmTrees trees, GH_Path path)
         {
@@ -121,28 +126,44 @@ namespace Heron.Osm
         {
             var import = new OsmImport(file, places, settings, trees, path);
             import.FindExtents(path);
+            import.FindBuildings();
             foreach (var feature in file.Features)
             {
                 if (feature.Tags.Count == 0) continue;
-                // The primary feature comes first, from the feature's own tags.  Filters only decide what comes out: the points and members that a
-                // feature is made of are looked up in the whole file, so they are found even if they would be filtered out themselves
-                int c = OsmPrimaryFeatures.Of(feature);
-                if (!import.Passes(feature, c)) continue;
-                var branch = import._branches.Next(c);
-                try
-                {
-                    bool added = feature.Kind == OsmKind.Point ? import.AddPoint(feature, branch) : feature.Kind == OsmKind.Way ? import.AddWay(feature, branch) : import.AddGroup(feature, branch);
-                    if (added) import._branches.Use(c);
-                }
-                catch (Exception ex) when (!(ex is OutOfMemoryException))
-                {
-                    // Not expected, but one feature should never stop the others
-                    trees.Remove(branch);
-                    import.Notes.Add("skipped because of an error", feature, ex.Message);
-                }
+                // A building part comes along with its building, and those without one come last
+                if (import._footprints.TryGetValue(feature, out var footprint) && (footprint.Building != null || !feature.Is("building"))) continue;
+                import.Import(feature, footprint);
             }
-            import.PlaceParts();
+            foreach (var part in import._footprints.Values)
+            {
+                // Still here: parts without a building, and those of a building that wasn't imported.  With Parts off, a building stands for its parts
+                if (part.Done || part.Building == null && part.Feature.Is("building") || part.Building != null && !settings.Parts) continue;
+                import.Import(part.Feature, part);
+            }
             return import.Notes;
+        }
+
+        /// <summary>Imports a feature if it passes the filters and touches the boundary.</summary>
+        private void Import(OsmFeature feature, OsmFootprint footprint)
+        {
+            // The primary feature comes first, from the feature's own tags.  Filters only decide what comes out: the points and members that a
+            // feature is made of are looked up in the whole file, so they are found even if they would be filtered out themselves
+            int c = OsmPrimaryFeatures.Of(feature);
+            if (!Passes(feature, c)) return;
+            var branch = _branches.Next(c);
+            try
+            {
+                if (feature.Kind == OsmKind.Point ? AddPoint(feature, branch) : AddShape(feature, footprint, branch)) _branches.Use(c);
+            }
+            catch (Exception ex) when (!(ex is OutOfMemoryException))
+            {
+                // Not expected, but one feature should never stop the others
+                _trees.Remove(branch);
+                Notes.Branches.Remove(feature);
+                foreach (var part in footprint?.Parts ?? new List<OsmFootprint>()) Notes.Branches.Remove(part.Feature);
+                for (int i = 0; i < footprint?.Parts.Count; i++) _trees.Remove(OsmBranches.Part(branch, i));
+                Notes.Add("skipped because of an error", feature, ex.Message);
+            }
         }
 
         /// <summary>True if a feature is one of the primary features to keep and passes the filters.</summary>
@@ -167,6 +188,7 @@ namespace Heron.Osm
         /// </summary>
         private void AddFields(OsmFeature f, GH_Path path)
         {
+            Notes.Branches[f] = path;
             _trees.Fields.Append(new GH_String("osm id"), path);
             _trees.Values.Append(new GH_String(f.Id.ToString(System.Globalization.CultureInfo.InvariantCulture)), path);
             _trees.Fields.Append(new GH_String("osm type"), path);
@@ -190,7 +212,7 @@ namespace Heron.Osm
 
         private bool IsPlaced(OsmFeature point) => point != null && point.Place >= 0 && _places[point.Place].IsValid;
 
-        // ---------- Ways ----------
+        // ---------- Ways and groups ----------
 
         /// <summary>
         /// The points of a way, or null if one of them is missing.  A point given twice in a row is only used once.
@@ -216,119 +238,26 @@ namespace Heron.Osm
             return at.Take(at.Count - 1).Select(i => new Point3d(_places[i].X, _places[i].Y, z)).ToList();
         }
 
-        private bool AddWay(OsmFeature f, GH_Path path)
+        /// <summary>Collects the lines and points of a way or group, and decides if they are lines or go around an area.</summary>
+        private Shape ShapeOf(OsmFeature f)
         {
-            bool building = f.Is("building"), part = f.Is("building:part");
+            if (_shapes.TryGetValue(f, out var shape)) return shape;
+            shape = new Shape();
+            if (f.Kind == OsmKind.Group)
+            {
+                shape.IsRegion = OsmAreaRules.IsRegion(f);
+                shape.IsComplete = Collect(f, shape.Lines, shape.Points, new HashSet<long>(), shape.IsRegion);
+                return shape;
+            }
             var at = PointsOf(f);
-            if (at == null) { Notes.Add("skipped because a point is missing from the file", f); return false; }
-            if (at.Count < 2) { Notes.Add("skipped because it has only one point", f); return false; }
-
-            bool isArea = at[0] == at[at.Count - 1] && OsmAreaRules.IsArea(f);
-            // Whether a part is wanted also depends on its building, so that is decided in PlaceParts
-            bool touches = _settings.Boundary == null || _settings.Boundary.Touches(Points(at));
-            if (!touches && !(isArea && part)) return false;
-
-            if (!isArea)
+            if (at == null) shape.Problem = "skipped because a point is missing from the file";
+            else if (at.Count < 2) shape.Problem = "skipped because it has only one point";
+            else
             {
-                AddFields(f, path);
-                _trees.Geometry.Append(CurveOf(at), path);
-                return true;
+                shape.Lines.Add(new Line { At = at, Role = "outer" });
+                shape.IsRegion = at[0] == at[at.Count - 1] && (OsmAreaRules.IsArea(f) || OsmAreaRules.IsStructure(f));
             }
-
-            var outline = Corners(at);
-            var pieces = OsmRegion.Make(new List<OsmRing> { new OsmRing { Points = outline, Role = "outer" } }, _settings.Tolerance);
-            if (pieces.Count == 0) { Notes.Add("skipped because the outline has no area", f); return false; }
-
-            var solids = building || part ? _buildings.Solids(f, pieces) : null;
-            if (part)
-            {
-                var roof = pieces.Count == 1 ? _buildings.WithRoof(f, pieces[0]) : null;
-                _parts.Add(new Part { Feature = f, Shapes = roof != null ? new List<IGH_GeometricGoo> { roof } : solids, Inside = OsmRegion.PointInside(outline), Touches = touches });
-                // An outline can be tagged as a building and as one of its own parts.  It then keeps its branch as a building
-                if (!building || !touches) return false;
-            }
-            AddFields(f, path);
-            AddRegion(f, pieces, path);
-            if (building)
-            {
-                _trees.Buildings.AppendRange(solids, path);
-                _outlines.Add(new Outline { Points = outline, Box = OsmFlat.Box(outline), Path = path });
-            }
-            return true;
-        }
-
-        private GH_Curve CurveOf(IEnumerable<int> at) => new GH_Curve(new PolylineCurve(Points(at)));
-
-        /// <summary>Adds the flat shape of each piece: a mesh or a Brep.  A piece that can't be made comes out as its outlines.</summary>
-        private void AddRegion(OsmFeature f, List<OsmPiece> pieces, GH_Path path)
-        {
-            foreach (var piece in pieces)
-            {
-                if (_settings.AsMesh)
-                {
-                    var mesh = OsmRegion.ToMesh(piece);
-                    if (mesh != null) { _trees.Geometry.Append(new GH_Mesh(mesh), path); continue; }
-                }
-                else
-                {
-                    var brep = OsmRegion.ToBrep(piece, _settings.Tolerance);
-                    if (brep != null) { _trees.Geometry.Append(new GH_Brep(brep), path); continue; }
-                }
-                Notes.Add("that could not be filled, so the outlines came in as curves", f);
-                foreach (var ring in new[] { piece.Outline }.Concat(piece.Holes)) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(ring.Append(ring[0]))), path);
-            }
-        }
-
-        // ---------- Groups ----------
-
-        private bool AddGroup(OsmFeature f, GH_Path path)
-        {
-            bool region = OsmAreaRules.IsRegion(f);
-            var lines = new List<Line>();
-            var points = new List<int>();
-            bool complete = Collect(f, lines, points, new HashSet<long>(), region);
-
-            if (_settings.Boundary != null && !Touches(lines, points, region)) return false;
-
-            if (region && lines.Count > 0)
-            {
-                var leftOver = new List<List<int>>();
-                var rings = new List<OsmRing>();
-                // Outlines and holes are joined separately, so that a hole along the edge doesn't get mixed up with it
-                foreach (var role in lines.GroupBy(l => l.Role == "outer" || l.Role == "inner" ? l.Role : ""))
-                    rings.AddRange(OsmRegion.Rings(role.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = role.Key }));
-                // Roles aren't always right.  If lines are left over, try all of them together and let their position decide
-                if (leftOver.Count > 0)
-                {
-                    leftOver.Clear();
-                    rings = OsmRegion.Rings(lines.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = "" }).ToList();
-                }
-                rings.RemoveAll(r => r.Points.Count < 3);
-                var pieces = rings.Count > 0 ? OsmRegion.Make(rings, _settings.Tolerance) : new List<OsmPiece>();
-
-                if (leftOver.Count == 0 && pieces.Count == 0) { Notes.Add("skipped because the outline has no area", f); return false; }
-                AddFields(f, path);
-                if (leftOver.Count == 0)
-                {
-                    if (!complete) Notes.Add("with outlines missing from the file, so holes or pieces may be missing", f);
-                    AddRegion(f, pieces, path);
-                    if (f.Is("building") || f.Is("building:part")) _trees.Buildings.AppendRange(_buildings.Solids(f, pieces), path);
-                    return true;
-                }
-                Notes.Add("with an outline that doesn't close, so its lines came in as curves", f);
-            }
-            else if (lines.Count == 0 && points.Count == 0)
-            {
-                // Kept, because the tags can still be useful: a list of bus routes, for example
-                if (_settings.Boundary != null) return false;
-                AddFields(f, path);
-                return true;
-            }
-            else AddFields(f, path);
-
-            foreach (int p in points) _trees.Geometry.Append(new GH_Point(_places[p]), path);
-            foreach (var line in lines) _trees.Geometry.Append(CurveOf(line.At), path);
-            return true;
+            return shape;
         }
 
         /// <summary>
@@ -362,48 +291,164 @@ namespace Heron.Osm
             return complete;
         }
 
-        /// <summary>True if any part of a group touches the boundary, or an outline made of several lines goes around it.</summary>
-        private bool Touches(List<Line> lines, List<int> points, bool region)
+        /// <summary>Makes the outlines and holes of a region from its lines.</summary>
+        private void FindPieces(Shape shape)
         {
-            var boundary = _settings.Boundary;
-            if (points.Any(p => boundary.Touches(_places[p])) || lines.Any(l => boundary.Touches(Points(l.At)))) return true;
-            return region && OsmRegion.Rings(lines.Select(l => l.At), new List<List<int>>()).Any(r => boundary.Touches(Points(r)));
+            if (shape.Pieces != null || shape.Problem != null || !shape.IsRegion || shape.Lines.Count == 0) return;
+            var leftOver = new List<List<int>>();
+            var rings = new List<OsmRing>();
+            // Outlines and holes are joined separately, so that a hole along the edge doesn't get mixed up with it
+            foreach (var role in shape.Lines.GroupBy(l => l.Role == "outer" || l.Role == "inner" ? l.Role : ""))
+                rings.AddRange(OsmRegion.Rings(role.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = role.Key }));
+            // Roles aren't always right.  If lines are left over, try all of them together and let their position decide
+            if (leftOver.Count > 0)
+            {
+                leftOver.Clear();
+                rings = OsmRegion.Rings(shape.Lines.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = "" }).ToList();
+            }
+            if (leftOver.Count > 0) return;
+            rings.RemoveAll(r => r.Points.Count < 3);
+            var pieces = rings.Count > 0 ? OsmRegion.Make(rings, _settings.Tolerance) : new List<OsmPiece>();
+            if (pieces.Count > 0) shape.Pieces = pieces; else shape.Problem = "skipped because the outline has no area";
         }
 
-        // ---------- Building parts ----------
+        /// <summary>True if any part of a feature touches the boundary, or an outline made of several lines goes around it.</summary>
+        private bool Touches(Shape shape)
+        {
+            var boundary = _settings.Boundary;
+            if (boundary == null) return true;
+            if (shape.Points.Any(p => boundary.Touches(_places[p])) || shape.Lines.Any(l => boundary.Touches(Points(l.At)))) return true;
+            return shape.IsRegion && shape.Lines.Count > 1 && OsmRegion.Rings(shape.Lines.Select(l => l.At), new List<List<int>>()).Any(r => boundary.Touches(Points(r)));
+        }
+
+        private bool AddShape(OsmFeature f, OsmFootprint footprint, GH_Path path)
+        {
+            var shape = ShapeOf(f);
+            if (shape.Problem == null)
+            {
+                if (!Touches(shape)) return false;
+                FindPieces(shape);
+            }
+            if (shape.Problem != null) { Notes.Add(shape.Problem, f); return false; }
+
+            // A group without anything to draw is kept, because the tags can still be useful: a list of bus routes, for example
+            if (shape.Lines.Count == 0 && shape.Points.Count == 0 && _settings.Boundary != null) return false;
+            AddFields(f, path);
+
+            if (shape.Pieces != null)
+            {
+                if (!shape.IsComplete) Notes.Add("with outlines missing from the file, so holes or pieces may be missing", f);
+                if (footprint != null && footprint.Feature.Is("building:part") && (footprint.Building != null || !f.Is("building")))
+                {
+                    _trees.Buildings.AppendRange(PartSolids(footprint), path);
+                    footprint.Done = true;
+                    return true;
+                }
+                AddRegion(f, shape.Pieces, path);
+                if (footprint != null) AddBuilding(footprint, path);
+                else if (OsmAreaRules.IsStructure(f)) _trees.Buildings.AppendRange(_buildings.Solids(f, shape.Pieces, _buildings.Heights(f)), path);
+                return true;
+            }
+            if (shape.IsRegion && shape.Lines.Count > 0) Notes.Add("with an outline that doesn't close, so its lines came in as curves", f);
+            foreach (int p in shape.Points) _trees.Geometry.Append(new GH_Point(_places[p]), path);
+            foreach (var line in shape.Lines) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(Points(line.At))), path);
+            return true;
+        }
+
+        /// <summary>Adds the flat shape of each piece: a mesh or a Brep.  A piece that can't be made comes out as its outlines.</summary>
+        private void AddRegion(OsmFeature f, List<OsmPiece> pieces, GH_Path path)
+        {
+            foreach (var piece in pieces)
+            {
+                if (_settings.AsMesh)
+                {
+                    var mesh = OsmRegion.ToMesh(piece);
+                    if (mesh != null) { _trees.Geometry.Append(new GH_Mesh(mesh), path); continue; }
+                }
+                else
+                {
+                    var brep = OsmRegion.ToBrep(piece, _settings.Tolerance);
+                    if (brep != null) { _trees.Geometry.Append(new GH_Brep(brep), path); continue; }
+                }
+                Notes.Add("that could not be filled, so the outlines came in as curves", f);
+                foreach (var ring in new[] { piece.Outline }.Concat(piece.Holes)) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(ring.Append(ring[0]))), path);
+            }
+        }
+
+        // ---------- Buildings and their parts ----------
 
         /// <summary>
-        /// Puts each part on a sub-branch of the building it is in, and the building's outline in place of its simple solid.  Parts without a
-        /// building are features of their own.  These are the rules Import OSM already had, except that it looked at the first corner of a part.  That corner is
-        /// often shared with the building next door, which then lost its solid to a part that isn't its own.
+        /// Finds the shapes of all buildings and parts in the file, and which building each part belongs to.  Nothing is noted here, because most of what
+        /// is wrong with a building doesn't matter if it isn't imported.
         /// </summary>
-        private void PlaceParts()
+        private void FindBuildings()
         {
-            foreach (var part in _parts)
+            foreach (var f in _file.Features)
             {
-                bool placed = false;
-                foreach (var outline in _outlines)
+                if (f.Kind == OsmKind.Point || !f.Is("building") && !f.Is("building:part")) continue;
+                try
                 {
-                    var p = part.Inside;
-                    if (p.X < outline.Box.Min.X || p.X > outline.Box.Max.X || p.Y < outline.Box.Min.Y || p.Y > outline.Box.Max.Y) continue;
-                    if (!OsmFlat.Contains(outline.Points, p)) continue;
-                    if (outline.Parts == 0)
-                    {
-                        _trees.Buildings.get_Branch(outline.Path).Clear();
-                        _trees.Buildings.Append(new GH_Curve(new PolylineCurve(outline.Points.Append(outline.Points[0]))), outline.Path);
-                    }
-                    var path = OsmBranches.Part(outline.Path, outline.Parts++);
-                    AddFields(part.Feature, path);
-                    _trees.Buildings.AppendRange(part.Shapes, path);
-                    placed = true;
+                    var shape = ShapeOf(f);
+                    FindPieces(shape);
+                    _shapes[f] = shape;
+                    if (shape.Pieces != null) _footprints.Add(f, new OsmFootprint(f, shape.Pieces));
                 }
-                // A part of a building that is kept is always kept with it.  One without a building has to touch the boundary itself
-                if (placed || !part.Touches) continue;
-                var own = _branches.Next(OsmPrimaryFeatures.Building);
-                AddFields(part.Feature, own);
-                _trees.Buildings.AppendRange(part.Shapes, own);
-                _branches.Use(OsmPrimaryFeatures.Building);
+                catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* it fails again, and is noted, when it is imported */ }
             }
+            OsmParts.Match(_file, _footprints);
+        }
+
+        /// <summary>
+        /// Builds a building: a simple solid if it has no parts, or else the parts, each on a sub-branch.  If the parts leave a gap in the outline, the simple
+        /// solid fills only that gap, so the two never overlap.  It goes on the building's own branch, which stays empty if there is no gap.
+        /// </summary>
+        private void AddBuilding(OsmFootprint building, GH_Path path)
+        {
+            var f = building.Feature;
+            var heights = _buildings.Heights(f);
+            // Only parts whose own tags give a height can tell how tall the building is
+            double tallest = building.Parts.Select(p => _buildings.Heights(p.Feature)).Where(h => h.IsTagged).Select(h => h.To).DefaultIfEmpty(0).Max();
+            if (building.Parts.Count == 0 || !_settings.Parts)
+            {
+                // A building without a height of its own is as tall as its tallest part.  6 m would be far too low for a tower
+                if (!heights.IsTagged && !heights.IsUnderground && tallest > heights.From) heights = new OsmHeights { From = heights.From, To = tallest, IsTagged = true };
+                _trees.Buildings.AppendRange(_buildings.Solids(f, building.Pieces, heights), path);
+                return;
+            }
+
+            var gap = OsmRegion.Without(building.Pieces, building.Parts.SelectMany(p => p.Pieces), NarrowGap * _settings.MetersToModel, out double left);
+            if (left > building.Area * (1 - FullyCovered) && gap.Count > 0)
+            {
+                // If the outline is as tall as its tallest part, its height is most likely that of the tower and not of the rest, so nothing is guessed.
+                // An outline that is tagged as a part too does mean its own height
+                if (heights.IsTagged && !f.Is("building:part") && Math.Abs(heights.To - tallest) <= SameHeight * _settings.MetersToModel)
+                    Notes.Add("as tall as their tallest part, so the area without parts was left flat", f);
+                else _trees.Buildings.AppendRange(_buildings.Solids(f, gap, heights), path);
+            }
+
+            for (int i = 0; i < building.Parts.Count; i++)
+            {
+                var part = building.Parts[i];
+                var branch = OsmBranches.Part(path, i);
+                AddFields(part.Feature, branch);
+                _trees.Buildings.AppendRange(PartSolids(part), branch);
+                part.Done = true;
+            }
+        }
+
+        // The parts fill the building if they cover more than this much of it.  Outlines and parts are drawn by hand, so they rarely fit exactly
+        private const double FullyCovered = 0.98;
+
+        // In meters: a gap narrower than this is a drawing error, and heights this close to each other count as the same
+        private const double NarrowGap = 0.2, SameHeight = 0.5;
+
+        /// <summary>The solids of a building part, with a roof if it has one that Heron can build.</summary>
+        private List<IGH_GeometricGoo> PartSolids(OsmFootprint part)
+        {
+            var heights = _buildings.Heights(part.Feature);
+            // As before, only parts drawn as a single line get a roof.  Step 4 of the overhaul changes that
+            var roof = part.Feature.Kind == OsmKind.Way && part.Pieces.Count == 1 ? _buildings.WithRoof(part.Feature, part.Pieces[0], heights) : null;
+            return roof != null ? new List<IGH_GeometricGoo> { roof } : _buildings.Solids(part.Feature, part.Pieces, heights);
         }
     }
 }

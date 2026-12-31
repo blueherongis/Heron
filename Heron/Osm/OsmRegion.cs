@@ -153,7 +153,60 @@ namespace Heron.Osm
                 return p == null || p.IsEmpty() ? outline[0] : new Point3d(p.GetX(0) + outline[0].X, p.GetY(0) + outline[0].Y, outline[0].Z);
         }
 
+        // ---------- Comparing regions, for buildings and their parts ----------
+
+        /// <summary>The area that two regions share, seen from above.</summary>
+        public static double SharedArea(List<OsmPiece> one, List<OsmPiece> other)
+        {
+            var origin = one[0].Outline[0];
+            double area = 0;
+            foreach (var a in one)
+                foreach (var b in other)
+                {
+                    // Quick check first: GDAL is only asked about pieces that are near each other
+                    BoundingBox x = OsmFlat.Box(a.Outline), y = OsmFlat.Box(b.Outline);
+                    if (x.Max.X < y.Min.X || y.Max.X < x.Min.X || x.Max.Y < y.Min.Y || y.Max.Y < x.Min.Y) continue;
+                    using (Geometry p = ToGdal(a, origin), q = ToGdal(b, origin), shared = p.Intersection(q)) area += shared?.Area() ?? 0;
+                }
+            return area;
+        }
+
+        /// <summary>
+        /// What is left of a region after taking others out of it.  Pieces that are narrower than the given width are left out: they come from outlines
+        /// that don't quite meet, and would only give paper-thin walls.
+        /// </summary>
+        /// <param name="left">The area that is left, with the narrow pieces.</param>
+        public static List<OsmPiece> Without(List<OsmPiece> region, IEnumerable<OsmPiece> others, double narrow, out double left)
+        {
+            var origin = region[0].Outline[0];
+            var pieces = new List<OsmPiece>();
+            left = 0;
+            var cuts = others.ToList();
+            foreach (var piece in region)
+            {
+                var rest = ToGdal(piece, origin);
+                foreach (var cut in cuts)
+                    using (var q = ToGdal(cut, origin))
+                    {
+                        if (!rest.Intersects(q)) continue;
+                        var less = rest.Difference(q);
+                        if (less != null) { rest.Dispose(); rest = less; }
+                    }
+                left += rest.Area();
+                var found = new List<OsmPiece>();
+                FromGdal(rest, origin, found);
+                rest.Dispose();
+                // Making a piece smaller by half the width on all sides leaves nothing of a narrow one
+                foreach (var part in found)
+                    using (Geometry shape = ToGdal(part, origin), smaller = shape.Buffer(-narrow / 2, 1))
+                        if (!smaller.IsEmpty()) pieces.Add(part);
+            }
+            return pieces;
+        }
+
         private static List<Point3d> CounterClockwise(List<Point3d> outline) => OsmFlat.SignedArea(outline) >= 0 ? outline : Enumerable.Reverse(outline).ToList();
+
+        private static Geometry ToGdal(OsmPiece piece, Point3d origin) => ToGdal(new[] { piece.Outline }.Concat(piece.Holes), origin);
 
         /// <summary>A GDAL polygon from an outline and its holes, measured from an origin.</summary>
         private static Geometry ToGdal(IEnumerable<List<Point3d>> rings, Point3d origin)
