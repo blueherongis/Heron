@@ -37,6 +37,14 @@ namespace Heron.Osm
         public bool IsUnderground;
     }
 
+    /// <summary>What was built of a building or part, and the pieces of its outline that could not be built, which stay flat.</summary>
+    internal sealed class OsmBuilt
+    {
+        public readonly List<IGH_GeometricGoo> Solids = new List<IGH_GeometricGoo>();
+        public readonly List<OsmPiece> Flat = new List<OsmPiece>();
+        public void Add(OsmBuilt other) { Solids.AddRange(other.Solids); Flat.AddRange(other.Flat); }
+    }
+
     internal sealed class OsmBuildings
     {
         private const double MetersPerFloor = 3;
@@ -101,21 +109,23 @@ namespace Heron.Osm
         // ---------- Walls ----------
 
         /// <summary>
-        /// Makes solids that go straight up, one for each piece of the footprint.  Gives nothing for a building without any height.
+        /// Makes solids that go straight up, one for each piece of the footprint.  A building without any height stays flat.
         /// </summary>
-        public List<IGH_GeometricGoo> Solids(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
+        public OsmBuilt Solids(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
         {
             double from = heights.From, to = heights.To;
-            var solids = new List<IGH_GeometricGoo>();
-            if (heights.IsUnderground) { _notes.Add("left flat because of being underground", f); return solids; }
-            if (to - from <= _settings.Tolerance) { _notes.Add("not built because the height is 0", f); return solids; }
+            var built = new OsmBuilt();
+            if (heights.IsUnderground) { _notes.Add("left flat because of being underground", f); built.Flat.AddRange(pieces); return built; }
+            if (to - from <= _settings.Tolerance) { _notes.Add("not built because the height is 0", f); built.Flat.AddRange(pieces); return built; }
             foreach (var piece in pieces)
             {
                 var solid = _settings.AsMesh ? Wrap(MeshSolid(piece, from, to)) : Wrap(BrepSolid(piece, from, to));
-                if (solid != null) solids.Add(solid); else _notes.Add("not built as a building because Rhino could not make the solid", f);
+                if (solid != null) { built.Solids.Add(solid); continue; }
+                _notes.Add("not built as a building because Rhino could not make the solid", f);
+                built.Flat.Add(piece);
             }
-            if (!heights.IsTagged && solids.Count > 0) _notes.DefaultHeight.Add(f);
-            return solids;
+            if (!heights.IsTagged && built.Solids.Count > 0) _notes.DefaultHeight.Add(f);
+            return built;
         }
 
         /// <summary>A closed mesh: the flat mesh of the footprint as the bottom and the top, and a wall along every open edge.</summary>
@@ -188,7 +198,7 @@ namespace Heron.Osm
         /// <summary>
         /// The solids of a building or part, with a roof if the tags give one, or else with a flat top.  A roof that can't be built is noted.
         /// </summary>
-        public List<IGH_GeometricGoo> WithRoof(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
+        public OsmBuilt WithRoof(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
         {
             string name = f.Tag("roof:shape");
             double height = heights.To - heights.From;
@@ -199,7 +209,7 @@ namespace Heron.Osm
                 return Solids(f, pieces, heights);
             }
 
-            var solids = new List<IGH_GeometricGoo>();
+            var built = new OsmBuilt();
             var direction = DirectionOf(f);
             foreach (var piece in pieces)
             {
@@ -208,20 +218,20 @@ namespace Heron.Osm
                 {
                     var roof = new OsmRoofs(piece, shape, direction, f.Tag("roof:orientation") == "across", _settings.Tolerance, _settings.MetersToModel);
                     double rise = Rise(f, shape, roof.Run, height);
-                    if (rise <= _settings.Tolerance) { solids.AddRange(Solids(f, new List<OsmPiece> { piece }, heights)); continue; }   // roof:height=0
+                    if (rise <= _settings.Tolerance) { built.Add(Solids(f, new List<OsmPiece> { piece }, heights)); continue; }   // roof:height=0
                     solid = roof.Make(heights.From, heights.To - rise, heights.To, _settings.AsMesh);
                 }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* told below, and the top stays flat */ }
                 if (solid != null)
                 {
-                    solids.Add(Wrap(solid));
+                    built.Solids.Add(Wrap(solid));
                     if (!heights.IsTagged) _notes.DefaultHeight.Add(f);
                     continue;
                 }
                 _notes.Add("with a roof that could not be built, so it is flat", f, name);
-                solids.AddRange(Solids(f, new List<OsmPiece> { piece }, heights));
+                built.Add(Solids(f, new List<OsmPiece> { piece }, heights));
             }
-            return solids;
+            return built;
         }
 
         /// <summary>How high the roof is, from the end of the walls to the top.  The rules are at the top of this file.</summary>

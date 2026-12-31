@@ -1,8 +1,8 @@
 // Turns an .osm file into the output of Import OSM and Import OSM Lite.  Both components use this same code.  They only differ in
 // where a latitude and longitude goes, which they pass in through OsmSettings.
 //
-// The output is a set of data trees with matching branches: Fields, Values and Feature Geometry have the same branches, and Buildings has
-// those of the buildings and their parts.  OsmPrimaryFeatures.cs explains the numbers of the branches.
+// The output is a set of data trees with matching branches: Fields, Values, Feature Geometry and Colors all have the same ones.  OsmColors.cs says which
+// color something gets.  OsmPrimaryFeatures.cs explains the numbers of the branches.
 //
 // Import does the work in this order:
 // 1. Find all buildings and building parts in the file, and which parts belong to which building (see OsmParts.cs).
@@ -14,6 +14,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Drawing;
 using System.Linq;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
@@ -26,12 +27,16 @@ namespace Heron.Osm
     {
         public readonly GH_Structure<GH_Curve> Extents = new GH_Structure<GH_Curve>();
         public readonly GH_Structure<GH_String> Fields = new GH_Structure<GH_String>(), Values = new GH_Structure<GH_String>(), Info = new GH_Structure<GH_String>();
-        public readonly GH_Structure<IGH_GeometricGoo> Geometry = new GH_Structure<IGH_GeometricGoo>(), Buildings = new GH_Structure<IGH_GeometricGoo>();
+        public readonly GH_Structure<IGH_GeometricGoo> Geometry = new GH_Structure<IGH_GeometricGoo>();
+        public readonly GH_Structure<GH_Colour> Colors = new GH_Structure<GH_Colour>();
+
+        /// <summary>The colors of the walls and roofs of all solids in Geometry, for the preview.  Colors only has room for one of them.</summary>
+        public readonly Dictionary<IGH_GeometricGoo, OsmColor> Solids = new Dictionary<IGH_GeometricGoo, OsmColor>(ReferenceEqualityComparer.Instance);
 
         /// <summary>Takes a branch out again, for a feature that failed halfway.</summary>
         public void Remove(GH_Path path)
         {
-            Fields.RemovePath(path); Values.RemovePath(path); Geometry.RemovePath(path); Buildings.RemovePath(path);
+            Fields.RemovePath(path); Values.RemovePath(path); Geometry.RemovePath(path); Colors.RemovePath(path);
         }
     }
 
@@ -58,6 +63,9 @@ namespace Heron.Osm
 
         /// <summary>True to build the parts of a building, false for one simple shape for each building.</summary>
         public bool Parts = true;
+
+        /// <summary>True to build buildings and other structures, false for only their flat outlines.  Then parts are left out, so that nothing overlaps.</summary>
+        public bool Solids = true;
 
         /// <summary>Only features that touch this are imported.  Null for everything.</summary>
         public OsmBoundary Boundary;
@@ -201,7 +209,29 @@ namespace Heron.Osm
             _trees.Values.Append(new GH_String(f.Kind == OsmKind.Point ? "node" : f.Kind == OsmKind.Way ? "way" : "relation"), path);
             foreach (var tag in f.Tags) { _trees.Fields.Append(new GH_String(tag.Key), path); _trees.Values.Append(new GH_String(tag.Value), path); }
             _trees.Geometry.EnsurePath(path);
-            if (OsmPrimaryFeatures.Of(f) == OsmPrimaryFeatures.Building) _trees.Buildings.EnsurePath(path);
+            _trees.Colors.EnsurePath(path);
+        }
+
+        /// <summary>Adds a point, a curve or a flat area, with its color.</summary>
+        private void Add(IGH_GeometricGoo shape, Color color, GH_Path path)
+        {
+            _trees.Geometry.Append(shape, path);
+            _trees.Colors.Append(new GH_Colour(color), path);
+        }
+
+        /// <summary>
+        /// Adds the solids of a building, a part or another structure with their color, and flat shapes for what could not be built, for example because it is
+        /// underground.  A mesh gets the colors of walls and roof, and the output has the one of the walls.
+        /// </summary>
+        private void AddSolids(OsmFeature f, OsmBuilt built, OsmColor color, GH_Path path)
+        {
+            AddRegion(f, built.Flat, color.Walls, path);
+            foreach (var solid in built.Solids)
+            {
+                if (solid is GH_Mesh mesh) OsmColors.Paint(mesh.Value, color);
+                Add(solid, color.Walls, path);
+                _trees.Solids.Add(solid, color);
+            }
         }
 
         // ---------- Points ----------
@@ -212,7 +242,7 @@ namespace Heron.Osm
             var p = _places[f.Place];
             if (_settings.Boundary != null && !_settings.Boundary.Touches(p)) return false;
             AddFields(f, path);
-            _trees.Geometry.Append(new GH_Point(p), path);
+            Add(new GH_Point(p), OsmColors.OnMap(f, false), path);
             return true;
         }
 
@@ -344,43 +374,58 @@ namespace Heron.Osm
             if (shape.Pieces != null)
             {
                 if (!shape.IsComplete) Notes.Add("with outlines missing from the file, so holes or pieces may be missing", f);
+                if (!_settings.Solids)
+                {
+                    // The parts are inside the outline of their building, so they count as done
+                    foreach (var part in footprint?.Parts ?? new List<OsmFootprint>()) part.Done = true;
+                    if (footprint != null) footprint.Done = true;
+                    bool stands = footprint != null || OsmAreaRules.IsStructure(f);
+                    AddRegion(f, shape.Pieces, stands ? OsmColors.Walls(f, footprint?.Building?.Feature, Notes) : OsmColors.OnMap(f, true), path);
+                    return true;
+                }
                 if (footprint != null && footprint.Feature.Is("building:part") && (footprint.Building != null || !f.Is("building")))
                 {
-                    _trees.Buildings.AppendRange(PartSolids(footprint), path);
+                    AddSolids(f, PartSolids(footprint), OsmColors.Of(f, footprint.Building?.Feature, Notes), path);
                     footprint.Done = true;
                     return true;
                 }
-                AddRegion(f, shape.Pieces, path);
-                if (footprint != null) AddBuilding(footprint, path);
-                else if (OsmAreaRules.IsStructure(f)) _trees.Buildings.AppendRange(_buildings.Solids(f, shape.Pieces, _buildings.Heights(f)), path);
+                if (footprint != null) AddBuilding(footprint, OsmColors.Of(f, null, Notes), path);
+                else if (OsmAreaRules.IsStructure(f)) AddSolids(f, _buildings.Solids(f, shape.Pieces, _buildings.Heights(f)), OsmColors.Of(f, null, Notes), path);
+                else AddRegion(f, shape.Pieces, OsmColors.OnMap(f, true), path);
                 return true;
             }
             if (shape.IsRegion && shape.Lines.Count > 0) Notes.Add("with an outline that doesn't close, so its lines came in as curves", f);
             // A group of separate lines, such as a bus route, can go on for many kilometers.  With a boundary, only the lines and stops that touch it are
             // kept.  Each line stays whole.  Its tags still describe all of the route
             var boundary = f.Kind == OsmKind.Group && !shape.IsRegion ? _settings.Boundary : null;
-            foreach (int p in shape.Points.Where(p => boundary == null || boundary.Touches(_places[p]))) _trees.Geometry.Append(new GH_Point(_places[p]), path);
-            foreach (var line in shape.Lines.Where(l => boundary == null || boundary.Touches(Points(l.At)))) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(Points(line.At))), path);
+            var thin = OsmColors.OnMap(f, false);
+            foreach (int p in shape.Points.Where(p => boundary == null || boundary.Touches(_places[p]))) Add(new GH_Point(_places[p]), thin, path);
+            foreach (var line in shape.Lines.Where(l => boundary == null || boundary.Touches(Points(l.At)))) Add(new GH_Curve(new PolylineCurve(Points(line.At))), thin, path);
             return true;
         }
 
         /// <summary>Adds the flat shape of each piece: a mesh or a Brep.  A piece that can't be made comes out as its outlines.</summary>
-        private void AddRegion(OsmFeature f, List<OsmPiece> pieces, GH_Path path)
+        private void AddRegion(OsmFeature f, List<OsmPiece> pieces, Color color, GH_Path path)
         {
             foreach (var piece in pieces)
             {
                 if (_settings.AsMesh)
                 {
                     var mesh = OsmRegion.ToMesh(piece);
-                    if (mesh != null) { _trees.Geometry.Append(new GH_Mesh(mesh), path); continue; }
+                    if (mesh != null)
+                    {
+                        mesh.VertexColors.CreateMonotoneMesh(color);   // keeps the color when it is moved or baked, see OsmColors.Paint
+                        Add(new GH_Mesh(mesh), color, path);
+                        continue;
+                    }
                 }
                 else
                 {
                     var brep = OsmRegion.ToBrep(piece, _settings.Tolerance);
-                    if (brep != null) { _trees.Geometry.Append(new GH_Brep(brep), path); continue; }
+                    if (brep != null) { Add(new GH_Brep(brep), color, path); continue; }
                 }
                 Notes.Add("that could not be filled, so the outlines came in as curves", f);
-                foreach (var ring in new[] { piece.Outline }.Concat(piece.Holes)) _trees.Geometry.Append(new GH_Curve(new PolylineCurve(ring.Append(ring[0]))), path);
+                foreach (var ring in new[] { piece.Outline }.Concat(piece.Holes)) Add(new GH_Curve(new PolylineCurve(ring.Append(ring[0]))), color, path);
             }
         }
 
@@ -411,7 +456,7 @@ namespace Heron.Osm
         /// Builds a building: a simple solid if it has no parts, or else the parts, each on a sub-branch.  If the parts leave a gap in the outline, the simple
         /// solid fills only that gap, so the two never overlap.  It goes on the building's own branch, which stays empty if there is no gap.
         /// </summary>
-        private void AddBuilding(OsmFootprint building, GH_Path path)
+        private void AddBuilding(OsmFootprint building, OsmColor color, GH_Path path)
         {
             var f = building.Feature;
             var heights = _buildings.Heights(f);
@@ -422,7 +467,7 @@ namespace Heron.Osm
                 // A building without a height of its own is as tall as its tallest part.  6 m would be far too low for a tower
                 if (!heights.IsTagged && !heights.IsUnderground && tallest > heights.From) heights = new OsmHeights { From = heights.From, To = tallest, IsTagged = true };
                 // A building that has parts gets a flat top, also with Parts off: its roof tags are most likely about one of the parts
-                _trees.Buildings.AppendRange(building.Parts.Count == 0 ? _buildings.WithRoof(f, building.Pieces, heights) : _buildings.Solids(f, building.Pieces, heights), path);
+                AddSolids(f, building.Parts.Count == 0 ? _buildings.WithRoof(f, building.Pieces, heights) : _buildings.Solids(f, building.Pieces, heights), color, path);
                 return;
             }
 
@@ -432,8 +477,11 @@ namespace Heron.Osm
                 // If the outline is as tall as its tallest part, its height is most likely that of the tower and not of the rest, so nothing is guessed.
                 // An outline that is tagged as a part too does mean its own height
                 if (heights.IsTagged && !f.Is("building:part") && Math.Abs(heights.To - tallest) <= SameHeight * _settings.MetersToModel)
+                {
                     Notes.Add("as tall as their tallest part, so the area without parts was left flat", f);
-                else _trees.Buildings.AppendRange(_buildings.Solids(f, gap, heights), path);
+                    AddRegion(f, gap, color.Walls, path);
+                }
+                else AddSolids(f, _buildings.Solids(f, gap, heights), color, path);
             }
 
             var pyramid = _buildings.Pyramid(building, out var pyramidHeights, out var insidePyramid);
@@ -443,7 +491,7 @@ namespace Heron.Osm
                 var branch = OsmBranches.Part(path, i);
                 AddFields(part.Feature, branch);
                 if (insidePyramid.Contains(part)) Notes.Add("left out because a pyramid roof takes up the same place", part.Feature);
-                else _trees.Buildings.AppendRange(part == pyramid ? _buildings.WithRoof(part.Feature, part.Pieces, pyramidHeights) : PartSolids(part), branch);
+                else AddSolids(part.Feature, part == pyramid ? _buildings.WithRoof(part.Feature, part.Pieces, pyramidHeights) : PartSolids(part), OsmColors.Of(part.Feature, f, Notes), branch);
                 part.Done = true;
             }
         }
@@ -455,6 +503,6 @@ namespace Heron.Osm
         private const double NarrowGap = 0.2, SameHeight = 0.5;
 
         /// <summary>The solids of a building part, with a roof if it has one that Heron can build.</summary>
-        private List<IGH_GeometricGoo> PartSolids(OsmFootprint part) => _buildings.WithRoof(part.Feature, part.Pieces, _buildings.Heights(part.Feature));
+        private OsmBuilt PartSolids(OsmFootprint part) => _buildings.WithRoof(part.Feature, part.Pieces, _buildings.Heights(part.Feature));
     }
 }
