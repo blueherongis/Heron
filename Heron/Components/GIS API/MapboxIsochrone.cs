@@ -4,12 +4,25 @@ using Grasshopper.Kernel.Types;
 using Rhino.Geometry;
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Windows.Forms;
 
 namespace Heron
 {
     public class MapboxIsochrone : HeronComponent, IUsesHeronSrs
     {
+        /// <summary>What a background download gives back: Mapbox's answers, one for each URL, or an error.</summary>
+        private sealed class Answer
+        {
+            public List<string> Json = new List<string>();
+            public string Error;
+        }
+
+        ///Downloads in the background, one job per location, so Grasshopper doesn't freeze (see BackgroundJobs.cs).
+        ///An answer is kept until the inputs or menu choices change, or Run is turned off
+        private readonly BackgroundJobs<Answer> _jobs;
+        private bool _anyError;
+
         /// <summary>
         /// Initializes a new instance of the MapboxIsochrone class.
         /// </summary>
@@ -19,6 +32,7 @@ namespace Heron
                 "The API calculates isochrones up to 60 minutes using driving, cycling, or walking profiles.",
               "GIS API")
         {
+            _jobs = new BackgroundJobs<Answer>(this);
         }
 
         public override Grasshopper.Kernel.GH_Exposure Exposure
@@ -58,6 +72,43 @@ namespace Heron
             pManager.AddGeometryParameter("Isochrone", "Isochrone", "The Mapbox-generated Isochrone from a given point", GH_ParamAccess.list);
             pManager.AddTextParameter("URL", "Url", "URL queried", GH_ParamAccess.list);
             pManager.AddTextParameter("Mapbox Attribution", "mbAtt", "Mapbox word mark and text attribution required by Mapbox", GH_ParamAccess.list);
+        }
+
+        protected override void BeforeSolveInstance()
+        {
+            _anyError = false;
+            _jobs.BeginSolve();
+            base.BeforeSolveInstance();
+        }
+
+        protected override void AfterSolveInstance()
+        {
+            _jobs.EndSolve();
+            ///Under the component: progress while downloading, otherwise the menu choices
+            if (_anyError) Message = "Error";
+            else Message = _jobs.AllDone ? Profile + " | " + MinutesOrMeters : _jobs.ProgressMessage();
+            base.AfterSolveInstance();
+        }
+
+        public override void RemovedFromDocument(GH_Document document)
+        {
+            _jobs.CancelAll();
+            base.RemovedFromDocument(document);
+        }
+
+        /// <summary>Downloads the isochrones as text.  Runs in the background, so it must not touch the component or GDAL.</summary>
+        private static Answer Download(List<string> urls, string mbToken, Action<string> progress, CancellationToken cancel)
+        {
+            var answer = new Answer();
+            foreach (string url in urls)
+            {
+                cancel.ThrowIfCancellationRequested();
+                if (urls.Count > 1) progress(answer.Json.Count + " of " + urls.Count);
+                string json = HeronHttp.GetString(url, 100);
+                WebErrors.ReadJson(json, mbToken); // stops here, with Mapbox's own explanation, if it is a web page or an error
+                answer.Json.Add(json);
+            }
+            return answer;
         }
 
         /// <summary>
@@ -219,21 +270,21 @@ namespace Heron
 
             if (run)
             {
-                foreach (string u in urls)
+                bool done = _jobs.Get(string.Join("\n", urls),
+                    (cancel, progress) => Download(urls, mbToken, progress, cancel),
+                    error => new Answer { Error = error.Message },
+                    out Answer answer, out _);
+
+                if (done && answer.Error != null)
                 {
-                    List<IGH_GeometricGoo> gGoo = new List<IGH_GeometricGoo>();
-                    ///Download the answer first, so that Mapbox's own explanation can be shown if it is an error.  GDAL then reads the text
-                    string json;
-                    try
-                    {
-                        json = HeronHttp.GetString(u, 100);
-                        WebErrors.ReadJson(json, mbToken); // stops here if it is a web page or an error
-                    }
-                    catch (WebServiceException e)
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The isochrone couldn't be downloaded.  " + e.Message);
-                        return;
-                    }
+                    _anyError = true;
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The isochrone couldn't be downloaded.  " + answer.Error + "  To try again, turn Run off and on.");
+                    return;
+                }
+
+                ///While the download runs there is nothing to read yet.  The component is solved again when it has finished
+                foreach (string json in done ? answer.Json : new List<string>())
+                {
                     OSGeo.OGR.DataSource dataSource = OSGeo.OGR.Ogr.Open(json, 0);
 
                     if (dataSource == null)
