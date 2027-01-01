@@ -21,14 +21,20 @@ using OsmSharp.Tags;
 
 namespace Heron
 {
-    public class ImportOSMLite : HeronComponent
+    public class ImportOSM_DEPRECATED20261231_OBSOLETE : HeronComponent
     {
-        public ImportOSMLite()
-          : base("Import OSM Lite", "IOL",
-              "A lite version of ImportOSM that can run in a headless environment. Nodes, Ways and Relations are organized onto their own branches in the output.  " +
-                "OSM's WGS84 coordinates are translated to Web Mercator (EPSG:3857).",
+        public ImportOSM_DEPRECATED20261231_OBSOLETE()
+          : base("Import OSM", "ImportOSM",
+              "Import vector OpenStreetMap data clipped to a boundary. Nodes, Ways and Relations are organized onto their own branches in the output.",
               "GIS Import | Export")
         {
+        }
+
+        ///Retiring this component to handle several files and boundaries, organize the output by primary feature, build buildings from their
+        ///parts with better heights and roofs, and add colors.  This one stays as it was, so saved definitions give the same results as before.
+        public override Grasshopper.Kernel.GH_Exposure Exposure
+        {
+            get { return GH_Exposure.hidden; }
         }
 
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
@@ -66,7 +72,9 @@ namespace Heron
             DA.GetData<Curve>(0, ref boundary);
 
             string osmFilePath = string.Empty;
-            DA.GetData<string>(1, ref osmFilePath);
+            DA.GetData<string>("OSM Data Location", ref osmFilePath);
+            string problem = SourceFile.Problem(osmFilePath);
+            if (problem != null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, problem); return; }
 
             List<string> filterWords = new List<string>();
             DA.GetDataList<string>(2, filterWords);
@@ -74,18 +82,30 @@ namespace Heron
             List<string> filterKeyValue = new List<string>();
             DA.GetDataList<string>(3, filterKeyValue);
 
+            scaleToMetric = Rhino.RhinoMath.UnitScale(RhinoDoc.ActiveDoc.ModelUnitSystem, Rhino.UnitSystem.Meters);
+            Transform xformToMetric = new Transform(scaleToMetric);
+            scaleFromMetric = Rhino.RhinoMath.UnitScale(Rhino.UnitSystem.Meters, RhinoDoc.ActiveDoc.ModelUnitSystem);
+            Transform xformFromMetric = new Transform(scaleFromMetric);
 
             ///GDAL setup
             if (!Heron.GdalConfiguration.Configure(this)) return;
 
-
-            ///Set transforms between OSM's WGS84 and Web Mercator to get x y units in meters
+            ///Set transform from input spatial reference to Heron spatial reference
+            OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
+            heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             OSGeo.OSR.SpatialReference osmSRS = new OSGeo.OSR.SpatialReference("");
             osmSRS.SetFromUserInput("WGS84");
-            OSGeo.OSR.SpatialReference webMercator = new OSGeo.OSR.SpatialReference("");
-            webMercator.SetFromUserInput("EPSG:3857");
-            OSGeo.OSR.CoordinateTransformation coordTransform = new OSGeo.OSR.CoordinateTransformation(osmSRS, webMercator);
-            OSGeo.OSR.CoordinateTransformation revTransform = new OSGeo.OSR.CoordinateTransformation(webMercator, osmSRS);
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
+            Message = SrsText.Label(heronSRS);
+
+            if (ModelLocation.IsMissing(this)) return;
+            ///Apply EAP to HeronSRS
+            Transform userSRSToModelTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
+            Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
+
+            ///Set transforms between source and HeronSRS
+            OSGeo.OSR.CoordinateTransformation coordTransform = new OSGeo.OSR.CoordinateTransformation(osmSRS, heronSRS);
+            OSGeo.OSR.CoordinateTransformation revTransform = new OSGeo.OSR.CoordinateTransformation(heronSRS, osmSRS);
 
 
             ///Declare trees
@@ -100,11 +120,13 @@ namespace Heron
             Point3d min = new Point3d();
             if (boundary != null)
             {
-                Point3d maxM = boundary.GetBoundingBox(true).Corner(true, false, true);
-                max = Heron.Convert.OSRTransformPoint3dToPoint3d(maxM, revTransform);
-
-                Point3d minM = boundary.GetBoundingBox(true).Corner(false, true, true);
-                min = Heron.Convert.OSRTransformPoint3dToPoint3d(minM, revTransform);
+                ///Go all around the boundary's box.  Where the map grid is turned from true north, two of its corners aren't enough:
+                ///features near the other two would be left out.  As before, max holds west and north, min holds east and south
+                using var placement = new HeronPlacement();
+                BoundingBox box = boundary.GetBoundingBox(true);
+                var area = placement.AreaToWgs(new Rectangle3d(Plane.WorldXY, box.Min, box.Max).ToPolyline());
+                max = new Point3d(area.minLon, area.maxLat, 0);
+                min = new Point3d(area.maxLon, area.minLat, 0);
             }
 
             /// get extents (why is this not part of OsmSharp?)
@@ -116,13 +138,16 @@ namespace Heron
                 double maxlat = System.Convert.ToDouble(xdoc.Root.Element("bounds").Attribute("maxlat").Value);
                 double maxlon = System.Convert.ToDouble(xdoc.Root.Element("bounds").Attribute("maxlon").Value);
                 Point3d boundsMin = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d(minlon, minlat, 0), coordTransform);
+                boundsMin.Transform(userSRSToModelTransform);
                 Point3d boundsMax = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d(maxlon, maxlat, 0), coordTransform);
+                boundsMax.Transform(userSRSToModelTransform);
 
                 recs = new Rectangle3d(Plane.WorldXY, boundsMin, boundsMax);
             }
             else 
             { 
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Cannot determine the extents of the OSM file. A 'bounds' element may not be present in the file. ");
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Cannot determine the extents of the OSM file. A 'bounds' element may not be present in the file. " +
+                    "Try turning off clipping in this component's menu.");
             }
 
 
@@ -169,7 +194,7 @@ namespace Heron
                 /// loop over all objects and count them.
                 int nodes = 0, ways = 0, relations = 0;
                 Dictionary<PolylineCurve, GH_Path> bldgOutlines = new Dictionary<PolylineCurve, GH_Path>();
-                List<ImportOSM.BuildingPart> buildingParts = new List<ImportOSM.BuildingPart>();
+                List<BuildingPart> buildingParts = new List<BuildingPart>();
 
 
                 foreach (OsmSharp.OsmGeo osmGeo in filtered)
@@ -182,11 +207,12 @@ namespace Heron
                         GH_Path nodesPath = new GH_Path(0, nodes);
 
                         //populate Fields and Values for each node
-                        fieldNames.AppendRange(ImportOSM.GetKeys(osmGeo), nodesPath);
+                        fieldNames.AppendRange(GetKeys(osmGeo), nodesPath);
                         fieldValues.AppendRange(GetValues(osmGeo), nodesPath);
 
                         //get geometry for node
                         Point3d nPoint = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d((double)n.Longitude, (double)n.Latitude, 0), coordTransform);
+                        nPoint.Transform(userSRSToModelTransform);
                         geometryGoo.Append(new GH_Point(nPoint), nodesPath);
 
                         //increment nodes
@@ -201,7 +227,7 @@ namespace Heron
                         GH_Path waysPath = new GH_Path(1, ways);
 
                         //populate Fields and Values for each way
-                        fieldNames.AppendRange(ImportOSM.GetKeys(osmGeo), waysPath);
+                        fieldNames.AppendRange(GetKeys(osmGeo), waysPath);
                         fieldValues.AppendRange(GetValues(osmGeo), waysPath);
 
                         //get polyline geometry for way
@@ -210,14 +236,16 @@ namespace Heron
                         {
                             OsmSharp.Node n = (OsmSharp.Node)sourceMem.Get(OsmGeoType.Node, j);
                             Point3d nPt = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d((double)n.Longitude, (double)n.Latitude, 0), coordTransform);
+                            nPt.Transform(userSRSToModelTransform);
                             wayNodes.Add(nPt);
+
                         }
 
                         PolylineCurve pL = new PolylineCurve(wayNodes);
                         if (pL.IsClosed)
                         {
                             //create base surface
-                            Brep[] breps = Brep.CreatePlanarBreps(pL, HeadlessDocumentTolerance);
+                            Brep[] breps = Brep.CreatePlanarBreps(pL, DocumentTolerance());
                             geometryGoo.Append(new GH_Brep(breps[0]), waysPath);
                         }
                         else { geometryGoo.Append(new GH_Curve(pL), waysPath); }
@@ -236,6 +264,7 @@ namespace Heron
                                 ///Move polylines to min height
                                 double minHeightWay = GetMinBldgHeight(osmGeo);
                                 Vector3d minVec = new Vector3d(0, 0, minHeightWay);
+                                //minVec.Transform(xformFromMetric);
                                 if (minHeightWay > 0.0)
                                 {
                                     var minHeightTranslate = Transform.Translation(minVec);
@@ -243,6 +272,7 @@ namespace Heron
                                 }
 
                                 Vector3d hVec = new Vector3d(0, 0, GetBldgHeight(osmGeo) - minHeightWay);
+                                //hVec.Transform(xformFromMetric);
                                 
                                 Extrusion ex = Extrusion.Create(pL, hVec.Z, true);
                                 ///Catch rare issue where counterclockwise pL and positive Z still extrude negative.  Seems like a Rhino bug.
@@ -253,7 +283,7 @@ namespace Heron
                                 ///Save building parts for sorting later and remove part from geometry goo tree
                                 if (w.Tags.ContainsKey("building:part"))
                                 {
-                                    ImportOSM.BuildingPart bldgPart = new ImportOSM.BuildingPart(pL, bldgGoo, fieldNames[waysPath], fieldValues[waysPath], osmGeo);
+                                    BuildingPart bldgPart = new BuildingPart(pL, bldgGoo, fieldNames[waysPath], fieldValues[waysPath], osmGeo);
                                     buildingParts.Add(bldgPart);
                                     fieldNames.RemovePath(waysPath);
                                     fieldValues.RemovePath(waysPath);
@@ -261,7 +291,9 @@ namespace Heron
                                     ways = ways - 1;
                                 }
                                 else { buildingGoo.Append(bldgGoo, waysPath); }
+
                             }
+
                         }
 
                         //increment ways
@@ -276,7 +308,7 @@ namespace Heron
                         GH_Path relationPath = new GH_Path(2, relations);
 
                         //populate Fields and Values for each relation
-                        fieldNames.AppendRange(ImportOSM.GetKeys(osmGeo), relationPath);
+                        fieldNames.AppendRange(GetKeys(osmGeo), relationPath);
                         fieldValues.AppendRange(GetValues(osmGeo), relationPath);
 
                         List<Curve> pLines = new List<Curve>();
@@ -297,6 +329,7 @@ namespace Heron
                                     long memNodeId = rMem.Id;
                                     OsmSharp.Node memN = (OsmSharp.Node)sourceMem.Get(rMem.Type, rMem.Id);
                                     Point3d memPoint = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d((double)memN.Longitude, (double)memN.Latitude, 0), coordTransform);
+                                    memPoint.Transform(userSRSToModelTransform);
                                     geometryGoo.Append(new GH_Point(memPoint), memberPath);
                                 }
 
@@ -313,6 +346,7 @@ namespace Heron
                                     {
                                         OsmSharp.Node memNode = (OsmSharp.Node)sourceMem.Get(OsmGeoType.Node, memNodeId);
                                         Point3d memPt = Heron.Convert.OSRTransformPoint3dToPoint3d(new Point3d((double)memNode.Longitude, (double)memNode.Latitude, 0), coordTransform);
+                                        memPt.Transform(userSRSToModelTransform);
                                         memNodes.Add(memPt);
                                     }
 
@@ -331,7 +365,9 @@ namespace Heron
                                 {
                                     ///not sure if this is needed
                                 }
+
                             }
+
                         }
                         //end members loop
 
@@ -353,6 +389,7 @@ namespace Heron
                             if (minHeight > 0.0)
                             {
                                 Vector3d minVec = new Vector3d(0, 0, minHeight);
+                                //minVec.Transform(xformFromMetric);
                                 var minHeightTranslate = Transform.Translation(minVec);
                                 for (int i = 0; i < pLines.Count; i++)
                                 {
@@ -360,7 +397,7 @@ namespace Heron
                                 }
                             }
                             ///Create base surface
-                            Brep[] breps = Brep.CreatePlanarBreps(pLines, HeadlessDocumentTolerance);
+                            Brep[] breps = Brep.CreatePlanarBreps(pLines, DocumentTolerance());
                             if (geometryGoo.PathExists(relationPath)) geometryGoo.RemovePath(relationPath);
 
                             if (breps != null)
@@ -373,9 +410,10 @@ namespace Heron
                                     if (r.Tags.ContainsKey("building") || r.Tags.ContainsKey("building:part"))
                                     {
                                         Vector3d hVec = new Vector3d(0, 0, GetBldgHeight(osmGeo) - minHeight);
+                                        //hVec.Transform(xformFromMetric);
 
                                         ///Create extrusion from base surface
-                                        buildingGoo.Append(new GH_Brep(Brep.CreateFromOffsetFace(b.Faces[0], hVec.Z, HeadlessDocumentTolerance, false, true)), relationPath);
+                                        buildingGoo.Append(new GH_Brep(Brep.CreateFromOffsetFace(b.Faces[0], hVec.Z, DocumentTolerance(), false, true)), relationPath);
                                     }
                                 }
                             }
@@ -390,7 +428,7 @@ namespace Heron
                 ///Add building parts to sub-branches under main building
                 for (int partIndex = 0; partIndex < buildingParts.Count; partIndex++)
                 {
-                    ImportOSM.BuildingPart bldgPart = buildingParts[partIndex];
+                    BuildingPart bldgPart = buildingParts[partIndex];
                     Point3d partPoint = bldgPart.PartFootprint.PointAtStart;
                     partPoint.Z = 0;
                     bool replaceBuidingMass = false;
@@ -400,12 +438,12 @@ namespace Heron
                     bool isRoof = bldgPart.PartOsmGeo.Tags.TryGetValue("roof:shape", out string isRoofString);
                     if (isRoof)
                     {
-                        bldgPart.PartGoo = ImportOSM.BldgPartToRoof(bldgPart);
+                        bldgPart.PartGoo = BldgPartToRoof(bldgPart);
                     }
 
                     foreach (KeyValuePair<PolylineCurve, GH_Path> pair in bldgOutlines)
                     {
-                        PointContainment pc = pair.Key.Contains(partPoint, Plane.WorldXY, HeadlessDocumentTolerance);
+                        PointContainment pc = pair.Key.Contains(partPoint, Plane.WorldXY, DocumentTolerance());
                         if (pc != PointContainment.Outside)
                         {
                             ///Create new sub-branch
@@ -452,12 +490,274 @@ namespace Heron
 
         } ///end SolveInstance
 
+        public class BuildingPart
+        {
+            public PolylineCurve PartFootprint { get; set; }
+            public IGH_GeometricGoo PartGoo { get; set; }
+            public List<GH_String> PartFieldNames { get; set; }
+            public List<GH_String> PartFieldValues { get; set; }
+            public OsmGeo PartOsmGeo { get; set; }
+
+            public BuildingPart(PolylineCurve pL, IGH_GeometricGoo partGoo, List<GH_String> partFieldNames, List<GH_String> partFieldValues, OsmGeo osmGeo)
+            {
+                this.PartFootprint = pL;
+                this.PartGoo = partGoo;
+                this.PartFieldNames = partFieldNames;
+                this.PartFieldValues = partFieldValues;
+                this.PartOsmGeo = osmGeo;
+            }
+        }
+
+        public static IGH_GeometricGoo BldgPartToRoof(BuildingPart bldgPart)
+        {
+            IGH_GeometricGoo roof = bldgPart.PartGoo;
+            PolylineCurve pL = bldgPart.PartFootprint; ///Already at min height
+            
+            bldgPart.PartOsmGeo.Tags.TryGetValue("roof:shape", out string roofShape);
+            
+            bldgPart.PartOsmGeo.Tags.TryGetValue("height", out string heightString);
+            double height = GetHeightDimensioned(heightString);
+
+            bldgPart.PartOsmGeo.Tags.TryGetValue("building:levels", out string bldgLevelsString);
+            double bldgLevels = GetHeightLevels(bldgLevelsString);
+
+            bldgPart.PartOsmGeo.Tags.TryGetValue("min_height", out string minHeightString);
+            double min_height = GetHeightDimensioned(minHeightString);
+            
+            bldgPart.PartOsmGeo.Tags.TryGetValue("roof:height", out string roofHeightString);
+            double roofHeight = GetHeightDimensioned(roofHeightString);
+
+            bldgPart.PartOsmGeo.Tags.TryGetValue("roof:levels", out string roofLevelsString);
+            double roofLevels = GetHeightLevels(roofLevelsString);
 
 
-        public static double HeadlessDocumentTolerance = 0.001;
-        public static double HeadlessDocumentAngleTolerance = 1.0;
+            double facadeHeight = height - roofHeight;
+            ///Make sure there's a minium facade height for SF Transamerica Pyramid case
+            if (facadeHeight <= 0) { facadeHeight = 2 * DocumentTolerance(); }
 
-        private static List<GH_String> GetValues(OsmGeo osmGeo)
+            ///Check if height values in terms of levels 
+            if (roofLevels + bldgLevels > height) { height = roofLevels + bldgLevels; }
+            if (facadeHeight<bldgLevels) { facadeHeight = bldgLevels; }
+
+            bldgPart.PartOsmGeo.Tags.TryGetValue("roof:orientation", out string roofOrientationString);
+
+            bldgPart.PartOsmGeo.Tags.TryGetValue("roof:direction", out string roofDirectionString);
+            double roofDirection = System.Convert.ToDouble(roofDirectionString);
+            Vector3d roofDirectionVector = Plane.WorldXY.YAxis;
+            roofDirectionVector.Rotate(RhinoMath.ToRadians(-roofDirection), Plane.WorldXY.ZAxis);
+
+            Line[] edges = pL.ToPolyline().GetSegments();
+            Point3d centroid = AreaMassProperties.Compute(pL).Centroid;
+
+            switch (roofShape)
+            {
+                case "pyramidal":
+                    if (roofHeight > height) height = roofHeight;
+                    centroid.Z = height;
+                    pL.TryGetPolyline(out Polyline pLPolyline);
+                    Line[] pLLines = pLPolyline.GetSegments();
+                    List<Brep> pyramidBrepList = Brep.CreatePlanarBreps(pL, DocumentTolerance()).ToList();
+
+                    if (!string.IsNullOrEmpty(roofHeightString) || !string.IsNullOrEmpty(roofLevelsString))
+                    {
+                        Plane facadeHeightPlane = Plane.WorldXY;
+                        facadeHeightPlane.Translate(new Vector3d(0, 0, facadeHeight));
+                        pLPolyline.Transform(Transform.PlanarProjection(facadeHeightPlane));
+
+                        ///Creating individual faces seems to work better/cleaner than lofting curves
+                        for (int i = 0; i < pLLines.Count(); i++)
+                        {
+                            Line bottomEdge = pLLines[i];
+                            Line topEdge = bottomEdge;
+                            topEdge.Transform(Transform.PlanarProjection(facadeHeightPlane));
+                            pyramidBrepList.Add(Brep.CreateFromCornerPoints(bottomEdge.PointAt(0), bottomEdge.PointAt(1), topEdge.PointAt(1), topEdge.PointAt(0), DocumentTolerance()));
+                        }
+                    }
+
+                    foreach (Line edge in pLPolyline.GetSegments())
+                    {
+                        pyramidBrepList.Add(Brep.CreateFromCornerPoints(edge.PointAt(0), centroid, edge.PointAt(1), DocumentTolerance()));
+                    }
+
+                    Brep[] pyramidBrep = Brep.CreateSolid(pyramidBrepList, DocumentTolerance());
+                    if (pyramidBrep[0].IsSolid) { roof = GH_Convert.ToGeometricGoo(pyramidBrep[0]); }
+                    break;
+
+                case "dome":
+                    double domeHeight = centroid.DistanceTo(pL.PointAtStart);
+                    double baseHeight = height - min_height - roofHeight + (roofHeight - domeHeight);
+                    
+                    var topArc = new Point3d (centroid.X,centroid.Y,height);
+                    var bottomArc = new Point3d(pL.PointAtStart.X, pL.PointAtStart.Y, pL.PointAtStart.Z + baseHeight);
+
+                    Arc arc = new Arc(bottomArc, Vector3d.ZAxis, topArc);          
+
+                    if (baseHeight > 0) 
+                    {
+                        Line podiumLine = new Line(pL.PointAtStart, bottomArc);
+                        Curve revCurve = Curve.JoinCurves(new List<Curve>() { podiumLine.ToNurbsCurve(), arc.ToNurbsCurve() })[0];
+                        var sweep = RevSurface.Create(revCurve, new Line(centroid, topArc));
+                        roof = GH_Convert.ToGeometricGoo(sweep.ToBrep().CapPlanarHoles(DocumentTolerance()));
+                    }
+                    else 
+                    {
+                        var sweep = RevSurface.Create(arc.ToNurbsCurve(), new Line(centroid, topArc));
+                        roof = GH_Convert.ToGeometricGoo(sweep.ToBrep().CapPlanarHoles(DocumentTolerance()));
+                    }
+
+                    break;
+                    
+                case "skillion":
+                    Line frontEdge = new Line();
+                    Line backEdge = new Line();
+                    double frontAngleMin = RhinoMath.ToRadians(90);
+                    double backAngleMin = RhinoMath.ToRadians(90);
+
+                    foreach (Line edge in edges)
+                    {
+                        Point3d closestPt = edge.ClosestPoint(centroid, true);
+                        Vector3d perpVector = closestPt - centroid;
+                        double angleDifference = Vector3d.VectorAngle(roofDirectionVector, perpVector);
+                        if (angleDifference < frontAngleMin)
+                        {
+                            frontEdge = edge;
+                            frontAngleMin = angleDifference;
+                        }
+                        if (angleDifference > backAngleMin)
+                        {
+                            backEdge = edge;
+                            backAngleMin = angleDifference;
+                        }
+                    }
+
+                    Point3d backEdgeFrom = backEdge.From;
+                    backEdgeFrom.Z = height;
+                    Point3d backEdgeTo = backEdge.To;
+                    backEdgeTo.Z = height;
+                    Point3d frontEdgeFrom = frontEdge.From;
+                    frontEdgeFrom.Z = facadeHeight;
+                    Point3d frontEdgeTo = frontEdge.To;
+                    frontEdgeTo.Z = facadeHeight;
+
+                    List<Point3d> basePtList = new List<Point3d> { backEdge.From, backEdge.To, frontEdge.From, frontEdge.To, backEdge.From };
+                    Polyline basePolyline = new Polyline(basePtList);
+                    List<Point3d> topPtList = new List<Point3d> { backEdgeFrom, backEdgeTo, frontEdgeFrom, frontEdgeTo, backEdgeFrom };
+                    Polyline topPolyline = new Polyline(topPtList);
+
+                    ///Creating individual faces seems to work better/cleaner than lofting curves
+                    List<Brep> skillionBreps = new List<Brep>();
+                    Line[] baseLines = basePolyline.GetSegments();
+                    Line[] topLines = topPolyline.GetSegments();
+                    for (int i = 0; i < baseLines.Count(); i++)
+                    {
+                        Line bottomEdge = baseLines[i];
+                        Line topEdge = topLines[i];
+                        skillionBreps.Add(Brep.CreateFromCornerPoints(bottomEdge.PointAt(0), bottomEdge.PointAt(1), topEdge.PointAt(1), topEdge.PointAt(0), DocumentTolerance()));
+                    }
+                    Brep baseSkillion = Brep.CreateFromCornerPoints(backEdge.From, backEdge.To, frontEdge.From, frontEdge.To, DocumentTolerance());
+                    Brep topSkillion = Brep.CreateFromCornerPoints(backEdgeFrom, backEdgeTo, frontEdgeFrom, frontEdgeTo, DocumentTolerance());
+
+                    skillionBreps.Add(baseSkillion);
+                    skillionBreps.Add(topSkillion);
+                    Brep[] skillion = Brep.CreateSolid(skillionBreps, DocumentTolerance());
+                    if (skillion.Count() > 0) { roof = GH_Convert.ToGeometricGoo(skillion[0]); }
+                    
+                    break;
+
+                case "gabled":
+                    ///TODO: Look into getting oriented bbox using front edge as orientation plane,
+                    ///extrude gable roof profile from face of bbox, trim roof geo from footprint,
+                    ///loft between footprint and trimmed roof edges and join everything.
+                    
+                    ///Need to simply polylines with colinear segments. Angle tolerance based on Notre-Dame de Paris case
+                    //pL.Simplify(CurveSimplifyOptions.All, 0, RhinoMath.ToRadians(2)).TryGetPolyline(out Polyline pLSimplified);
+                    Polyline pLSimplified = pL.ToPolyline();
+                    pLSimplified.MergeColinearSegments(DocumentAngleTolerance()*5, true);
+
+                    Line[] edgesSimplified = pLSimplified.GetSegments();
+                    if (edgesSimplified.Count() != 4) { break; }
+                    Line ridge = new Line();
+                    Line eaveOne = new Line();
+                    Line eaveTwo = new Line();
+                    Polyline topGablePolyline = new Polyline();
+                    List<Brep> gableBreps = new List<Brep>();
+
+                    if ((edgesSimplified[0].Length > edgesSimplified[1].Length && roofOrientationString != "across") || ((edgesSimplified[0].Length < edgesSimplified[1].Length && roofOrientationString == "across")))
+                    {
+                        ridge = new Line(edgesSimplified[3].PointAt(0.5), edgesSimplified[1].PointAt(0.5));
+                        ridge.FromZ = height;
+                        ridge.ToZ = height;
+                        eaveOne = edgesSimplified[0];
+                        eaveOne.FromZ = facadeHeight;
+                        eaveOne.ToZ = facadeHeight;
+                        eaveTwo = edgesSimplified[2];
+                        eaveTwo.Flip();
+                        eaveTwo.FromZ = facadeHeight;
+                        eaveTwo.ToZ = facadeHeight;
+                        topGablePolyline = new Polyline { eaveOne.From, eaveOne.To, ridge.To, eaveTwo.To, eaveTwo.From, ridge.From, eaveOne.From };
+
+                        Brep[] gableRoof = Brep.CreateFromLoft(new List<Curve> { eaveOne.ToNurbsCurve(), ridge.ToNurbsCurve(), eaveTwo.ToNurbsCurve() }, Point3d.Unset, Point3d.Unset, LoftType.Straight, false);
+                        gableRoof[0].Faces.SplitKinkyFaces();
+                        gableBreps.Add(gableRoof[0]);
+                    }
+
+                    if ((edgesSimplified[0].Length > edgesSimplified[1].Length && roofOrientationString == "across") || (edgesSimplified[0].Length < edgesSimplified[1].Length && roofOrientationString != "across"))
+                    {
+                        ridge = new Line(edgesSimplified[0].PointAt(0.5), edgesSimplified[2].PointAt(0.5));
+                        ridge.FromZ = height;
+                        ridge.ToZ = height;
+                        eaveOne = edgesSimplified[1]; 
+                        eaveOne.FromZ = facadeHeight;
+                        eaveOne.ToZ = facadeHeight;
+                        eaveTwo = edgesSimplified[3];
+                        eaveTwo.Flip();
+                        eaveTwo.FromZ = facadeHeight;
+                        eaveTwo.ToZ = facadeHeight;
+                        topGablePolyline = new Polyline { eaveTwo.From, ridge.From, eaveOne.From, eaveOne.To, ridge.To, eaveTwo.To, eaveTwo.From };
+
+                        Brep[] gableRoof = Brep.CreateFromLoft(new List<Curve> { eaveOne.ToNurbsCurve(), ridge.ToNurbsCurve(), eaveTwo.ToNurbsCurve() }, Point3d.Unset, Point3d.Unset, LoftType.Straight, false);
+                        gableRoof[0].Faces.SplitKinkyFaces();
+                        gableBreps.Add(gableRoof[0]);
+                    }
+
+                    Brep[] gablewalls = Brep.CreateFromLoft(new List<Curve> { pLSimplified.ToPolylineCurve(), topGablePolyline.ToPolylineCurve() }, Point3d.Unset, Point3d.Unset, LoftType.Straight, false);
+                    gablewalls[0].Faces.SplitKinkyFaces();
+                    gablewalls[0].MergeCoplanarFaces(DocumentTolerance());
+                    gableBreps.Add(gablewalls[0]);
+
+                    Brep baseGable = Brep.CreateFromCornerPoints(edgesSimplified[0].From, edgesSimplified[0].To, edgesSimplified[2].From, edgesSimplified[2].To, DocumentTolerance());
+                    gableBreps.Add(baseGable);
+                    Brep[] gable = Brep.JoinBreps(gableBreps, DocumentTolerance());
+
+                    if (gable[0].IsValid) { roof = GH_Convert.ToGeometricGoo(gable[0]); }
+                    break;
+                
+                default:
+                    break;
+            }
+
+            return roof;
+        }
+
+        public static List<GH_String> GetKeys(OsmGeo osmGeo)
+        {
+            List<GH_String> keys = new List<GH_String>();
+            keys.Add(new GH_String("osm id"));
+            if (osmGeo.Tags != null)
+            {
+                foreach (var t in osmGeo.Tags)
+                {
+                    keys.Add(new GH_String(t.Key));
+                }
+            }
+            else
+            {
+                keys.Add(null);
+            }
+            return keys;
+        }
+
+        public static List<GH_String> GetValues(OsmGeo osmGeo)
         {
             List<GH_String> values = new List<GH_String>();
 
@@ -477,8 +777,10 @@ namespace Heron
             return values;
         }
 
+        private static double scaleToMetric = Rhino.RhinoMath.UnitScale(RhinoDoc.ActiveDoc.ModelUnitSystem, Rhino.UnitSystem.Meters);
+        private static double scaleFromMetric = Rhino.RhinoMath.UnitScale(Rhino.UnitSystem.Meters, RhinoDoc.ActiveDoc.ModelUnitSystem);
 
-        private static double GetHeightDimensioned (string heightText)
+        public static double GetHeightDimensioned (string heightText)
         {
             double keyHeight = 0.0;
             if (!string.IsNullOrEmpty(heightText))
@@ -500,10 +802,11 @@ namespace Heron
                     keyHeight = System.Convert.ToDouble(heightText);
                 }
             }
-            return keyHeight;
+            double keyHeightScaled = keyHeight * scaleFromMetric;
+            return keyHeightScaled;
         }
 
-        private static double GetHeightLevels (string levelsText)
+        public static double GetHeightLevels (string levelsText)
         {
             double keyHeight = 0.0;
             if (levelsText != null)
@@ -515,15 +818,15 @@ namespace Heron
                     keyHeight = Math.Max(keyHeight, System.Convert.ToDouble(levelsText) * 3); //3 meters per floor
                 }
             }
-            return keyHeight;
+            return keyHeight*scaleFromMetric;
         }
 
-        private static double GetBldgHeight(OsmSharp.OsmGeo osmGeo)
+        public static double GetBldgHeight(OsmSharp.OsmGeo osmGeo)
         {
             ///Height determination
             ///https://wiki.openstreetmap.org/wiki/Simple_3D_Buildings
             
-            double defaultHeight = 2.0 * 3; //default number of floors (2) at 3 meters per floor
+            double defaultHeight = 2.0 * 3 * scaleFromMetric; //default number of floors (2) at 3 meters per floor
             double keyHeightDimensioned = 0.0;
             double keyHeightLevels = 0.0;
 
@@ -545,7 +848,7 @@ namespace Heron
             return height;
         }
 
-        private static double GetMinBldgHeight(OsmSharp.OsmGeo osmGeo)
+        public static double GetMinBldgHeight(OsmSharp.OsmGeo osmGeo)
         {
             //height determination
             double keyHeight = 0.0;
@@ -614,7 +917,6 @@ namespace Heron
             ExpireSolution(true);
         }
 
-
         /// <summary>
         /// Provides an Icon for the component.
         /// </summary>
@@ -631,7 +933,7 @@ namespace Heron
         /// </summary>
         public override Guid ComponentGuid
         {
-            get { return new Guid("A5C486F1-D614-4357-8CB3-A7DDCD637411"); }
+            get { return new Guid("437b4c39-08ef-459b-a863-3c2e8dc1ce17"); }
         }
     }
 }

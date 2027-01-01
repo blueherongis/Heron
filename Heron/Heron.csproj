@@ -229,6 +229,12 @@
 		<None Include="Resources\shp.png" />
 	</ItemGroup>
 	<ItemGroup>
+		<None Include="Resources\skeleton.png" />
+	</ItemGroup>
+	<ItemGroup>
+		<None Include="Resources\colorpreview.png" />
+	</ItemGroup>
+	<ItemGroup>
 		<None Include="Resources\vector.png" />
 	</ItemGroup>
 	<ItemGroup>

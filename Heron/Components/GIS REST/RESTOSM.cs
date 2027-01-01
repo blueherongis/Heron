@@ -38,7 +38,7 @@ namespace Heron
             pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its RESTOSM subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
             UseService(null); ///the first in the list
             pManager.AddTextParameter("Prefix", "prefix", "Prefix for OSM vector file name", GH_ParamAccess.item, OSMSource);
-            pManager.AddTextParameter("Search Term", "searchTerm", "A basic search term to filter the response from the web service. The term building also brings the detailed parts of buildings.  For more advanced queries, use the overpassQL input.", GH_ParamAccess.item);
+            pManager.AddTextParameter("Search Term", "searchTerm", "A field (tag) to search for, such as highway, or a field and a value, such as leisure=park.  The term building also brings the detailed parts of buildings.  For anything more, use the input Overpass Query Language API.", GH_ParamAccess.item);
             pManager.AddTextParameter("Overpass Query Language API", "overpassQL", "Query string for the Overpass API.  " +
                 "Write ({{bbox}}) where the boundary goes, as on the overpass turbo website.  Queries copied from there work too.  " +
                 "The right-click menu has examples.  See https://wiki.openstreetmap.org/wiki/Overpass_API/Language_Guide", GH_ParamAccess.item);
@@ -56,7 +56,7 @@ namespace Heron
         /// </summary>
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
         {
-            pManager.AddTextParameter("OSM File", "osmFile", "File location of downloaded OSM vector file. To be used as input for the ImportOSM component.", GH_ParamAccess.item);
+            pManager.AddTextParameter("OSM File", "osmFile", "Path of the downloaded OpenStreetMap file.  Connect it to the OSM Data Location input of Import OSM.", GH_ParamAccess.item);
             pManager.AddTextParameter("OSM Query", "osmQuery", "Full text of REST query.", GH_ParamAccess.item);
         }
 

@@ -159,7 +159,7 @@ namespace Heron
             _preview.DrawWires(args, selected);
         }
 
-        protected override Bitmap Icon => Properties.Resources.shp;
+        protected override Bitmap Icon => Properties.Resources.colorpreview;
 
         public override Guid ComponentGuid => new Guid("6AE6D95B-B10A-464C-8DC5-FE98975F3153");
     }
