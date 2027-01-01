@@ -22,8 +22,8 @@ namespace Heron.Osm
     /// <summary>One footprint, prepared for a roof.</summary>
     internal sealed class OsmRoofs
     {
-        private readonly OsmPiece _piece;    // the footprint near 0,0 and at height 0.  Counterclockwise, holes clockwise
-        private readonly Vector3d _origin;   // how far it was moved, because of the size of map coordinates (see OsmRegion)
+        private readonly PolygonPiece _piece;    // the footprint near 0,0 and at height 0.  Counterclockwise, holes clockwise
+        private readonly Vector3d _origin;   // how far it was moved, because of the size of map coordinates (see PolygonRegion)
         private readonly OsmRoof _shape;
         private readonly double _tolerance, _metersToModel;
 
@@ -44,11 +44,11 @@ namespace Heron.Osm
 
         /// <param name="direction">The direction the roof slopes down to, or null.</param>
         /// <param name="across">True if the ridge runs along the shorter sides.</param>
-        public OsmRoofs(OsmPiece footprint, OsmRoof shape, Vector3d? direction, bool across, double tolerance, double metersToModel)
+        public OsmRoofs(PolygonPiece footprint, OsmRoof shape, Vector3d? direction, bool across, double tolerance, double metersToModel)
         {
             _shape = shape; _tolerance = tolerance; _metersToModel = metersToModel;
             _origin = (Vector3d)footprint.Outline[0];
-            _piece = new OsmPiece { Outline = Local(footprint.Outline, true), Holes = footprint.Holes.Select(h => Local(h, false)).Where(h => h.Count > 2).ToList() };
+            _piece = new PolygonPiece { Outline = Local(footprint.Outline, true), Holes = footprint.Holes.Select(h => Local(h, false)).Where(h => h.Count > 2).ToList() };
             if (_piece.Outline.Count < 3) return;
 
             switch (shape)
@@ -66,7 +66,7 @@ namespace Heron.Osm
                     _middle = Middle();
                     if (_middle != null)
                     {
-                        Run = _piece.Outline.Select((p, i) => OsmFlat.Distance(_middle.Value, p, _piece.Outline[(i + 1) % _piece.Outline.Count])).Min();
+                        Run = _piece.Outline.Select((p, i) => FlatOutline.Distance(_middle.Value, p, _piece.Outline[(i + 1) % _piece.Outline.Count])).Min();
                         return;
                     }
                     break;
@@ -105,7 +105,7 @@ namespace Heron.Osm
             if (solid == null)
             {
                 // The faces have heights from 0 to 1
-                var piece = _four != null ? new OsmPiece { Outline = _four.ToList() } : _piece;
+                var piece = _four != null ? new PolygonPiece { Outline = _four.ToList() } : _piece;
                 var faces = _shape == OsmRoof.Skillion ? OneSlope() : _middle != null ? AroundMiddle() : _four != null ? Across() : FromSkeleton(out piece);
                 if (faces == null) return null;
                 foreach (var face in faces)
@@ -131,7 +131,7 @@ namespace Heron.Osm
             foreach (var p in ring.Select(p => new Point3d(p.X - _origin.X, p.Y - _origin.Y, 0)))
                 if (points.Count == 0 || p.DistanceTo(points[points.Count - 1]) > 0.001 * _metersToModel) points.Add(p);
             while (points.Count > 1 && points[0].DistanceTo(points[points.Count - 1]) <= 0.001 * _metersToModel) points.RemoveAt(points.Count - 1);
-            if (points.Count > 2 && OsmFlat.SignedArea(points) > 0 != counterclockwise) points.Reverse();
+            if (points.Count > 2 && FlatOutline.SignedArea(points) > 0 != counterclockwise) points.Reverse();
             return points;
         }
 
@@ -145,9 +145,9 @@ namespace Heron.Osm
             var c = _piece.Outline.ToList();
             while (c.Count > 4)
             {
-                int flattest = Enumerable.Range(0, c.Count).OrderBy(i => OsmFlat.Distance(c[i], c[(i + c.Count - 1) % c.Count], c[(i + 1) % c.Count])).First();
+                int flattest = Enumerable.Range(0, c.Count).OrderBy(i => FlatOutline.Distance(c[i], c[(i + c.Count - 1) % c.Count], c[(i + 1) % c.Count])).First();
                 c.RemoveAt(flattest);
-                if (_piece.Outline.Any(p => !OsmFlat.IsOnEdge(c, p, 0.05 * _metersToModel))) return null;
+                if (_piece.Outline.Any(p => !FlatOutline.IsOnEdge(c, p, 0.05 * _metersToModel))) return null;
             }
             if (c.Count != 4) return null;
             var sides = Enumerable.Range(0, 4).Select(i => c[(i + 1) % 4] - c[i]).ToArray();
@@ -188,7 +188,7 @@ namespace Heron.Osm
             if (Inside(center) > least) return center;
 
             // Start with a box around everything, and cut off what is on the wrong side of each wall
-            var box = OsmFlat.Box(o);
+            var box = FlatOutline.Box(o);
             var area = new List<Point3d> { box.Min, new Point3d(box.Max.X, box.Min.Y, 0), box.Max, new Point3d(box.Min.X, box.Max.Y, 0) };
             for (int i = 0; i < o.Count && area.Count > 0; i++)
             {
@@ -285,7 +285,7 @@ namespace Heron.Osm
 
         private List<Point3d[]> OneSlope()
         {
-            var flat = OsmRegion.ToMesh(_piece);
+            var flat = PolygonRegion.ToMesh(_piece);
             if (flat == null) return null;
             // The corners of the mesh are rounded a little by Rhino, so the exact ones of the outline are used
             var corners = _piece.Outline.Concat(_piece.Holes.SelectMany(h => h)).ToList();
@@ -394,12 +394,12 @@ namespace Heron.Osm
         /// gambrel or mansard roof is then bent: each point gets another height, and nothing moves sideways.
         /// </summary>
         /// <param name="piece">The outline as the skeleton used it, without corners on straight walls.</param>
-        private List<Point3d[]> FromSkeleton(out OsmPiece piece)
+        private List<Point3d[]> FromSkeleton(out PolygonPiece piece)
         {
             piece = null;
             // An onion is wider than its foot, and that can't be done here
             if (_skeleton == null || _shape == OsmRoof.Onion) return null;
-            piece = new OsmPiece { Outline = _skeleton.Rings[0].Select(OnGround).ToList(), Holes = _skeleton.Rings.Skip(1).Select(r => r.Select(OnGround).ToList()).ToList() };
+            piece = new PolygonPiece { Outline = _skeleton.Rings[0].Select(OnGround).ToList(), Holes = _skeleton.Rings.Skip(1).Select(r => r.Select(OnGround).ToList()).ToList() };
             var faces = _skeleton.Faces.Select(f => f.Points.ToList()).ToList();
             if (_shape != OsmRoof.Hipped && _shape != OsmRoof.Mansard && _shape != OsmRoof.Pyramidal && _shape != OsmRoof.Dome) RaiseEnds(faces, _shape == OsmRoof.HalfHipped);
             double top = faces.Max(f => f.Max(p => p.Z));
@@ -526,9 +526,9 @@ namespace Heron.Osm
         /// <summary>
         /// Closes the roof with walls and a bottom.  A wall goes from a side of the outline up to all points of the roof above that side.
         /// </summary>
-        private Mesh Close(OsmPiece piece, List<Point3d[]> faces, double from)
+        private Mesh Close(PolygonPiece piece, List<Point3d[]> faces, double from)
         {
-            var bottom = OsmRegion.ToMesh(piece);
+            var bottom = PolygonRegion.ToMesh(piece);
             if (bottom == null) return null;
             var mesh = new Mesh();
             mesh.Vertices.UseDoublePrecisionVertices = true;
@@ -603,7 +603,7 @@ namespace Heron.Osm
             var o = _piece.Outline;
             double radius = o.Average(p => p.DistanceTo(m));
             if (o.Count < 12 || o.Any(p => Math.Abs(p.DistanceTo(m) - radius) > 0.02 * radius)) return null;
-            if (o.Select((p, i) => OsmFlat.Distance(m, p, o[(i + 1) % o.Count])).Any(d => radius - d > 0.04 * radius)) return null;
+            if (o.Select((p, i) => FlatOutline.Distance(m, p, o[(i + 1) % o.Count])).Any(d => radius - d > 0.04 * radius)) return null;
 
             Point3d At(double width, double z) => new Point3d(m.X + radius * width, m.Y, z);
             Curve line;

@@ -16,7 +16,7 @@ namespace Heron.Osm
         {
             _outlines = outlines;
             _box = BoundingBox.Empty;
-            foreach (var outline in outlines) _box.Union(OsmFlat.Box(outline));
+            foreach (var outline in outlines) _box.Union(FlatOutline.Box(outline));
         }
 
         /// <summary>
@@ -39,7 +39,7 @@ namespace Heron.Osm
         }
 
         /// <summary>True if a point is inside the boundary, and not in one of its holes: it is then inside an odd number of the curves.</summary>
-        public bool Touches(Point3d p) => p.X >= _box.Min.X && p.X <= _box.Max.X && p.Y >= _box.Min.Y && p.Y <= _box.Max.Y && _outlines.Count(o => OsmFlat.Contains(o, p)) % 2 == 1;
+        public bool Touches(Point3d p) => p.X >= _box.Min.X && p.X <= _box.Max.X && p.Y >= _box.Min.Y && p.Y <= _box.Max.Y && _outlines.Count(o => FlatOutline.Contains(o, p)) % 2 == 1;
 
         /// <summary>
         /// True if a line has any part inside the boundary, or goes all the way around it.  The line can cross the boundary without having a
@@ -48,16 +48,16 @@ namespace Heron.Osm
         public bool Touches(IReadOnlyList<Point3d> line)
         {
             if (line.Count == 0) return false;
-            var box = OsmFlat.Box(line);
+            var box = FlatOutline.Box(line);
             if (box.Max.X < _box.Min.X || box.Min.X > _box.Max.X || box.Max.Y < _box.Min.Y || box.Min.Y > _box.Max.Y) return false;
             foreach (var p in line) if (Touches(p)) return true;
             foreach (var outline in _outlines)
                 for (int i = 1; i < line.Count; i++)
                     for (int k = 0, j = outline.Count - 1; k < outline.Count; j = k++)
-                        if (OsmFlat.Cross(line[i - 1], line[i], outline[j], outline[k])) return true;
+                        if (FlatOutline.Cross(line[i - 1], line[i], outline[j], outline[k])) return true;
             // Nothing inside and nothing crossing: either it goes around the boundary, or it is somewhere else.  A line that goes around a
             // hole of the boundary, but not around the boundary, would have had its corners inside
-            return line[0] == line[line.Count - 1] && _outlines.Any(o => OsmFlat.Contains(line, o[0]));
+            return line[0] == line[line.Count - 1] && _outlines.Any(o => FlatOutline.Contains(line, o[0]));
         }
     }
 }

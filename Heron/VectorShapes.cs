@@ -3,12 +3,12 @@
 //
 // Points and lines stay points and lines.  A polygon becomes what the user picked:
 //   0 Meshes       The mesh Heron has always made (see Convert.cs).  Its area is checked, because Rhino's patch sometimes gives a wrong one
-//                  without saying so, for example when an outline crosses itself.  Only then it is built again with Osm/OsmRegion.cs.
-//   1 Surfaces     A trimmed surface (a Brep) with its holes, also made by OsmRegion.
+//                  without saying so, for example when an outline crosses itself.  Only then it is built again with PolygonRegion.cs.
+//   1 Surfaces     A trimmed surface (a Brep) with its holes, also made by PolygonRegion.
 //   2 Outlines     The edges as closed polylines.
 //   3 Points Only  The corner points, for lines too.
 //
-// OsmRegion only knows flat outlines seen from above.  A roof or a wall that lies in one sloped plane is therefore turned until it is
+// PolygonRegion only knows flat outlines seen from above.  A roof or a wall that lies in one sloped plane is therefore turned until it is
 // horizontal, built there, and turned back.  See the class Polygon below.
 
 using System;
@@ -20,7 +20,6 @@ using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Parameters;
 using Grasshopper.Kernel.Types;
-using Heron.Osm;
 using OSGeo.OGR;
 using Rhino.Geometry;
 
@@ -394,7 +393,7 @@ namespace Heron
 
         // ---------- One polygon ----------
 
-        /// <summary>A polygon in the Rhino model, and the same polygon turned until it is horizontal, which OsmRegion can work with.</summary>
+        /// <summary>A polygon in the Rhino model, and the same polygon turned until it is horizontal, which PolygonRegion can work with.</summary>
         private sealed class Polygon
         {
             /// <summary>The outline and then the holes, without the first corner repeated at the end.  Empty if there is no outline.</summary>
@@ -407,7 +406,7 @@ namespace Heron
             private readonly double _tolerance;
             private readonly List<List<Point3d>> _flat;   // the rings, turned to horizontal
             private readonly Transform _back = Transform.Identity;
-            private List<OsmPiece> _pieces;
+            private List<PolygonPiece> _pieces;
 
             public Polygon(Geometry shape, Transform toModel, double tolerance)
             {
@@ -431,7 +430,7 @@ namespace Heron
                 IsPlanar = corners.All(p => Math.Abs(plane.DistanceTo(p)) <= tolerance);
                 // The plane can face either way.  It is made to face up.  A wall has no up, so it faces the side its outline is counterclockwise from
                 bool vertical = Math.Abs(plane.Normal.Z) < 1e-6;
-                if (vertical ? OsmFlat.SignedArea(Turned(Rings[0], Transform.PlaneToPlane(plane, Plane.WorldXY))) < 0 : plane.Normal.Z < 0) plane.Flip();
+                if (vertical ? FlatOutline.SignedArea(Turned(Rings[0], Transform.PlaneToPlane(plane, Plane.WorldXY))) < 0 : plane.Normal.Z < 0) plane.Flip();
                 Normal = plane.Normal;
                 var turn = Transform.PlaneToPlane(plane, Plane.WorldXY);
                 _back = Transform.PlaneToPlane(Plane.WorldXY, plane);
@@ -456,14 +455,14 @@ namespace Heron
             private static List<Point3d> Turned(List<Point3d> ring, Transform turn) => ring.Select(p => { p.Transform(turn); return p; }).ToList();
 
             /// <summary>The flat regions of this polygon.  Usually one, but an outline like a figure 8 is repaired and gives two.  None if it has no area.</summary>
-            public List<OsmPiece> Pieces
+            public List<PolygonPiece> Pieces
             {
                 get
                 {
                     if (_pieces != null) return _pieces;
                     // The file says which ring is the outline: the first one
-                    try { return _pieces = OsmRegion.Make(_flat.Select((r, i) => new OsmRing { Points = r, Role = i == 0 ? "outer" : "inner" }).ToList(), _tolerance); }
-                    catch (ApplicationException) { return _pieces = new List<OsmPiece>(); }   // GDAL couldn't repair it
+                    try { return _pieces = PolygonRegion.Make(_flat.Select((r, i) => new PolygonRing { Points = r, Role = i == 0 ? "outer" : "inner" }).ToList(), _tolerance); }
+                    catch (ApplicationException) { return _pieces = new List<PolygonPiece>(); }   // GDAL couldn't repair it
                 }
             }
 
@@ -478,7 +477,7 @@ namespace Heron
                 var breps = new List<Brep>();
                 foreach (var piece in Pieces)
                 {
-                    var brep = OsmRegion.ToBrepFast(piece, _tolerance) ?? OsmRegion.ToBrep(piece, _tolerance);
+                    var brep = PolygonRegion.ToBrepFast(piece, _tolerance) ?? PolygonRegion.ToBrep(piece, _tolerance);
                     if (brep == null) return null;
                     if (!_back.IsIdentity) brep.Transform(_back);
                     breps.Add(brep);
@@ -492,7 +491,7 @@ namespace Heron
                 Mesh all = null;
                 foreach (var piece in Pieces)
                 {
-                    var mesh = OsmRegion.ToMesh(piece);
+                    var mesh = PolygonRegion.ToMesh(piece);
                     if (mesh == null) return null;
                     if (all == null) all = mesh; else all.Append(mesh);
                 }
@@ -522,7 +521,7 @@ namespace Heron
                     {
                         int next = (i + 1) % _flat[r].Count;
                         Point3d a = _flat[r][i], b = _flat[r][next];
-                        double distance = OsmFlat.Distance(p, a, b);
+                        double distance = FlatOutline.Distance(p, a, b);
                         if (distance >= best) continue;
                         best = distance;
                         // How far along the side it is, from 0 to 1.  A corner gives 0 or 1, a point where the outline crosses itself something between
@@ -540,7 +539,7 @@ namespace Heron
                 {
                     var line = new Polyline(Rings[i]);
                     line.Add(line[0]);
-                    if (OsmFlat.SignedArea(_flat[i]) < 0 == (i == 0)) line.Reverse();
+                    if (FlatOutline.SignedArea(_flat[i]) < 0 == (i == 0)) line.Reverse();
                     yield return line.ToPolylineCurve();
                 }
             }

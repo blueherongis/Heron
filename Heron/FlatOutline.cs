@@ -5,9 +5,9 @@ using System;
 using System.Collections.Generic;
 using Rhino.Geometry;
 
-namespace Heron.Osm
+namespace Heron
 {
-    internal static class OsmFlat
+    internal static class FlatOutline
     {
         /// <summary>The area of an outline: positive if it runs counterclockwise, negative if clockwise.</summary>
         public static double SignedArea(IReadOnlyList<Point3d> outline)

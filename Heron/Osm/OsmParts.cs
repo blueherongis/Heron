@@ -17,7 +17,7 @@ namespace Heron.Osm
     internal sealed class OsmFootprint
     {
         public OsmFeature Feature;
-        public List<OsmPiece> Pieces;
+        public List<PolygonPiece> Pieces;
         public BoundingBox Box;
         public double Area;
 
@@ -30,11 +30,11 @@ namespace Heron.Osm
         /// <summary>True once it has been put in the output.</summary>
         public bool Done;
 
-        public OsmFootprint(OsmFeature feature, List<OsmPiece> pieces)
+        public OsmFootprint(OsmFeature feature, List<PolygonPiece> pieces)
         {
             Feature = feature;
             Pieces = pieces;
-            Box = OsmFlat.Box(pieces.SelectMany(p => p.Outline).ToList());
+            Box = FlatOutline.Box(pieces.SelectMany(p => p.Outline).ToList());
             Area = pieces.Sum(p => p.Area);
         }
 
@@ -82,7 +82,7 @@ namespace Heron.Osm
             foreach (var building in buildings)
             {
                 if (building == part || !building.IsNear(part)) continue;
-                double covered = OsmRegion.SharedArea(building.Pieces, part.Pieces) / part.Area;
+                double covered = PolygonRegion.SharedArea(building.Pieces, part.Pieces) / part.Area;
                 if (covered < 0.5 || covered < most - 0.01) continue;
                 if (best != null && covered < most + 0.01 && building.Area >= best.Area) continue;
                 best = building;
