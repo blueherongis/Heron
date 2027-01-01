@@ -73,6 +73,14 @@ namespace Heron
                 int count = 0;
                 foreach (GH_String addressString in branch)
                 {
+                    ///An empty item, such as a missing value from Import Vector, has nothing to look up.  Keep a place for it
+                    if (addressString?.Value == null)
+                    {
+                        addr.Append(new GH_String("There is no address here"), path);
+                        lony.Append(new GH_String(""), path);
+                        latx.Append(new GH_String(""), path);
+                        continue;
+                    }
                     string address = System.Net.WebUtility.UrlEncode(addressString.Value);
                     asked++;
                     JObject ja = null;

@@ -119,7 +119,8 @@ namespace Heron
 
                           if (height.PathExists(pth))
                           {
-                              if (height.get_Branch(pth).Count > 0)
+                              ///A null, such as a missing value from Import Vector, means there is no height, so the patch stays flat
+                              if (height.get_Branch(pth).Count > 0 && height.get_Branch(pth)[0] != null)
                               {
                                   GH_Convert.ToDouble(height.get_Branch(pth)[0], out offset, 0);
                                   if (extrudeDir == "Extrude Z") { mPatch = mPatch.Offset(offset, true, Vector3d.ZAxis); }
