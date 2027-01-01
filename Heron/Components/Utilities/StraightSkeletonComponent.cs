@@ -15,7 +15,6 @@ using System.Threading.Tasks;
 using Grasshopper.Kernel;
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
-using Heron.Osm;
 using Heron.StraightSkeletons;
 using Rhino;
 using Rhino.Geometry;
@@ -56,7 +55,7 @@ namespace Heron
         private sealed class Job
         {
             public GH_Path Path;
-            public OsmPiece Piece;       // in the plane of the curves
+            public PolygonPiece Piece;       // in the plane of the curves
             public Transform Back;       // from there to where the curves are
             public List<Line> Skeleton;
             public List<Brep> Faces;
@@ -118,7 +117,7 @@ namespace Heron
         /// <summary>Makes the outlines and holes of a branch.  Each outline gets its own branch: that of the curves, with a number added.</summary>
         private void Prepare(List<Curve> curves, GH_Path path, double tolerance, List<Job> jobs)
         {
-            var rings = new List<OsmRing>();
+            var rings = new List<PolygonRing>();
             Plane? plane = null;
             foreach (var curve in curves)
             {
@@ -133,7 +132,7 @@ namespace Heron
                 if (plane == null) plane = own.ZAxis.IsParallelTo(Vector3d.ZAxis, 1e-6) != 0 ? new Plane(own.Origin, Vector3d.XAxis, Vector3d.YAxis) : own;
                 if (!curve.TryGetPolyline(out Polyline line)) line = curve.ToPolyline(tolerance, 0.1, 0, 0)?.ToPolyline();
                 if (line == null || line.Count < 4) { AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "A curve on " + path + " has no area, so it was left out."); continue; }
-                rings.Add(new OsmRing
+                rings.Add(new PolygonRing
                 {
                     Role = "",
                     Points = line.Take(line.Count - 1).Select(p => { plane.Value.ClosestParameter(p, out double u, out double v); return new Point3d(u, v, 0); }).ToList()
@@ -141,7 +140,7 @@ namespace Heron
             }
             if (rings.Count == 0) return;
             int number = 0;
-            foreach (var piece in OsmRegion.Make(rings, tolerance))
+            foreach (var piece in PolygonRegion.Make(rings, tolerance))
                 jobs.Add(new Job { Path = path.AppendElement(number++), Piece = piece, Back = Transform.PlaneToPlane(Plane.WorldXY, plane.Value) });
             if (number == 0) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "The curves on " + path + " are too small or too thin, so they were left out.");
         }

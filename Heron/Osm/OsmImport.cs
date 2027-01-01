@@ -67,7 +67,7 @@ namespace Heron.Osm
         /// <summary>True to build buildings and other structures, false for only their flat outlines.  Then parts are left out, so that nothing overlaps.</summary>
         public bool Solids = true;
 
-        /// <summary>Only features that touch this are imported.  Null for everything.</summary>
+        /// <summary>Only features that touch this are imported.  Null for everything, when Clipped is False.</summary>
         public OsmBoundary Boundary;
 
         /// <summary>The numbers of the primary features to import.  Empty for all.</summary>
@@ -106,7 +106,7 @@ namespace Heron.Osm
             public bool IsRegion;
 
             /// <summary>For a region: its outlines and holes.  Null if the lines don't close.</summary>
-            public List<OsmPiece> Pieces;
+            public List<PolygonPiece> Pieces;
 
             /// <summary>False if a part of a group is missing from the file.</summary>
             public bool IsComplete = true;
@@ -154,6 +154,28 @@ namespace Heron.Osm
             return import.Notes;
         }
 
+        /// <summary>
+        /// Only shows what is in a file, without making any features: its area, and the names of all fields, the most used ones first.
+        /// </summary>
+        public static void Look(OsmFile file, OsmSettings settings, OsmTrees trees, GH_Path path)
+        {
+            var import = new OsmImport(file, null, settings, trees, path);
+            if (file.Bounds != null) import.FindExtents(path);
+            else if (file.Lon.Count > 0)
+            {
+                // The file doesn't say what area it covers, but a boundary can only be drawn if there is something to draw it on
+                var around = new[] { file.Lon.Min(), file.Lat.Min(), file.Lon.Max(), file.Lat.Max() };
+                import.AddExtents(around, path);
+            }
+            trees.Fields.AppendRange(import.Counted().SelectMany(f => f.Tags).GroupBy(t => t.Key).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => new GH_String(g.Key)), path);
+        }
+
+        /// <summary>How many features of a file have tags and pass the filters.</summary>
+        public static int Count(OsmFile file, OsmSettings settings) => new OsmImport(file, null, settings, null, new GH_Path(0)).Counted().Count();
+
+        private IEnumerable<OsmFeature> Counted() => _file.Features.Where(f => f.Tags.Count > 0 && Passes(f, OsmPrimaryFeatures.Of(f)));
+
         /// <summary>Imports a feature if it passes the filters and touches the boundary.</summary>
         private void Import(OsmFeature feature, OsmFootprint footprint)
         {
@@ -190,8 +212,12 @@ namespace Heron.Osm
 
         private void FindExtents(GH_Path path)
         {
-            if (_file.Bounds == null) return;
-            var b = _file.Bounds;
+            if (_file.Bounds != null) AddExtents(_file.Bounds, path);
+        }
+
+        /// <param name="b">The smallest longitude and latitude, and then the largest.</param>
+        private void AddExtents(double[] b, GH_Path path)
+        {
             var corners = _settings.Place(new[] { b[0], b[2], b[2], b[0], b[0] }, new[] { b[1], b[1], b[3], b[3], b[1] });
             if (corners.All(p => p.IsValid)) _trees.Extents.Append(new GH_Curve(new PolylineCurve(corners)), path);
         }
@@ -332,19 +358,19 @@ namespace Heron.Osm
         {
             if (shape.Pieces != null || shape.Problem != null || !shape.IsRegion || shape.Lines.Count == 0) return;
             var leftOver = new List<List<int>>();
-            var rings = new List<OsmRing>();
+            var rings = new List<PolygonRing>();
             // Outlines and holes are joined separately, so that a hole along the edge doesn't get mixed up with it
             foreach (var role in shape.Lines.GroupBy(l => l.Role == "outer" || l.Role == "inner" ? l.Role : ""))
-                rings.AddRange(OsmRegion.Rings(role.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = role.Key }));
+                rings.AddRange(OsmRings.Join(role.Select(l => l.At), leftOver).Select(r => new PolygonRing { Points = Corners(r), Role = role.Key }));
             // Roles aren't always right.  If lines are left over, try all of them together and let their position decide
             if (leftOver.Count > 0)
             {
                 leftOver.Clear();
-                rings = OsmRegion.Rings(shape.Lines.Select(l => l.At), leftOver).Select(r => new OsmRing { Points = Corners(r), Role = "" }).ToList();
+                rings = OsmRings.Join(shape.Lines.Select(l => l.At), leftOver).Select(r => new PolygonRing { Points = Corners(r), Role = "" }).ToList();
             }
             if (leftOver.Count > 0) return;
             rings.RemoveAll(r => r.Points.Count < 3);
-            var pieces = rings.Count > 0 ? OsmRegion.Make(rings, _settings.Tolerance) : new List<OsmPiece>();
+            var pieces = rings.Count > 0 ? PolygonRegion.Make(rings, _settings.Tolerance) : new List<PolygonPiece>();
             if (pieces.Count > 0) shape.Pieces = pieces; else shape.Problem = "skipped because the outline has no area";
         }
 
@@ -354,7 +380,7 @@ namespace Heron.Osm
             var boundary = _settings.Boundary;
             if (boundary == null) return true;
             if (shape.Points.Any(p => boundary.Touches(_places[p])) || shape.Lines.Any(l => boundary.Touches(Points(l.At)))) return true;
-            return shape.IsRegion && shape.Lines.Count > 1 && OsmRegion.Rings(shape.Lines.Select(l => l.At), new List<List<int>>()).Any(r => boundary.Touches(Points(r)));
+            return shape.IsRegion && shape.Lines.Count > 1 && OsmRings.Join(shape.Lines.Select(l => l.At), new List<List<int>>()).Any(r => boundary.Touches(Points(r)));
         }
 
         private bool AddShape(OsmFeature f, OsmFootprint footprint, GH_Path path)
@@ -405,13 +431,13 @@ namespace Heron.Osm
         }
 
         /// <summary>Adds the flat shape of each piece: a mesh or a Brep.  A piece that can't be made comes out as its outlines.</summary>
-        private void AddRegion(OsmFeature f, List<OsmPiece> pieces, Color color, GH_Path path)
+        private void AddRegion(OsmFeature f, List<PolygonPiece> pieces, Color color, GH_Path path)
         {
             foreach (var piece in pieces)
             {
                 if (_settings.AsMesh)
                 {
-                    var mesh = OsmRegion.ToMesh(piece);
+                    var mesh = PolygonRegion.ToMesh(piece);
                     if (mesh != null)
                     {
                         mesh.VertexColors.CreateMonotoneMesh(color);   // keeps the color when it is moved or baked, see OsmColors.Paint
@@ -421,7 +447,7 @@ namespace Heron.Osm
                 }
                 else
                 {
-                    var brep = OsmRegion.ToBrep(piece, _settings.Tolerance);
+                    var brep = PolygonRegion.ToBrep(piece, _settings.Tolerance);
                     if (brep != null) { Add(new GH_Brep(brep), color, path); continue; }
                 }
                 Notes.Add("that could not be filled, so the outlines came in as curves", f);
@@ -471,7 +497,7 @@ namespace Heron.Osm
                 return;
             }
 
-            var gap = OsmRegion.Without(building.Pieces, building.Parts.SelectMany(p => p.Pieces), NarrowGap * _settings.MetersToModel, out double left);
+            var gap = PolygonRegion.Without(building.Pieces, building.Parts.SelectMany(p => p.Pieces), NarrowGap * _settings.MetersToModel, out double left);
             if (left > building.Area * (1 - FullyCovered) && gap.Count > 0)
             {
                 // If the outline is as tall as its tallest part, its height is most likely that of the tower and not of the rest, so nothing is guessed.

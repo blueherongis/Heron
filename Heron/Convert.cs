@@ -310,11 +310,13 @@ namespace Heron
             return cList;
         }
 
-        public static Mesh OgrPolygonToMesh(OSGeo.OGR.Geometry polygon, Transform transform)
+        /// <param name="tolerance">Leave it out to use the tolerance of the Rhino file.</param>
+        public static Mesh OgrPolygonToMesh(OSGeo.OGR.Geometry polygon, Transform transform, double? tolerance = null)
         {
             ///Set tol if in a headless environment ie Hops or Compute
             double tol = 0.001;
-            if (Rhino.RhinoDoc.ActiveDoc != null) { tol = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance; }
+            if (tolerance != null) { tol = tolerance.Value; }
+            else if (Rhino.RhinoDoc.ActiveDoc != null) { tol = Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance; }
             List<Curve> pList = new List<Curve>();
             OSGeo.OGR.Geometry sub_geom;
 
@@ -433,6 +435,12 @@ namespace Heron
                 }
                 sub_geom.Dispose();
             }
+            return JoinPolygonMeshes(mList);
+        }
+
+        /// <summary>Joins the meshes of the polygons in a multipolygon.  Also used by VectorShapes.cs, which checks the meshes first.</summary>
+        public static Mesh JoinPolygonMeshes(List<Mesh> mList)
+        {
             Mesh m = new Mesh();
             m.Append(mList);
 

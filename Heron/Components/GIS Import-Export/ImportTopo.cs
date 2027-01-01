@@ -428,9 +428,9 @@ namespace Heron
         /// <summary>
         /// The pixels of the file that cover a rectangle in the model, plus one more on each side: the first column and row, then how many
         /// columns and rows.  Follows the sides of the rectangle, because they can be turned or curved in the file's coordinate system.
-        /// Null if the file has none there.
+        /// Null if the file has none there.  Import Topo Lite uses this too.
         /// </summary>
-        private static int[] PixelsAround(Polyline rectangle, Transform modelToHeron, OSGeo.OSR.CoordinateTransformation heronToFile, double[] fileToPixel, int width, int height)
+        internal static int[] PixelsAround(Polyline rectangle, Transform modelToHeron, OSGeo.OSR.CoordinateTransformation heronToFile, double[] fileToPixel, int width, int height)
         {
             double left = double.MaxValue, top = double.MaxValue, right = double.MinValue, bottom = double.MinValue;
             const int steps = 16;

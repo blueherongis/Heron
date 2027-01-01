@@ -7,6 +7,9 @@
 //   - missing: a job is started for it.
 // After the last run of a solve, jobs that no run asked for (inputs changed, boundary removed, Run off) are cancelled.
 // When a job finishes, the component is solved again so the result comes out.
+// Rhino Compute, which Hops also uses, runs a definition once without a window and then sends the results back.  A second solve would come too late, so
+// there a component can wait for its jobs instead (WaitIfNoWindow).  With a window nothing ever waits.
+//
 // (Before this, a component kept a single job, so two boundaries kept cancelling each other's job and it never finished.)
 
 using System;
@@ -25,6 +28,8 @@ namespace Heron
             public CancellationTokenSource Cts = new CancellationTokenSource();
             public T Result;                 // set on the UI thread when the job is done
             public volatile string Progress = "Loading...";
+            public Task<T> Work;             // gives the result, or null if the job was cancelled
+            public Func<Exception, T> OnError;
         }
 
         private readonly GH_Component _owner;
@@ -33,6 +38,42 @@ namespace Heron
         private readonly List<string> _usedOrder = new List<string>();
 
         public BackgroundJobs(GH_Component owner) { _owner = owner; }
+
+        // ---- Without a window ----
+
+        // True in Rhino Compute.  A field, so that a test can say so in a Rhino that has a window
+        private Func<bool> _noWindow = () => Rhino.RhinoApp.IsRunningHeadless;
+
+        // The downloads have time limits of their own, for a service that doesn't answer.  This one is for a service that keeps sending, but far too slowly
+        private TimeSpan _longestWait = TimeSpan.FromMinutes(10);
+
+        /// <summary>
+        /// Without a window: waits until the jobs of this solve are done, and returns true if there was anything to wait for.  Then the component has to
+        /// be solved again.  With a window it returns false at once.  All jobs were started before, so they run at the same time.
+        /// </summary>
+        public bool WaitIfNoWindow()
+        {
+            if (!_noWindow()) return false;
+            var running = _usedOrder.Where(k => _jobs.TryGetValue(k, out var j) && j.Result == null).Select(k => _jobs[k]).ToList();
+            if (running.Count == 0) return false;
+            Task.WaitAll(running.Select(j => (Task)j.Work).ToArray(), _longestWait);
+            foreach (var job in running)
+            {
+                if (job.Work.IsCompletedSuccessfully) job.Result = job.Work.Result;
+                if (job.Result != null) continue;
+                job.Cts.Cancel();
+                job.Result = job.OnError(new TimeoutException("It took longer than " + _longestWait.TotalMinutes.ToString("0.#") + " minutes."));
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Without a window: forgets the results after a solve.  Compute keeps a definition in memory and there is nobody to turn Run off and on, so
+        /// each run downloads again.  Otherwise an error would stay until the inputs change.
+        /// </summary>
+        public void ForgetIfNoWindow() { if (_noWindow()) CancelAll(); }
+
+        // ---- Jobs ----
 
         /// <summary>Call from BeforeSolveInstance.</summary>
         public void BeginSolve() { _used = new HashSet<string>(); _usedOrder.Clear(); }
@@ -50,10 +91,12 @@ namespace Heron
             if (!_jobs.TryGetValue(key, out var job))
             {
                 onStart?.Invoke();
-                job = _jobs[key] = new Job();
+                job = _jobs[key] = new Job { OnError = onError };
                 var ct = job.Cts.Token;
                 var started = job;
-                Task.Run(() =>
+                // Without a window there is nobody to show progress to, and the main thread can be the one that waits, so it isn't asked for anything
+                bool noWindow = _noWindow();
+                job.Work = Task.Run(() =>
                 {
                     T res;
                     // While the job runs, macOS is told Rhino is busy, so App Nap doesn't slow it when Rhino isn't in front
@@ -63,6 +106,7 @@ namespace Heron
                         res = work(ct, s =>
                         {
                             started.Progress = s;
+                            if (noWindow) return;
                             Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
                             {
                                 if (IsCurrent(key, started)) { _owner.Message = ProgressMessage(); _owner.OnDisplayExpired(true); }
@@ -70,16 +114,18 @@ namespace Heron
                         });
                     }
                     // Stopped on purpose.  A web request that ran out of time also ends this way, but that is an error to show
-                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return; }
+                    catch (OperationCanceledException) when (ct.IsCancellationRequested) { return null; }
                     catch (Exception ex) { res = onError(WebErrors.Explain(ex)); }
-                    if (ct.IsCancellationRequested) return;
+                    if (ct.IsCancellationRequested) return null;
+                    if (noWindow) return res;
                     Rhino.RhinoApp.InvokeOnUiThread((Action)(() =>
                     {
                         if (!IsCurrent(key, started)) return; // cancelled or replaced meanwhile
                         started.Result = res;
                         _owner.ExpireSolution(true);
                     }));
-                }, ct);
+                    return res;
+                });
             }
             result = job.Result;
             progress = job.Progress;

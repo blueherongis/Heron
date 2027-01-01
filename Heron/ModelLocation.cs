@@ -26,6 +26,29 @@ namespace Heron
         }
 
         /// <summary>
+        /// Places a model that has no location yet at the center of some data, so that the data lands around Rhino's origin. Far from the origin Rhino is less
+        /// exact, and shapes can display with jitter. The elevation stays 0. Gives the place as text, for a message, or throws an error that says what is wrong.
+        /// </summary>
+        /// <param name="srs">The coordinate system of x and y, which are the center of the data.</param>
+        public static string SetToCenter(OSGeo.OSR.SpatialReference srs, double x, double y)
+        {
+            using (var wgs84 = new OSGeo.OSR.SpatialReference(OSGeo.OSR.Osr.SRS_WKT_WGS84_LAT_LONG))
+            using (var center = new OSGeo.OGR.Geometry(OSGeo.OGR.wkbGeometryType.wkbPoint))
+            {
+                center.AddPoint(x, y, 0.0);
+                center.AssignSpatialReference(srs);
+                // To WGS84 longitude (X) and latitude (Y), which is what the EarthAnchorPoint uses
+                if (center.TransformTo(wgs84) != 0) throw new System.InvalidOperationException("the center cannot be converted to latitude and longitude");
+                double lat = center.GetY(0), lon = center.GetX(0);
+                // Written this way around, because a comparison with "not a number" is always false
+                if (!(System.Math.Abs(lat) <= 90 && System.Math.Abs(lon) <= 180))
+                    throw new System.InvalidOperationException("the center cannot be converted to latitude and longitude");
+                Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint = new Rhino.DocObjects.EarthAnchorPoint { EarthBasepointLatitude = lat, EarthBasepointLongitude = lon };
+                return "latitude " + lat.ToString("0.######") + ", longitude " + lon.ToString("0.######");
+            }
+        }
+
+        /// <summary>
         /// Recomputes the components that use the location, after Set EAP set it: the same ones Update on Set SRS recomputes. Those
         /// with a Run input that is off don't download anything.
         /// </summary>

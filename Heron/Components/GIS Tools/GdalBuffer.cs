@@ -143,7 +143,7 @@ namespace Heron.Components.GIS_Tools
                     case "Point":
                         geomList.First().CastTo<Point3d>(out pt);
                         var bufferPt = Heron.Convert.Point3dToOgrPoint(pt, transform).Buffer(buffDist, quadsecs);
-                        gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferPt, revTransform), new GH_Path(a));
+                        AddBuffer(gGooBuffered, bufferPt, revTransform, new GH_Path(a), path);
                         break;
 
                     case "MultiPoint":
@@ -158,14 +158,14 @@ namespace Heron.Components.GIS_Tools
                             OSGeo.OGR.Geometry bufferedSubPts = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiPolygon25D);
                             for (int ptIndex = 0; ptIndex < crvs.Count; ptIndex++)
                             {
-                                bufferedSubPts.AddGeometry(Heron.Convert.Point3dToOgrPoint(pts[ptIndex], transform).Buffer(buffList[ptIndex].Value, quadsecs));
+                                bufferedSubPts.AddGeometry(Heron.Convert.Point3dToOgrPoint(pts[ptIndex], transform).Buffer((buffList[ptIndex]?.Value ?? 0), quadsecs));
                             }
-                            gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferedSubPts.Buffer(0, quadsecs), revTransform), new GH_Path(a));
+                            AddBuffer(gGooBuffered, bufferedSubPts.Buffer(0, quadsecs), revTransform, new GH_Path(a), path);
                         }
                         else
                         {
                             var bufferPts = Heron.Convert.Point3dsToOgrMultiPoint(pts, transform).Buffer(buffDist, quadsecs);
-                            gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferPts, revTransform), new GH_Path(a));
+                            AddBuffer(gGooBuffered, bufferPts, revTransform, new GH_Path(a), path);
                         }
 
                         break;
@@ -173,7 +173,7 @@ namespace Heron.Components.GIS_Tools
                     case "Curve":
                         geomList.First().CastTo<Curve>(out crv);
                         var bufferCrv = Heron.Convert.CurveToOgrLinestring(crv, transform).Buffer(buffDist, quadsecs);
-                        gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferCrv, revTransform), new GH_Path(a));
+                        AddBuffer(gGooBuffered, bufferCrv, revTransform, new GH_Path(a), path);
                         break;
 
                     case "MultiCurve":
@@ -191,14 +191,14 @@ namespace Heron.Components.GIS_Tools
                                 OSGeo.OGR.Geometry bufferedSubCrvs = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiPolygon25D);
                                 for (int crvIndex = 0; crvIndex < crvs.Count; crvIndex++)
                                 {
-                                    bufferedSubCrvs.AddGeometry(Heron.Convert.CurveToOgrPolygon(crvs[crvIndex], transform).Buffer(buffList[crvIndex].Value, quadsecs));
+                                    bufferedSubCrvs.AddGeometry(Heron.Convert.CurveToOgrPolygon(crvs[crvIndex], transform).Buffer((buffList[crvIndex]?.Value ?? 0), quadsecs));
                                 }
-                                gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferedSubCrvs.Buffer(0, quadsecs), revTransform), new GH_Path(a));
+                                AddBuffer(gGooBuffered, bufferedSubCrvs.Buffer(0, quadsecs), revTransform, new GH_Path(a), path);
                             }
                             else
                             {
                                 var bufferCrvs = Heron.Convert.CurvesToOgrPolygon(crvs, transform).Buffer(buffDist, quadsecs);
-                                gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferCrvs, revTransform), new GH_Path(a));
+                                AddBuffer(gGooBuffered, bufferCrvs, revTransform, new GH_Path(a), path);
                             }
                         }
                         else
@@ -208,14 +208,14 @@ namespace Heron.Components.GIS_Tools
                                 OSGeo.OGR.Geometry bufferedSubCrvs = new OSGeo.OGR.Geometry(wkbGeometryType.wkbMultiPolygon25D);
                                 for (int crvIndex = 0; crvIndex<crvs.Count; crvIndex ++)
                                 {
-                                    bufferedSubCrvs.AddGeometry(Heron.Convert.CurveToOgrLinestring(crvs[crvIndex], transform).Buffer(buffList[crvIndex].Value, quadsecs));
+                                    bufferedSubCrvs.AddGeometry(Heron.Convert.CurveToOgrLinestring(crvs[crvIndex], transform).Buffer((buffList[crvIndex]?.Value ?? 0), quadsecs));
                                 }
-                                gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferedSubCrvs.Buffer(0,quadsecs), revTransform), new GH_Path(a));
+                                AddBuffer(gGooBuffered, bufferedSubCrvs.Buffer(0,quadsecs), revTransform, new GH_Path(a), path);
                             }
                             else
                             {
                                 var bufferCrvs = Heron.Convert.CurvesToOgrMultiLinestring(crvs, transform).Buffer(buffDist, quadsecs);
-                                gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferCrvs, revTransform), new GH_Path(a));
+                                AddBuffer(gGooBuffered, bufferCrvs, revTransform, new GH_Path(a), path);
                             }
                         }
                         
@@ -225,7 +225,7 @@ namespace Heron.Components.GIS_Tools
                         geomList.First().CastTo<Mesh>(out mesh);
                         mesh.Ngons.AddPlanarNgons(DocumentTolerance());
                         var bufferPoly = Ogr.ForceToMultiPolygon(Heron.Convert.MeshToMultiPolygon(mesh, transform)).Buffer(buffDist, quadsecs);
-                        gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferPoly, revTransform), new GH_Path(a));
+                        AddBuffer(gGooBuffered, bufferPoly, revTransform, new GH_Path(a), path);
                         break;
 
                     case "MultiMesh":
@@ -237,7 +237,7 @@ namespace Heron.Components.GIS_Tools
                             multiMesh.Append(meshPart);
                         }
                         var bufferPolys = Ogr.ForceToMultiPolygon(Heron.Convert.MeshToMultiPolygon(multiMesh, transform)).Buffer(buffDist, quadsecs);
-                        gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferPolys, revTransform), new GH_Path(a));
+                        AddBuffer(gGooBuffered, bufferPolys, revTransform, new GH_Path(a), path);
                         break;
 
                     case "Mixed":
@@ -270,7 +270,7 @@ namespace Heron.Components.GIS_Tools
 
                         }
                         var bufferCol = geoCollection.Buffer(buffDist, quadsecs);
-                        gGooBuffered.AppendRange(Heron.Convert.OgrGeomToGHGoo(bufferCol, revTransform), new GH_Path(a));
+                        AddBuffer(gGooBuffered, bufferCol, revTransform, new GH_Path(a), path);
                         break;
 
 
@@ -288,6 +288,21 @@ namespace Heron.Components.GIS_Tools
             ds.Dispose();
 
             DA.SetDataTree(0, gGooBuffered);
+        }
+
+        /// <summary>
+        /// Adds a buffered shape to the output.  Nothing is left of a point or line with a distance of 0, or with a null, which counts as 0.  That gives an
+        /// empty branch, so that the other branches still get their shapes.
+        /// </summary>
+        private void AddBuffer(GH_Structure<IGH_GeometricGoo> tree, OSGeo.OGR.Geometry buffered, Transform transform, GH_Path path, GH_Path inputPath)
+        {
+            if (buffered != null && !buffered.IsEmpty())
+            {
+                tree.AppendRange(Heron.Convert.OgrGeomToGHGoo(buffered, transform), path);
+                return;
+            }
+            tree.EnsurePath(path);
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Nothing is left of the geometry at branch " + inputPath + " with this buffer distance. Is the distance 0 or null?");
         }
 
         /// <summary>

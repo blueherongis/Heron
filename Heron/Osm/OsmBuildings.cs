@@ -41,7 +41,7 @@ namespace Heron.Osm
     internal sealed class OsmBuilt
     {
         public readonly List<IGH_GeometricGoo> Solids = new List<IGH_GeometricGoo>();
-        public readonly List<OsmPiece> Flat = new List<OsmPiece>();
+        public readonly List<PolygonPiece> Flat = new List<PolygonPiece>();
         public void Add(OsmBuilt other) { Solids.AddRange(other.Solids); Flat.AddRange(other.Flat); }
     }
 
@@ -111,7 +111,7 @@ namespace Heron.Osm
         /// <summary>
         /// Makes solids that go straight up, one for each piece of the footprint.  A building without any height stays flat.
         /// </summary>
-        public OsmBuilt Solids(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
+        public OsmBuilt Solids(OsmFeature f, List<PolygonPiece> pieces, OsmHeights heights)
         {
             double from = heights.From, to = heights.To;
             var built = new OsmBuilt();
@@ -129,9 +129,9 @@ namespace Heron.Osm
         }
 
         /// <summary>A closed mesh: the flat mesh of the footprint as the bottom and the top, and a wall along every open edge.</summary>
-        private static Mesh MeshSolid(OsmPiece piece, double from, double to)
+        private static Mesh MeshSolid(PolygonPiece piece, double from, double to)
         {
-            var flat = OsmRegion.ToMesh(piece);
+            var flat = PolygonRegion.ToMesh(piece);
             if (flat == null) return null;
             int n = flat.Vertices.Count;
             var mesh = new Mesh();
@@ -162,7 +162,7 @@ namespace Heron.Osm
             return mesh.IsClosed ? mesh : null;
         }
 
-        private GeometryBase BrepSolid(OsmPiece piece, double from, double to)
+        private GeometryBase BrepSolid(PolygonPiece piece, double from, double to)
         {
             if (piece.Holes.Count == 0)
             {
@@ -172,8 +172,8 @@ namespace Heron.Osm
                 if (solid != null && solid.PathTangent.Z < 0) solid = Extrusion.Create(outline, from - to, true);
                 return solid;
             }
-            // The flat region always faces up (see OsmRegion), so the solid always goes up too
-            var flat = OsmRegion.ToBrep(piece, _settings.Tolerance);
+            // The flat region always faces up (see PolygonRegion), so the solid always goes up too
+            var flat = PolygonRegion.ToBrep(piece, _settings.Tolerance);
             if (flat == null) return null;
             flat.Translate(0, 0, from);
             return Brep.CreateFromOffsetFace(flat.Faces[0], to - from, _settings.Tolerance, false, true);
@@ -198,7 +198,7 @@ namespace Heron.Osm
         /// <summary>
         /// The solids of a building or part, with a roof if the tags give one, or else with a flat top.  A roof that can't be built is noted.
         /// </summary>
-        public OsmBuilt WithRoof(OsmFeature f, List<OsmPiece> pieces, OsmHeights heights)
+        public OsmBuilt WithRoof(OsmFeature f, List<PolygonPiece> pieces, OsmHeights heights)
         {
             string name = f.Tag("roof:shape");
             double height = heights.To - heights.From;
@@ -218,7 +218,7 @@ namespace Heron.Osm
                 {
                     var roof = new OsmRoofs(piece, shape, direction, f.Tag("roof:orientation") == "across", _settings.Tolerance, _settings.MetersToModel);
                     double rise = Rise(f, shape, roof.Run, height);
-                    if (rise <= _settings.Tolerance) { built.Add(Solids(f, new List<OsmPiece> { piece }, heights)); continue; }   // roof:height=0
+                    if (rise <= _settings.Tolerance) { built.Add(Solids(f, new List<PolygonPiece> { piece }, heights)); continue; }   // roof:height=0
                     solid = roof.Make(heights.From, heights.To - rise, heights.To, _settings.AsMesh);
                 }
                 catch (Exception ex) when (!(ex is OutOfMemoryException)) { /* told below, and the top stays flat */ }
@@ -229,7 +229,7 @@ namespace Heron.Osm
                     continue;
                 }
                 _notes.Add("with a roof that could not be built, so it is flat", f, name);
-                built.Add(Solids(f, new List<OsmPiece> { piece }, heights));
+                built.Add(Solids(f, new List<PolygonPiece> { piece }, heights));
             }
             return built;
         }
@@ -313,7 +313,7 @@ namespace Heron.Osm
                 {
                     string cover = other.Feature.Tag("roof:shape");
                     if (other == part || cover != null && cover != "flat" || Heights(other.Feature).To <= own.To) continue;
-                    if (OsmRegion.SharedArea(other.Pieces, part.Pieces) > other.Area * 0.98) inside.Add(other);
+                    if (PolygonRegion.SharedArea(other.Pieces, part.Pieces) > other.Area * 0.98) inside.Add(other);
                 }
                 return part;
             }
