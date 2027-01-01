@@ -28,12 +28,13 @@ namespace Heron
         protected override void RegisterInputParams(GH_InputParamManager pManager)
         {
             int boundary = pManager.AddCurveParameter("Boundary", "boundary", "Closed curves around the area to import.  They can have any shape.  Everything that touches the inside, or goes around it, " +
-                "is imported whole, except that a route or another group of separate lines only keeps the lines that touch it.  Curves on the same branch are one boundary, and a curve inside another one is a hole.  Without a boundary, everything in the file is imported.", GH_ParamAccess.tree);
+                "is imported whole, except that a route or another group of separate lines only keeps the lines that touch it.  Curves on the same branch are one boundary, and a curve inside another one is a hole.  Without a boundary, Clipped decides what comes in.", GH_ParamAccess.tree);
             pManager.AddTextParameter("OSM Data Location", "filePath", "File paths of the OpenStreetMap files (.osm).  Branches of files are matched one to one with branches of Boundary; " +
                 "a single branch of either is used with every branch of the other.  Several files on one branch each get their own sub-branch.  " +
                 "A feature that is in two files comes in twice.", GH_ParamAccess.tree);
-            pManager.AddBooleanParameter("Clipped", "clipped", "True (the default) imports only what touches or surrounds the boundary.  False imports everything in the file.",
-                GH_ParamAccess.item, true);
+            pManager.AddBooleanParameter("Clipped", "clipped", "True (the default) imports only what touches or surrounds the boundary.  Without a boundary, only Extents and the names of the fields come in, " +
+                "and the Info output gives the number of features.  Use that to look at a large file first, and to draw a boundary on its extents.  " +
+                "False imports everything in the file, and the boundary isn't used.", GH_ParamAccess.item, true);
             AddLocationInputs(pManager);
             // A number input whose right-click menu lists all the primary features with tick boxes
             int primary = pManager.AddParameter(new OsmPrimaryFeatureParam(), OsmPrimaryFeatures.InputName, OsmPrimaryFeatures.InputNickname, OsmPrimaryFeatures.Hover, GH_ParamAccess.list);
@@ -58,9 +59,11 @@ namespace Heron
         {
             pManager.AddTextParameter("Info", "info", "What was imported from each file, and a list of the features that need a look, such as a roof that could not be built.  " +
                 "Each one has its branch in the other outputs, its OpenStreetMap id and its name.", GH_ParamAccess.tree);
-            pManager.AddCurveParameter("Extents", "extents", "Outline of the area each file covers, if the file says so in a 'bounds' element.", GH_ParamAccess.tree);
+            pManager.AddCurveParameter("Extents", "extents", "Outline of the area each file covers, if the file says so in a 'bounds' element.  " +
+                "If it doesn't, and only the extents are shown because there is no boundary, it is the outline around all points in the file.", GH_ParamAccess.tree);
             pManager.AddTextParameter("Fields", "fields", "Names of the fields (tags) of each feature, after its OpenStreetMap id and type.  " +
-                "Every feature is on a branch {input path;file;primary feature;feature}, such as {0;0;11;25} for a road.  Primary feature 11 is Highway.  The input " + OsmPrimaryFeatures.InputName + " lists them all.", GH_ParamAccess.tree);
+                "Every feature is on a branch {input path;file;primary feature;feature}, such as {0;0;11;25} for a road.  Primary feature 11 is Highway.  The input " + OsmPrimaryFeatures.InputName + " lists them all.  " +
+                "If only the extents are shown because there is no boundary, all field names in the file are on its branch {input path;file}, the most used ones first.", GH_ParamAccess.tree);
             pManager.AddTextParameter("Values", "values", "Values of the fields, in the same order as Fields.", GH_ParamAccess.tree);
             // A geometry output that bakes the tags along with the shapes
             pManager.AddParameter(new FeatureGeometryParam(), "Feature Geometry", "featureGeometry", "Points, lines, areas and buildings, on the same branches as Fields.  Areas are flat meshes or Breps.  " +
@@ -112,22 +115,42 @@ namespace Heron
             // A tree with fewer branches repeats its last branch for the rest.  Outputs follow the paths of the tree with more branches
             var trees = new OsmTrees();
             var places = new Dictionary<OsmFile, Point3d[]>();   // a file used with several boundaries is only placed once
+            var notImported = new Dictionary<string, HashSet<OsmFile>>();   // files that only show their extents, and why.  For one message at the end
             int boundaryCount = boundaries?.Branches.Count ?? 0, fileCount = files.Branches.Count;
             for (int pair = 0; pair < Math.Max(boundaryCount, fileCount); pair++)
             {
                 int boundaryBranch = Math.Min(pair, boundaryCount - 1), fileBranch = Math.Min(pair, fileCount - 1);   // -1 if there are none
                 if (fileBranch < 0) return;
                 GH_Path pairPath = fileCount >= boundaryCount ? files.get_Path(fileBranch) : boundaries.get_Path(boundaryBranch);
-                settings.Boundary = clipped ? BoundaryFrom(boundaryBranch < 0 ? null : boundaries.Branches[boundaryBranch], settings.Tolerance) : null;
+                string why = null;   // why there is no boundary to clip with.  Null if there is one, or if Clipped is False
+                settings.Boundary = clipped ? BoundaryFrom(boundaryBranch < 0 ? null : boundaries.Branches[boundaryBranch], settings.Tolerance, out why) : null;
+                if (why != null && boundaryCount > 1) why += " on branch " + boundaries.get_Path(boundaryBranch);
 
                 // Each file gets its number, also if it is the only one, so the branches are always equally long
                 for (int i = 0; i < files.Branches[fileBranch].Count; i++)
                 {
                     string path = files.Branches[fileBranch][i]?.Value;
                     if (path == null || !read.TryGetValue(path, out var file)) continue;   // ReadFiles said why
+                    if (why != null)
+                    {
+                        // As in Import Vector: nothing is built, so that looking at a large file is quick
+                        ShowExtents(file, Path.GetFileName(path), why, pairPath.AppendElement(i), settings, trees);
+                        if (!notImported.TryGetValue(why, out var same)) notImported.Add(why, same = new HashSet<OsmFile>());
+                        same.Add(file);
+                        continue;
+                    }
                     if (!places.TryGetValue(file, out var points)) places.Add(file, points = settings.Place(file.Lon.ToArray(), file.Lat.ToArray()));
                     ImportFile(file, points, Path.GetFileName(path), files.DataCount > 1 ? Path.GetFileName(path) + ": " : "", pairPath.AppendElement(i), settings, trees);
                 }
+            }
+
+            foreach (var reason in notImported)
+            {
+                // A file with a problem already has a message of its own, and a boundary wouldn't help it
+                int count = reason.Value.Where(f => f.Problem == null).Sum(f => OsmImport.Count(f, settings));
+                if (reason.Value.All(f => f.Problem != null)) continue;
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, OnlyExtents(reason.Key) + "  " + (count == 0 ? "There are no features that pass the filters." :
+                    "There " + (count == 1 ? "is 1 feature" : "are " + count.ToString("N0") + " features") + ".  " + (reason.Key.StartsWith(NotClosed) ? "Close the curve" : "Add a boundary") + ", or set Clipped to False to import " + (count == 1 ? "it." : "them all.")));
             }
 
             DA.SetDataTree(0, trees.Info);
@@ -183,17 +206,29 @@ namespace Heron
             return true;
         }
 
-        /// <summary>Makes one boundary from the curves of a branch.  Gives null, which means everything, if there are none or they can't be used.</summary>
-        private OsmBoundary BoundaryFrom(List<GH_Curve> curves, double tolerance)
+        /// <summary>Makes one boundary from the curves of a branch.  Gives null if there are none or they can't be used.  Then why says so.</summary>
+        private static OsmBoundary BoundaryFrom(List<GH_Curve> curves, double tolerance, out string why)
         {
-            if (curves == null || curves.Count == 0)
-            {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "There is no boundary, so everything in the file was imported.");
-                return null;
-            }
+            why = null;
+            if (curves == null || curves.All(c => c?.Value == null)) { why = "there is no boundary"; return null; }
             var boundary = OsmBoundary.From(curves.Select(c => c?.Value), tolerance);
-            if (boundary == null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "A boundary is not a closed curve, so everything in its file was imported.");
+            if (boundary == null) why = NotClosed;
             return boundary;
+        }
+
+        private const string NotClosed = "there is a boundary that is not a closed curve";
+
+        private static string OnlyExtents(string why) => "Only the extents and fields are shown, because Clipped is True and " + why + ".";
+
+        /// <summary>Shows only the area and the field names of a file, for when Clipped is True and there is no boundary to clip with.</summary>
+        private static void ShowExtents(OsmFile file, string fileName, string why, GH_Path branch, OsmSettings settings, OsmTrees trees)
+        {
+            OsmImport.Look(file, settings, trees, branch);
+            int count = OsmImport.Count(file, settings);
+            var info = new List<string> { fileName + ": 0 of " + count.ToString("N0") + (count == 1 ? " feature" : " features") + " imported" };
+            if (settings.About != null) info.Add(settings.About);
+            info.Add(OnlyExtents(why));
+            trees.Info.AppendRange(info.Select(line => new GH_String(line)), branch);
         }
 
         /// <summary>Reads each file once.  A file that can't be read gives a message, and the others still come in.</summary>
@@ -301,7 +336,12 @@ namespace Heron
             // Without an anchor point, the first file with points in it decides the zone.  All files use the same one, so they fit together
             var middles = files.Select(MiddleOf).Where(p => p.IsValid).ToList();
             if (!LiteLocation.ReadAnchor(this, DA, out var anchor)) return false;
-            if (!anchor.IsValid && middles.Count == 0) return true;   // nothing to place, and the user was told why
+            if (!anchor.IsValid && middles.Count == 0)
+            {
+                // Nothing to place, and the user was told why
+                settings.Place = (lon, lat) => lon.Select(_ => Point3d.Unset).ToArray();
+                return true;
+            }
 
             var location = LiteLocation.Read(this, DA, anchor, middles, files.Count > 1, "buildings need meters", true);
             if (location == null) return false;

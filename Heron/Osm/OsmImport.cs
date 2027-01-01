@@ -67,7 +67,7 @@ namespace Heron.Osm
         /// <summary>True to build buildings and other structures, false for only their flat outlines.  Then parts are left out, so that nothing overlaps.</summary>
         public bool Solids = true;
 
-        /// <summary>Only features that touch this are imported.  Null for everything.</summary>
+        /// <summary>Only features that touch this are imported.  Null for everything, when Clipped is False.</summary>
         public OsmBoundary Boundary;
 
         /// <summary>The numbers of the primary features to import.  Empty for all.</summary>
@@ -154,6 +154,28 @@ namespace Heron.Osm
             return import.Notes;
         }
 
+        /// <summary>
+        /// Only shows what is in a file, without making any features: its area, and the names of all fields, the most used ones first.
+        /// </summary>
+        public static void Look(OsmFile file, OsmSettings settings, OsmTrees trees, GH_Path path)
+        {
+            var import = new OsmImport(file, null, settings, trees, path);
+            if (file.Bounds != null) import.FindExtents(path);
+            else if (file.Lon.Count > 0)
+            {
+                // The file doesn't say what area it covers, but a boundary can only be drawn if there is something to draw it on
+                var around = new[] { file.Lon.Min(), file.Lat.Min(), file.Lon.Max(), file.Lat.Max() };
+                import.AddExtents(around, path);
+            }
+            trees.Fields.AppendRange(import.Counted().SelectMany(f => f.Tags).GroupBy(t => t.Key).OrderByDescending(g => g.Count()).ThenBy(g => g.Key, StringComparer.Ordinal)
+                .Select(g => new GH_String(g.Key)), path);
+        }
+
+        /// <summary>How many features of a file have tags and pass the filters.</summary>
+        public static int Count(OsmFile file, OsmSettings settings) => new OsmImport(file, null, settings, null, new GH_Path(0)).Counted().Count();
+
+        private IEnumerable<OsmFeature> Counted() => _file.Features.Where(f => f.Tags.Count > 0 && Passes(f, OsmPrimaryFeatures.Of(f)));
+
         /// <summary>Imports a feature if it passes the filters and touches the boundary.</summary>
         private void Import(OsmFeature feature, OsmFootprint footprint)
         {
@@ -190,8 +212,12 @@ namespace Heron.Osm
 
         private void FindExtents(GH_Path path)
         {
-            if (_file.Bounds == null) return;
-            var b = _file.Bounds;
+            if (_file.Bounds != null) AddExtents(_file.Bounds, path);
+        }
+
+        /// <param name="b">The smallest longitude and latitude, and then the largest.</param>
+        private void AddExtents(double[] b, GH_Path path)
+        {
             var corners = _settings.Place(new[] { b[0], b[2], b[2], b[0], b[0] }, new[] { b[1], b[1], b[3], b[3], b[1] });
             if (corners.All(p => p.IsValid)) _trees.Extents.Append(new GH_Curve(new PolylineCurve(corners)), path);
         }
