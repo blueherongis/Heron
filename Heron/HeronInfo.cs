@@ -68,7 +68,21 @@ namespace Heron
         {
             Grasshopper.Instances.ComponentServer.AddCategoryIcon("Heron", Properties.Resources.heron_favicon);
             Grasshopper.Instances.ComponentServer.AddCategorySymbolName("Heron", 'H');
+            MakeFirstBrep();
             return Grasshopper.Kernel.GH_LoadingInstruction.Proceed;
+        }
+
+        /// <summary>
+        /// Makes one small Brep and throws it away, because of a bug in Rhino 8.  When the first Brep after starting Rhino is made, Rhino reads a setting
+        /// and adds it to a list, without checking that only one thread does so.  If several threads make the first Brep at the same moment, they get the error
+        /// "An item with the same key has already been added. Key: ComputeBrepCacheOnConstruct".  (Programmers call this a race condition.)
+        /// Grasshopper calls PriorityLoad once, before it can solve anything.  So the first Brep is always made here, on one thread, and every Heron component
+        /// can make Breps on several threads, or in the background, without doing anything about it.
+        /// </summary>
+        private static void MakeFirstBrep()
+        {
+            try { Rhino.Geometry.Brep.CreateFromBox(new Rhino.Geometry.BoundingBox(0, 0, 0, 1, 1, 1))?.Dispose(); }
+            catch (Exception) { }   // Heron still has to load.  Without this Brep it works too, but the error above could come back
         }
     }
 }
