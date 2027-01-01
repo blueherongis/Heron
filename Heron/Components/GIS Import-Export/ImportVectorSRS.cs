@@ -21,6 +21,7 @@ namespace Heron
         //Class Constructor
         public ImportVectorSRS() : base("Import Vector", "IV", "Import vector GIS data clipped to a boundary, including SHP, GeoJSON, OSM, KML, MVT and GDB folders.  " +
             "Use the SetSRS component to set the spatial reference system used by this component.  " +
+            "If the Rhino file has no Earth Anchor Point, it is set to the center of the data, so that the data comes in around 0,0.  " +
             "If the file names its vertical datum, 3D heights are converted to the vertical datum set in Set SRS (EGM2008 by default).", "GIS Import | Export")
         {
 
@@ -92,15 +93,17 @@ namespace Heron
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
             Message = SrsText.Label(heronSRS);
 
-            ///Apply EAP to HeronSRS
-            ///Without an EAP there is nothing to apply yet: it is set from the data further down, and these are made then
-            Transform userSRSToHeronSRSTransform = Transform.Identity;
-            Transform heronSRSToUserSRSTransform = Transform.Identity;
-            if (ModelLocation.IsSet)
+            ///Without an EAP, set it from the data first, before anything is placed.  All files and layers then use the same one
+            string eapFile = null, eapNote = null;
+            if (!ModelLocation.IsSet && !SetEarthAnchorPoint(shpFilePathTree, out VectorInfo problems, out eapFile, out eapNote))
             {
-                userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
-                heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
+                DA.SetDataTree(0, problems.ToTree());
+                return;
             }
+
+            ///Apply EAP to HeronSRS
+            Transform userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
+            Transform heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
 
             ///Pair the branches of Boundary and File Path the way Grasshopper components usually do: branch 1 with branch 1,
             ///branch 2 with branch 2 and so on.  A tree with fewer branches (such as a single boundary for many files, or no
@@ -197,6 +200,7 @@ namespace Heron
                     ///The message is already on the component.  The other files can still be read
                     if (dataSource == null) continue;
                     info.Say("Coordinates: " + Message + ", from Set SRS");
+                    if (eapNote != null && dataSourceString == eapFile) { info.Warn(eapNote); eapNote = null; }   ///once, with the file it came from
                     if (boundaryProblem != null) info.Say(boundaryProblem);
                     if (!clipIt) info.Say((boundaryList.Count > 0 ? "There is a boundary, but Clipped is False" : "Clipped is False") + ", so everything in the file is imported.");
                     else if (boundaryList.Count == 0) info.Say("Only the extents and fields are shown, because Clipped is True and there is no boundary.");
@@ -234,29 +238,8 @@ namespace Heron
                         OSGeo.OGR.Envelope envelopeOgr = new OSGeo.OGR.Envelope();
                         ogrLayer.GetExtent(envelopeOgr, 1);
 
-                        ///If not set, set the earth anchor point to the origin of the sourceSRS
-                        if (!Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint.EarthLocationIsSet())
-                        {
-                            OSGeo.OGR.Geometry sourceOrigin = new OSGeo.OGR.Geometry(wkbGeometryType.wkbPoint);
-                            sourceOrigin.AddPoint(0.0, 0.0, 0.0);
-                            sourceOrigin.AssignSpatialReference(sourceSRS);
-                            sourceOrigin.TransformTo(new SpatialReference(Osr.SRS_WKT_WGS84_LAT_LONG));
-                            EarthAnchorPoint eap = new EarthAnchorPoint();
-                            eap.EarthBasepointLatitude = sourceOrigin.GetY(0);
-                            eap.EarthBasepointLongitude = sourceOrigin.GetX(0);
-
-                            ///Set new EAP
-                            Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint = eap;
-                            info.Warn("The earth anchor point was not previously set and has now been set to the origin of the data's spatial reference system.");
-
-                        }
-
                         ///These transforms move and scale in order to go from heronSRS to XYZ and vice versa
                         Transform heronSRSToSourceSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(sourceSRS);
-                        ///Need to refresh transform in this context in order to deal with scenario where no EAP is set yet--envelopePolyline returns null.  Not sure why the refresh is needed...
-                        userSRSToHeronSRSTransform = Heron.Convert.GetUserSRSToHeronSRSTransform(heronSRS);
-                        heronSRSToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
-
 
                         ///Get bounding box based on OGR envelope.  When using a different SRS from the source, the envelope will be skewed, so 
                         OSGeo.OGR.Geometry envelopeRing = new OSGeo.OGR.Geometry(wkbGeometryType.wkbLinearRing);
@@ -430,6 +413,59 @@ namespace Heron
             DA.SetDataTree(4, featureGoo);
             Params.Output.OfType<FeatureGeometryParam>().First().RememberFeatures(featureGoo, fieldNames, fieldValues, "name");
         }
+
+        /// <summary>
+        /// Sets Rhino's EarthAnchorPoint to the center of the first layer that has shapes, so that the data lands around Rhino's origin.  Import LAZ does the same.
+        /// False, with an error, if that isn't possible.
+        /// </summary>
+        /// <param name="info">What was wrong, for the Info output if this gives false.</param>
+        /// <param name="usedFile">The file that decided, and the message about it.</param>
+        private bool SetEarthAnchorPoint(GH_Structure<GH_String> files, out VectorInfo info, out string usedFile, out string note)
+        {
+            usedFile = note = null;
+            info = new VectorInfo(this);
+            string problem = "there are no shapes in the data";
+            foreach (var path in files.Paths)
+            {
+                var branch = files.get_Branch(path);
+                for (int i = 0; i < branch.Count; i++)
+                {
+                    string file = (branch[i] as GH_String)?.Value;
+                    if (string.IsNullOrWhiteSpace(file)) continue;
+                    info.StartFile(path.AppendElement(i), file);
+                    using var data = CreateDataSourceSRS(file, info);
+                    if (data == null) { problem = "no file with shapes could be read"; continue; }
+                    for (int iLayer = 0; iLayer < data.GetLayerCount(); iLayer++)
+                    {
+                        using var layer = data.GetLayerByIndex(iLayer);
+                        ///Empty layers and tables have no center
+                        if (layer == null || !VectorShapes.HasShapes(layer)) continue;
+                        try
+                        {
+                            using var srs = new SpatialReference(Osr.SRS_WKT_WGS84_LAT_LONG);
+                            srs.SetFromUserInput(GetSpatialReferenceSRS(layer, iLayer, data, srs, out _));
+                            var extent = new OSGeo.OGR.Envelope();
+                            layer.GetExtent(extent, 1);
+                            string place = ModelLocation.SetToCenter(srs, (extent.MinX + extent.MaxX) / 2, (extent.MinY + extent.MaxY) / 2);
+                            usedFile = file;
+                            note = "The earth anchor point was not previously set and has now been set to the center of the data" +
+                                (data.GetLayerCount() > 1 ? ", layer #" + iLayer + " " + layer.GetName() : "") + ": " + place + ".";
+                            return true;
+                        }
+                        catch (Exception e)
+                        {
+                            info.Warn(CannotSet + e.Message + UseSetEap, GH_RuntimeMessageLevel.Error);
+                            return false;
+                        }
+                    }
+                    info.Say("There are no shapes in this file to set the earth anchor point from.");
+                }
+            }
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, CannotSet + problem + UseSetEap);
+            return false;
+        }
+
+        private const string CannotSet = "Rhino's EarthAnchorPoint is not set, and could not be set from the data: ", UseSetEap = ".  Set it with the Set EarthAnchorPoint component.";
 
         ///For a sentence that continues after the number of the layer
         private static string Lower(string text) => char.ToLowerInvariant(text[0]) + text.Substring(1);

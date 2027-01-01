@@ -410,8 +410,8 @@ namespace Heron
         /// Sets Rhino's EarthAnchorPoint to the center of the file's extents, so the points land around Rhino's origin.  False, with an error, if it cannot.
         /// </summary>
         /// <remarks>
-        /// Import Vector uses the origin of the data's SRS instead, which is often hundreds or thousands of kilometers from the data.  Point clouds
-        /// that far from Rhino's origin can display with jitter, so the center of the data is used here.
+        /// Import Vector does the same.  The origin of the data's SRS is often hundreds or thousands of kilometers away, and point clouds that far from
+        /// Rhino's origin can display with jitter.
         /// </remarks>
         private bool SetEarthAnchorPoint(HeaderSummary header)
         {
@@ -425,24 +425,12 @@ namespace Heron
             try
             {
                 using (var source = new OSGeo.OSR.SpatialReference(fileSrs))
-                using (var wgs84 = new OSGeo.OSR.SpatialReference(OSGeo.OSR.Osr.SRS_WKT_WGS84_LAT_LONG))
-                using (var center = new OSGeo.OGR.Geometry(OSGeo.OGR.wkbGeometryType.wkbPoint))
                 {
-                    ///The middle of the file's box, at height 0, in the file's own coordinates
+                    ///The middle of the file's box, in the file's own coordinates
                     var box = header.FileExtents;
                     if (!box.IsValid) throw new InvalidOperationException("the file has no extents");
-                    center.AddPoint((box.Min.X + box.Max.X) / 2, (box.Min.Y + box.Max.Y) / 2, 0.0);
-                    center.AssignSpatialReference(source);
-
-                    ///Convert it to WGS84 longitude (X) and latitude (Y), which is what the EarthAnchorPoint uses
-                    if (center.TransformTo(wgs84) != 0) throw new InvalidOperationException("the center cannot be converted to latitude and longitude");
-                    double lat = center.GetY(0), lon = center.GetX(0);
-                    if (double.IsNaN(lat) || double.IsInfinity(lat) || Math.Abs(lat) > 90 || double.IsNaN(lon) || double.IsInfinity(lon))
-                        throw new InvalidOperationException("the center cannot be converted to latitude and longitude");
-                    var eap = new Rhino.DocObjects.EarthAnchorPoint { EarthBasepointLatitude = lat, EarthBasepointLongitude = lon };
-                    Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint = eap;
-                    eapNote = "The earth anchor point was not previously set and has now been set to the center " +
-                        "of the file's extents: latitude " + lat.ToString("0.######") + ", longitude " + lon.ToString("0.######") + ".";
+                    string place = ModelLocation.SetToCenter(source, (box.Min.X + box.Max.X) / 2, (box.Min.Y + box.Max.Y) / 2);
+                    eapNote = "The earth anchor point was not previously set and has now been set to the center of the file's extents: " + place + ".";
                     return true;
                 }
             }
