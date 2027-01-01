@@ -5,6 +5,7 @@
 // never do (issue #100). So this doesn't use pages:
 //   1. Ask for the ID of every feature in the area. Services send this list whole, also when there are more features than they send at once.
 //   2. Ask for the features in the area, the same way as always. If they are all there, that's it, in the order the service sent them.
+//      Both questions go out at the same time, because a slow service can take ten seconds for each.
 //   3. If not, ask for the missing ones by their IDs, in groups that the service can send at once. Then put all of them in order of ID.
 //   4. If some still didn't come, ask for them in smaller groups. The caller is told how many never came.
 //
@@ -12,8 +13,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
@@ -43,26 +47,36 @@ namespace Heron
         /// <param name="area">The part of the query that says which area: geometry, geometryType, inSR and spatialRel.</param>
         /// <param name="answer">The part of the query that says what to send: outFields, outSR and so on.</param>
         /// <param name="areaQuery">The full address that asks for the features in the area.</param>
-        public static RestFeatures Download(string layerUrl, string area, string answer, string areaQuery)
+        /// <param name="cancel">Stops the download, also while it waits for an answer.</param>
+        /// <param name="progress">Is told what is going on, in a few words.</param>
+        public static RestFeatures Download(string layerUrl, string area, string answer, string areaQuery, CancellationToken cancel = default, Action<string> progress = null)
         {
             var result = new RestFeatures();
             string query = layerUrl + "query";
+            progress?.Invoke("Downloading...");
+
+            // The two questions.  Each waits for its answer on a thread of its own
+            var stop = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            var askIds = Task.Run(() => HeronHttp.GetString(query + "?where=&" + area + "&returnIdsOnly=true&returnGeometry=false&f=json", stop.Token));
+            var askFeatures = Task.Run(() => HeronHttp.GetString(areaQuery, stop.Token));
 
             // 1. The IDs
             string idField = null;
             List<string> ids = null;
             try
             {
-                var list = Read(HeronHttp.GetString(query + "?where=&" + area + "&returnIdsOnly=true&returnGeometry=false&f=json"));
+                var list = Read(askIds.GetAwaiter().GetResult());
                 idField = (string)(list["objectIdFieldName"] as JValue);
                 // Without features in the area some services send no list, only the name of the field
                 if (!string.IsNullOrEmpty(idField)) ids = InOrder((list["objectIds"] as JArray ?? new JArray()).Select(id => id.ToString()).Distinct());
             }
-            // No answer at all: asking for the features would only mean waiting again. With any other error, go on without the IDs
+            // With an error from the service, go on without the IDs
             catch (WebServiceException e) when (e.StatusCode != null) { }
+            // No answer at all: waiting for the features as well would only take longer
+            catch { stop.Cancel(); throw; }
 
             // 2. The features in the area, as far as the service sends them at once
-            var all = Read(HeronHttp.GetString(areaQuery));
+            var all = Read(askFeatures.GetAwaiter().GetResult());
             var features = all["features"] as JArray;
             bool more = TakeMoreMark(all);
             if (features == null) { result.Json = AsText(all); return result; } // GDAL says what is wrong with it
@@ -89,7 +103,7 @@ namespace Heron
             {
                 // 3 and 4. The rest
                 result.SentAtOnce = features.Count;
-                AskById(query, idField, answer, missing, Math.Max(features.Count, 1), have);
+                AskById(query, idField, answer, missing, Math.Max(features.Count, 1), have, cancel, progress);
                 result.Missing = ids.Count(id => !have.ContainsKey(id));
                 all["features"] = new JArray(InOrder(have.Keys).Select(id => have[id]));
             }
@@ -100,20 +114,22 @@ namespace Heron
         }
 
         /// <summary>Asks for features by their IDs, "size" at a time, and adds them to "have".</summary>
-        private static void AskById(string query, string idField, string answer, List<string> ids, int size, Dictionary<string, JToken> have)
+        private static void AskById(string query, string idField, string answer, List<string> ids, int size, Dictionary<string, JToken> have, CancellationToken cancel, Action<string> progress)
         {
             var groups = new Queue<List<string>>(Groups(ids, size));
             bool post = true;
-            int failures = 0;
+            int failures = 0, all = have.Count + ids.Count;
             while (groups.Count > 0)
             {
+                cancel.ThrowIfCancellationRequested();
+                progress?.Invoke(have.Count.ToString("N0", CultureInfo.InvariantCulture) + " of " + all.ToString("N0", CultureInfo.InvariantCulture) + "...");
                 var group = groups.Dequeue();
                 string ask = "objectIds=" + string.Join("%2C", group) + "&" + answer;
                 int before = have.Count;
                 try
                 {
                     // A long list of IDs doesn't fit in an address, so it is sent as a form (POST)
-                    var some = Read(post ? HeronHttp.PostForm(query, ask) : HeronHttp.GetString(query + "?" + ask));
+                    var some = Read(post ? HeronHttp.PostForm(query, ask, cancel) : HeronHttp.GetString(query + "?" + ask, cancel));
                     foreach (var feature in some["features"] as JArray ?? new JArray())
                     {
                         string id = IdOf(feature, idField);

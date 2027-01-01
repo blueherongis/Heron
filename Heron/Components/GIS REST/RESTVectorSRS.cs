@@ -4,32 +4,112 @@ using Grasshopper.Kernel.Types;
 using Rhino.Geometry;
 using System;
 using System.Collections.Generic;
-using System.Windows.Forms;
+using System.Linq;
 
 namespace Heron
 {
-    public class RESTVectorSRS : HeronComponent
+    ///IUsesHeronSrs: Set SRS recomputes it when the SRS changes.
+    ///The download is in Web/RestVector.cs, the shapes are made in VectorShapes.cs, and FeatureGeometryParam.cs bakes them with their data.
+    ///
+    ///Both the download and making the shapes are background jobs (BackgroundJobs.cs), so Rhino can be used meanwhile.  They are two
+    ///separate jobs, so that another Output Type only makes the shapes again.  When a job is done, Grasshopper runs the component again.
+    public class RESTVectorSRS : HeronComponent, IUsesHeronSrs
     {
-        //Class Constructor
-        public RESTVectorSRS() : base("Get REST Vector", "RESTVector", "Get vector data from ArcGIS REST Services", "GIS REST")
+        ///The features of all boundaries as Grasshopper geometry
+        private sealed class MadeShapes
         {
-
+            public VectorShapes Shapes;
+            public string Error;
+            public readonly GH_Structure<IGH_GeometricGoo> Tree = new GH_Structure<IGH_GeometricGoo>();
         }
 
+        private readonly BackgroundJobs<RestResult> _downloads;
+        private readonly BackgroundJobs<MadeShapes> _shapes;
+        ///A job that was cancelled can still be busy with its last shapes when the next one starts.  They take turns, because both read the same features
+        private readonly object _converting = new object();
+        private bool _anyError, _waiting;
+        private string _srsLabel = "";
+
+        //Class Constructor
+        public RESTVectorSRS() : base("Get REST Vector", "RESTVector", "Get vector data from ArcGIS REST Services.  The download runs in the background: Field Names, Field Values and Feature Geometry stay empty until it is done, without a warning.  " +
+            "Info says when the features are in.", "GIS REST")
+        {
+            _downloads = new BackgroundJobs<RestResult>(this);
+            _shapes = new BackgroundJobs<MadeShapes>(this);
+        }
+
+        protected override void BeforeSolveInstance()
+        {
+            _anyError = _waiting = false;
+            _srsLabel = "";
+            _downloads.BeginSolve();
+            _shapes.BeginSolve();
+            base.BeforeSolveInstance();
+        }
+
+        protected override void AfterSolveInstance()
+        {
+            ///Cancels what no boundary asked for this time: the inputs changed, or run was turned off
+            _downloads.EndSolve();
+            _shapes.EndSolve();
+
+            ///With several URLs, some can be done before others.  Nothing goes on to other components until all of them are
+            if (_waiting) foreach (int i in new[] { 1, 2, 3 }) (Params.Output[i].VolatileData as IGH_Structure)?.Clear();
+
+            ///Under the component: progress while downloading, then how many features there are
+            if (_anyError) Message = "Error";
+            else if (_downloads.Count == 0) Message = _srsLabel;
+            else if (!_downloads.AllDone) Message = _downloads.ProgressMessage();
+            else if (!_shapes.AllDone) Message = _shapes.ProgressMessage();
+            else { int n = _downloads.Results.Sum(d => d.Layers.Sum(l => l.Features.Count)); Message = n == 1 ? "1 feature" : n.ToString("N0") + " features"; }
+            base.AfterSolveInstance();
+        }
+
+        /// <summary>
+        /// Grasshopper calls this to solve the component.  In Rhino Compute and Hops there is no window, and only one solve.  There it waits for the
+        /// download, and then for the shapes, and solves again, until everything is there (see BackgroundJobs.cs).
+        /// </summary>
+        public override void ComputeData()
+        {
+            base.ComputeData();
+            while (_downloads.WaitIfNoWindow() || _shapes.WaitIfNoWindow())
+            {
+                ClearData();
+                CollectData();   // ClearData also empties the inputs, so they are read again
+                ClearRuntimeMessages();
+                base.ComputeData();
+            }
+            _downloads.ForgetIfNoWindow();
+            _shapes.ForgetIfNoWindow();
+        }
+
+        public override void RemovedFromDocument(GH_Document document)
+        {
+            _downloads.CancelAll();
+            _shapes.CancelAll();
+            base.RemovedFromDocument(document);
+        }
 
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for vector data", GH_ParamAccess.list);
             pManager.AddTextParameter("REST URL", "URL", "ArcGIS REST Service website to query", GH_ParamAccess.item);
-            pManager.AddBooleanParameter("run", "get", "Go ahead to download vector data from the Service", GH_ParamAccess.item, false);
+            pManager.AddParameter(VectorShapes.NewInput(), VectorShapes.InputName, "outputType", VectorShapes.InputHover +
+                "\nChanging this doesn't download the features again.", GH_ParamAccess.item);
+            pManager.AddBooleanParameter("run", "get", "Go ahead to download vector data from the Service.  Turn it off and on again to download the same data again.", GH_ParamAccess.item, false);
 
         }
 
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
         {
+            pManager.AddTextParameter("Info", "info", "Says if the download is finished, so look here before using the other outputs.  While it runs in the background they stay empty, and this says NOT FINISHED.  " +
+                "Once every branch says how many were imported, all features are in.  One branch {boundary} for each boundary: the layer, the number of features, their coordinate system, and notes such as features without a shape.", GH_ParamAccess.tree);
             pManager.AddTextParameter("Field Names", "fieldNames", "List of data fields associated with vectors", GH_ParamAccess.list);
-            pManager.AddTextParameter("Field Values", "fieldValues", "Data values associated with vectors", GH_ParamAccess.tree);
-            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Feature geometry from REST vector data.  To output points only, select Points Only from component menu.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Field Values", "fieldValues", "Data values associated with vectors, one branch {boundary;layer;feature} for each feature.  A field without a value is null, shown as <null> in a Panel, and keeps its place in the list.  An empty text stays empty.", GH_ParamAccess.tree);
+            ///A geometry output that bakes the values along with the shapes
+            pManager.AddParameter(new FeatureGeometryParam(), "Feature Geometry", "featureGeometry", "The shapes of each feature, on the same branches as Field Values: points, curves for lines, and for polygons what Output Type says.  " +
+                "With Points Only, the points of polygons and of features with several parts are on sub-branches of the feature.  " +
+                "Baked from here or from the component, each object gets its fields and values as attribute user text.  If there is a field called name, in any capitals, it becomes the object's name.", GH_ParamAccess.tree);
             pManager.AddTextParameter("RESTQuery", "RESTQuery", "Full text of REST query", GH_ParamAccess.tree);
 
         }
@@ -45,6 +125,7 @@ namespace Heron
 
             bool run = false;
             DA.GetData<bool>("run", ref run);
+            if (!VectorShapes.ReadInput(this, DA, out VectorOutput outputType)) { _anyError = true; return; }
 
             ///GDAL setup
             if (!Heron.GdalConfiguration.Configure(this)) return;
@@ -53,8 +134,7 @@ namespace Heron
             ///TODO: verify the userSRS is valid
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-            Message = SrsText.Label(heronSRS);
+            _srsLabel = SrsText.Label(heronSRS);
 
             if (ModelLocation.IsMissing(this)) return;
             ///Apply EAP to HeronSRS
@@ -63,11 +143,16 @@ namespace Heron
 
             ///Declare trees
             GH_Structure<GH_String> mapquery = new GH_Structure<GH_String>();
-            GH_Structure<GH_Point> gsetUser = new GH_Structure<GH_Point>();
             GH_Structure<IGH_GeometricGoo> gGoo = new GH_Structure<IGH_GeometricGoo>();
             GH_Structure<GH_String> fset = new GH_Structure<GH_String>();
             GH_Structure<GH_String> fieldnames = new GH_Structure<GH_String>();
-
+            var info = new VectorInfo(this);
+            ///The features that were read, with the branch each one goes to
+            var toConvert = new List<(GH_Path Path, OSGeo.OGR.Geometry Shape)>();
+            ///Branches of features without a shape
+            var noShape = new List<GH_Path>();
+            var downloadKeys = new List<string>();
+            bool allDownloaded = true;
 
             for (int i = 0; i < boundary.Count; i++)
             {
@@ -110,306 +195,105 @@ namespace Heron
 
                 mapquery.Append(new GH_String(restquery), cpath);
 
-                if (run)
+                info.Start(cpath, LayerName(URL));
+                if (!run) info.Say("Run is off.  Turn it on to download the features.");
+
+                if (!run) continue;
+
+                ///Everything that changes the download.  Another key starts another download and cancels this one
+                var request = new RestRequest { Number = i, Url = URL, Where = where, Answer = answer, Query = restquery, HeronSrs = HeronSRS.Instance.SRS, SrsLabel = _srsLabel, AskedIn = askIn };
+                string key = string.Join("|", i, DA.Iteration, request.HeronSrs, restquery);
+                downloadKeys.Add(key);
+
+                if (!_downloads.Get(key, (cancel, progress) => RestVector.Run(request, progress, cancel), e => RestVector.Failed(request, e), out RestResult download, out string progressText))
                 {
-                    //string result = Heron.Convert.HttpToJson(restquery);
+                    allDownloaded = false;
+                    info.Loading(progressText);
+                    continue;
+                }
 
-                    ///Heron downloads the features itself, so that it can check that each one came exactly once (issue #100).  See Web/RestFeatures.cs
-                    RestFeatures download;
-                    try { download = RestFeatures.Download(URL, where, answer, restquery); }
-                    catch (System.Net.Http.HttpRequestException e)
+                ///What happened during the download.  The job can't put messages on the component itself, so it kept them
+                void Tell(List<RestNote> notes)
+                {
+                    foreach (var note in notes)
                     {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  " + e.Message);
-                        continue;
+                        if (note.Level == null) { info.Say(note.Text); continue; }
+                        if (note.Level == GH_RuntimeMessageLevel.Error) _anyError = true;
+                        info.Warn(note.Text, note.Level.Value);
                     }
-                    catch (Exception e) when (e is UriFormatException || e is InvalidOperationException || e is NotSupportedException)
+                }
+                Tell(download.Notes);
+                for (int iLayer = 0; iLayer < download.Layers.Count; iLayer++)
+                {
+                    var layer = download.Layers[iLayer];
+                    var layerPath = new GH_Path(i, iLayer);
+                    info.StartLayer(layerPath);
+                    Tell(layer.Notes);
+                    if (layer.FieldNames.Count > 0) fieldnames.AppendRange(layer.FieldNames.Select(name => new GH_String(name)), layerPath);
+
+                    for (int m = 0; m < layer.Features.Count; m++)
                     {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the features couldn't be downloaded.  This isn't a complete web address: " + WebErrors.HideKeys(URL));
-                        continue;
+                        var feature = layer.Features[m];
+                        var featurePath = layerPath.AppendElement(m);
+                        if (feature.Values.Count > 0) fset.AppendRange(feature.Values, featurePath);
+                        ///A feature can have attributes but no geometry (issue #52).  It keeps its attributes, and its branch in
+                        ///Feature Geometry stays empty so that the branches still line up
+                        if (feature.Shape == null) noShape.Add(featurePath);
+                        else toConvert.Add((featurePath, feature.Shape));
                     }
-
-                    if (download.Missing > 0)
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i}: {download.Missing} of the {download.InArea} features didn't come, even after asking again.  " +
-                            "Try again later, or use a smaller boundary.");
-                    else if (download.SentAtOnce > 0)
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Boundary {i}: the service sends {download.SentAtOnce} features at once, so the {download.InArea} features were downloaded in parts, in order of their ID.");
-                    if (download.NoIds)
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, $"Boundary {i} has more features than the service sends at once, and this layer has no IDs to check them with.  " +
-                            "Some features may be missing or there twice.  Use smaller boundaries to be sure.");
-
-                    ///GDAL reads the features from memory.  Only for a layer without IDs does it ask the service for the next pages itself.  Without a
-                    ///limit it would wait forever for a service that has gone quiet.  "using" keeps the limit until the end of this block
-                    const int quietSeconds = 100;
-                    using var limit = new GdalTimeLimit(quietSeconds);
-                    using var memory = new GdalMemoryFile(download.NoIds ? "" : download.Json, ".json");
-
-                    OSGeo.OGR.DataSource dataSource = null;
-                    string gdalSays = "";
-                    try { dataSource = OSGeo.OGR.Ogr.Open("ESRIJSON:" + (download.NoIds ? restquery : memory.Path), 0); }
-                    catch (ApplicationException e) { gdalSays = e.Message; }
-
-                    if (dataSource == null)
-                    {
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Boundary " + i + ": the service's answer couldn't be read as features.  " +
-                            "Check that the address is that of one layer, and ends in its number.  " + WebErrors.HideKeys(gdalSays));
-                        continue;
-                    }
-
-
-                    ///Loop through each layer. Likely not any layers in a REST service
-                    for (int iLayer = 0; iLayer < dataSource.GetLayerCount(); iLayer++)
-                    {
-                        OSGeo.OGR.Layer ogrLayer = dataSource.GetLayerByIndex(iLayer);
-
-                        if (ogrLayer == null)
-                        {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Error, $"Boundary {i}: layer {iLayer} of the service's answer couldn't be read.");
-                            continue;
-                        }
-
-                        long count = ogrLayer.GetFeatureCount(1);
-                        int featureCount = System.Convert.ToInt32(count);
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} {ogrLayer.GetName()} has {featureCount} features");
-
-                        OSGeo.OGR.FeatureDefn def = ogrLayer.GetLayerDefn();
-
-                        ///Get the field names
-                        for (int iAttr = 0; iAttr < def.GetFieldCount(); iAttr++)
-                        {
-                            ///TODO: Look into GetAlternativeNameRef() for field aliases (more readable) available in GDAL 3.2
-                            OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iAttr);
-                            fieldnames.Append(new GH_String(fdef.GetNameRef()), new GH_Path(i, iLayer));
-                        }
-
-                        ///Loop through geometry
-                        OSGeo.OGR.Feature feat;
-                        def = ogrLayer.GetLayerDefn();
-
-                        int m = 0;
-                        int noGeometry = 0;
-                        while ((feat = ogrLayer.GetNextFeature()) != null)
-                        {
-                            ///A feature can have attributes but no geometry (issue #52).  Keep its attributes,
-                            ///leave its branch in Feature Geometry empty so the branches still line up, and count it
-                            if (feat.GetGeometryRef() == null)
-                            {
-                                var emptyPath = new GH_Path(i, iLayer, m);
-                                gGoo.EnsurePath(emptyPath);
-                                for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                {
-                                    if (feat.IsFieldSet(iField)) fset.Append(new GH_String(feat.GetFieldAsString(iField)), emptyPath);
-                                    else fset.Append(new GH_String("null"), emptyPath);
-                                }
-                                noGeometry++;
-                                m++;
-                                feat.Dispose();
-                                continue;
-                            }
-
-                            OSGeo.OGR.Geometry geomUser = feat.GetGeometryRef().Clone();
-                            OSGeo.OGR.Geometry sub_geomUser;
-
-                            ///Assign geometry to heronSRS if not set in source
-                            if (geomUser.GetSpatialReference() == null) { geomUser.AssignSpatialReference(heronSRS); }
-
-                            geomUser.TransformTo(heronSRS);
-
-                            if (feat.GetGeometryRef() != null)
-                            {
-                                if (!pointsOnly)
-                                {
-                                    ///Convert GDAL geometries to IGH_GeometricGoo
-                                    gGoo.AppendRange(Heron.Convert.OgrGeomToGHGoo(geomUser, userSRSToModelTransform), new GH_Path(i, iLayer, m));
-
-                                    /// Get Feature Values
-                                    if (fset.PathExists(new GH_Path(i, iLayer, m)))
-                                    {
-                                        fset.get_Branch(new GH_Path(i, iLayer, m)).Clear();
-                                    }
-                                    for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                    {
-                                        OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                        if (feat.IsFieldSet(iField))
-                                        {
-                                            fset.Append(new GH_String(feat.GetFieldAsString(iField)), new GH_Path(i, iLayer, m));
-                                        }
-                                        else
-                                        {
-                                            fset.Append(new GH_String("null"), new GH_Path(i, iLayer, m));
-                                        }
-                                    }
-                                    ///End get Feature Values
-                                }
-
-                                else
-                                {
-                                    ///Start get points if open polylines and points
-                                    for (int gpc = 0; gpc < geomUser.GetPointCount(); gpc++)
-                                    {
-                                        ///Loop through geometry points for User SRS
-                                        double[] ogrPtUser = new double[3];
-                                        geomUser.GetPoint(gpc, ogrPtUser);
-                                        Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                        pt3DUser.Transform(userSRSToModelTransform);
-
-                                        gGoo.Append(new GH_Point(pt3DUser), new GH_Path(i, iLayer, m));
-                                        ///End loop through geometry points
-
-
-                                        /// Get Feature Values
-                                        if (fset.PathExists(new GH_Path(i, iLayer, m)))
-                                        {
-                                            fset.get_Branch(new GH_Path(i, iLayer, m)).Clear();
-                                        }
-                                        for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                        {
-                                            OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                            if (feat.IsFieldSet(iField))
-                                            {
-                                                fset.Append(new GH_String(feat.GetFieldAsString(iField)), new GH_Path(i, iLayer, m));
-                                            }
-                                            else
-                                            {
-                                                fset.Append(new GH_String("null"), new GH_Path(i, iLayer, m));
-                                            }
-                                        }
-                                        ///End Get Feature Values
-                                    }
-                                    ///End getting points if open polylines or points
-
-
-                                    ///Start getting points if closed polylines and multipolygons
-                                    for (int gi = 0; gi < geomUser.GetGeometryCount(); gi++)
-                                    {
-                                        sub_geomUser = geomUser.GetGeometryRef(gi);
-                                        OSGeo.OGR.Geometry subsub_geomUser;
-
-                                        if (sub_geomUser.GetGeometryCount() > 0)
-                                        {
-                                            for (int n = 0; n < sub_geomUser.GetGeometryCount(); n++)
-                                            {
-                                                subsub_geomUser = sub_geomUser.GetGeometryRef(n);
-
-                                                for (int ptnum = 0; ptnum < subsub_geomUser.GetPointCount(); ptnum++)
-                                                {
-                                                    ///Loop through geometry points for User SRS
-                                                    double[] ogrPtUser = new double[3];
-                                                    subsub_geomUser.GetPoint(ptnum, ogrPtUser);
-                                                    Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                                    pt3DUser.Transform(userSRSToModelTransform);
-
-                                                    gGoo.Append(new GH_Point(pt3DUser), new GH_Path(i, iLayer, m, gi, n));
-                                                    ///End loop through geometry points
-                                                }
-                                                subsub_geomUser.Dispose();
-                                            }
-                                        }
-
-                                        else
-                                        {
-                                            for (int ptnum = 0; ptnum < sub_geomUser.GetPointCount(); ptnum++)
-                                            {
-                                                ///Loop through geometry points for User SRS
-                                                double[] ogrPtUser = new double[3];
-                                                sub_geomUser.GetPoint(ptnum, ogrPtUser);
-                                                Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                                pt3DUser.Transform(userSRSToModelTransform);
-
-                                                gGoo.Append(new GH_Point(pt3DUser), new GH_Path(i, iLayer, m, gi));
-
-                                                ///End loop through geometry points
-                                            }
-                                        }
-
-                                        sub_geomUser.Dispose();
-
-                                        /// Get Feature Values
-                                        if (fset.PathExists(new GH_Path(i, iLayer, m)))
-                                        {
-                                            fset.get_Branch(new GH_Path(i, iLayer, m)).Clear();
-                                        }
-                                        for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                        {
-                                            OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                            if (feat.IsFieldSet(iField))
-                                            {
-                                                fset.Append(new GH_String(feat.GetFieldAsString(iField)), new GH_Path(i, iLayer, m));
-                                            }
-                                            else
-                                            {
-                                                fset.Append(new GH_String("null"), new GH_Path(i, iLayer, m));
-                                            }
-                                        }
-                                        ///End Get Feature Values
-                                    }///End closed polygons and multipolygons
-                                }///End points only
-                            }
-                            m++;
-                            geomUser.Dispose();
-                            feat.Dispose();
-                        }///end while loop through features
-
-                        if (noGeometry > 0)
-                        {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} has {noGeometry} feature" + (noGeometry == 1 ? "" : "s") +
-                                " with no geometry. Their attributes are in Field Values, and their branches in Feature Geometry are empty.");
-                        }
-
-                    }
-                    dataSource.Dispose();
+                    info.Count(layer.Features.Count, layer.Features.Count);
+                    int noGeometry = layer.Features.Count(f => f.Shape == null);
+                    if (noGeometry > 0) info.SayNoGeometry("", noGeometry, "Field Values");
                 }
             }
 
-            ///Not the most elegant way of setting outputs only on run
-            if (run)
+            ///Conversion of ogr geometry to gh geometry, when everything has been downloaded.  Also in the background, on several threads at once
+            MadeShapes made = null;
+            bool shapesDone = true;
+            if (run && allDownloaded && downloadKeys.Count > 0)
             {
-                if (fieldnames.PathCount > 0) DA.SetDataList(0, fieldnames.get_Branch(0)); // none if nothing could be downloaded
-                DA.SetDataTree(1, fset);
-                DA.SetDataTree(2, gGoo);
+                double tolerance = DocumentTolerance();
+                string key = string.Join("|", downloadKeys) + "|" + outputType + "|" + tolerance.ToString("R") + "|" + string.Join(",", userSRSToModelTransform.ToDoubleArray(true).Select(d => d.ToString("R")));
+                shapesDone = _shapes.Get(key, (cancel, progress) =>
+                {
+                    progress("Making the shapes...");
+                    lock (_converting)
+                    {
+                        var result = new MadeShapes { Shapes = new VectorShapes(outputType, userSRSToModelTransform, tolerance) };
+                        foreach (var path in noShape) result.Tree.EnsurePath(path);
+                        result.Shapes.ConvertAll(toConvert, result.Tree, true, cancel);   ///the features are kept for another Output Type
+                        return result;
+                    }
+                }, e => new MadeShapes { Error = e.Message }, out made, out string progressText);
+                if (!shapesDone) info.LoadingShapes(progressText);
+                else if (made.Error != null) { _anyError = true; AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The shapes couldn't be made.  " + made.Error); made = null; }
             }
-            DA.SetDataTree(3, mapquery);
-
-        }
-
-        private bool pointsOnly = false;
-        public bool PointsOnly
-        {
-            get { return pointsOnly; }
-            set
+            ///A boundary that is done has to wait too, and says so in Info
+            if (!allDownloaded) info.LoadingShapes("Waiting for the other boundaries...");
+            if (!allDownloaded || !shapesDone) _waiting = true;
+            if (made != null)
             {
-                pointsOnly = value;
-                if ((!pointsOnly))
-                {
-                    Message = string.Empty;
-                }
-                else
-                {
-                    Message = "Points Only";
-                }
+                ///A copy of the tree with the same shapes in it, because the job keeps its own for the next time
+                gGoo = new GH_Structure<IGH_GeometricGoo>(made.Tree, true);
+                VectorShapes.AddWarnings(this, made.Shapes);
             }
-        }
-        protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
-        {
-            ToolStripMenuItem item = Menu_AppendItem(menu, "Points Only", Menu_PointsOnlyChecked, true, PointsOnly);
-            item.ToolTipText = "Output only the points which make up the feature geometry.  If unchecked, the feature geometry will be output.";
+
+            DA.SetDataTree(0, made == null ? info.ToTree() : info.ToTree(made.Shapes));
+            DA.SetDataTree(4, mapquery);
+            ///Other components get nothing until everything is there, and not some of the boundaries first
+            if (!run || _waiting) return;
+            if (fieldnames.PathCount > 0) DA.SetDataList(1, fieldnames.get_Branch(0)); // none if nothing could be downloaded
+            DA.SetDataTree(2, fset);
+            DA.SetDataTree(3, gGoo);
+            Params.Output.OfType<FeatureGeometryParam>().First().RememberFeatures(gGoo, fieldnames, fset, "name");
         }
 
-        private void Menu_PointsOnlyChecked(object sender, EventArgs e)
+        /// <summary>A short name for Info, such as "Census/MapServer/1".  The address without the server, and without what comes after a question mark, where keys can be.</summary>
+        private static string LayerName(string url)
         {
-            RecordUndoEvent("PointsOnly");
-            PointsOnly = !PointsOnly;
-            ExpireSolution(true);
-        }
-
-        public override bool Write(GH_IO.Serialization.GH_IWriter writer)
-        {
-            writer.SetBoolean("PointsOnly", PointsOnly);
-            return base.Write(writer);
-        }
-        public override bool Read(GH_IO.Serialization.GH_IReader reader)
-        {
-            PointsOnly = reader.GetBoolean("PointsOnly");
-            return base.Read(reader);
+            string name = url.Split('?')[0].Trim('/');
+            int start = name.IndexOf("/services/", StringComparison.OrdinalIgnoreCase);
+            return start < 0 ? name : name.Substring(start + "/services/".Length);
         }
 
         protected override System.Drawing.Bitmap Icon
@@ -422,7 +306,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("{A4568BD9-BE40-46B9-B7C8-8890764F947D}"); }
+            get { return new Guid("{906E0635-BB28-4BE5-B8AD-3AE2027D4101}"); }
         }
     }
 }

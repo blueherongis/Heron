@@ -11,12 +11,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text.RegularExpressions;
 using System.Windows.Forms;
-using System.Threading.Tasks;
-using System.Collections.Concurrent;
 
 namespace Heron
 {
-    public class ImportVectorSRS : HeronComponent
+    ///IUsesHeronSrs: Set SRS recomputes it when the SRS or the vertical datum changes.
+    ///The shapes are made in VectorShapes.cs, and FeatureGeometryParam.cs bakes them with their data.
+    public class ImportVectorSRS : HeronComponent, IUsesHeronSrs
     {
         //Class Constructor
         public ImportVectorSRS() : base("Import Vector", "IV", "Import vector GIS data clipped to a boundary, including SHP, GeoJSON, OSM, KML, MVT and GDB folders.  " +
@@ -28,20 +28,28 @@ namespace Heron
 
         protected override void RegisterInputParams(GH_Component.GH_InputParamManager pManager)
         {
-            pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for clipping the vector data.  " +
+            pManager.AddCurveParameter("Boundary", "boundary", "Closed curve(s) around the area to import.  Features that touch the inside come in whole.  " +
                 "Curves on the same branch will be considered as one polygon for clipping.", GH_ParamAccess.tree);
             pManager.AddTextParameter("File Path", "filepath", "File path(s) for the vector data source(s).  Branches of File Path are matched one to one with branches of Boundary; " +
                 "a single branch of either is used with every branch of the other.  Several files on one branch each get their own sub-branch.", GH_ParamAccess.tree);
+            pManager.AddBooleanParameter("Clipped", "clipped", "True (the default) imports only the features that touch the boundary.  Without a boundary, only Data Extents and Fields come in, and the Info output gives " +
+                "the number of features.  Use that to look at a large file first, because importing many features takes time and Grasshopper is locked until it is done.  " +
+                "False imports every feature in the file, and the boundary isn't used.", GH_ParamAccess.item, true);
+            pManager.AddParameter(VectorShapes.NewInput(), VectorShapes.InputName, "outputType", VectorShapes.InputHover, GH_ParamAccess.item);
             pManager[0].Optional = true;
             Message = HeronSRS.Instance.SRS;
         }
 
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
         {
+            pManager.AddTextParameter("Info", "info", "What was imported from each file, one branch {input path;file} for each: the number of features, the layers with their coordinate system and heights, and notes such as features without a shape.", GH_ParamAccess.tree);
             pManager.AddCurveParameter("Data Extents", "extents", "Bounding box of all vector data source features.", GH_ParamAccess.tree);
-            pManager.AddTextParameter("Fields", "fields", "Fields of data associated with the vector data features.", GH_ParamAccess.tree);
-            pManager.AddTextParameter("Values", "values", "Field values for each feature.", GH_ParamAccess.tree);
-            pManager.AddGeometryParameter("Feature Geometry", "featureGeometry", "Geometry contained in the feature.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Fields", "fields", "Names of the data fields, one branch {input path;file;layer} for each layer.", GH_ParamAccess.tree);
+            pManager.AddTextParameter("Values", "values", "Values of the fields, in the same order, one branch {input path;file;layer;feature} for each feature.  A field without a value, which the feature doesn't have or which is empty in the database, is null, shown as <null> in a Panel, and keeps its place in the list.  An empty text stays empty.", GH_ParamAccess.tree);
+            ///A geometry output that bakes the values along with the shapes
+            pManager.AddParameter(new FeatureGeometryParam(), "Feature Geometry", "featureGeometry", "The shapes of each feature, on the same branches as Values: points, curves for lines, and for polygons what Output Type says.  " +
+                "With Points Only, the points of polygons and of features with several parts are on sub-branches of the feature.  " +
+                "Baked from here or from the component, each object gets its fields and values as attribute user text.  If there is a field called name, in any capitals, it becomes the object's name.", GH_ParamAccess.tree);
         }
 
         protected override void SolveInstance(IGH_DataAccess DA)
@@ -54,17 +62,21 @@ namespace Heron
             GH_Structure<GH_String> shpFilePathTree = new GH_Structure<GH_String>();
             DA.GetDataTree<GH_String>("File Path", out shpFilePathTree);
 
+            bool clipIt = true;
+            DA.GetData("Clipped", ref clipIt);
+            if (!VectorShapes.ReadInput(this, DA, out VectorOutput outputType)) return;
+
             ///Declare trees
             GH_Structure<GH_Curve> featureExtents = new GH_Structure<GH_Curve>();
             GH_Structure<GH_String> fieldNames = new GH_Structure<GH_String>();
             GH_Structure<GH_String> fieldValues = new GH_Structure<GH_String>();
             GH_Structure<IGH_GeometricGoo> featureGoo = new GH_Structure<IGH_GeometricGoo>();
 
-            ///Setup for conversion of ogr geometry to gh geometry
-            ///Reserve one processor for GUI
-            int totalMaxConcurrancy = System.Environment.ProcessorCount - 1;
-            ConcurrentDictionary<GH_Path, OSGeo.OGR.Geometry> geomDict = new ConcurrentDictionary<GH_Path, OSGeo.OGR.Geometry>();
-            ConcurrentDictionary<GH_Path, List<IGH_GeometricGoo>> gooDict = new ConcurrentDictionary<GH_Path, List<IGH_GeometricGoo>>();
+            var info = new VectorInfo(this);
+            ///The features that were read, with the branch each one goes to
+            var toConvert = new List<(GH_Path Path, OSGeo.OGR.Geometry Shape)>();
+            ///How many features were counted but not read, because Clipped is True and there is no boundary.  -1 if that didn't happen
+            long notRead = -1;
 
             ///GDAL setup
             ///Some preliminary testing has been done to read SHP, GeoJSON, OSM, KML, MVT, GML and GDB
@@ -78,7 +90,6 @@ namespace Heron
             ///TODO: verify the userSRS is valid
             OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
             heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
-            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
             Message = SrsText.Label(heronSRS);
 
             ///Apply EAP to HeronSRS
@@ -113,6 +124,8 @@ namespace Heron
                 ///Setup for clipping polygon
                 Mesh boundaryMesh = new Mesh();
                 bool boundaryNotNull = true, boundaryValid = true, boundaryClosed = true;
+                ///What is wrong with the boundary, for the Info of each file on this branch
+                string boundaryProblem = null;
 
                 if (boundaryBranch >= 0)
                 {
@@ -131,17 +144,17 @@ namespace Heron
                         {
                             if (b == null)
                             {
-                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "One or more clipping boundaries is null. Make sure all boundaries are closed and valid.");
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, boundaryProblem = "One or more clipping boundaries is null. Make sure all boundaries are closed and valid.");
                                 boundaryNotNull = false;
                             }
                             else if (!b.IsValid)
                             {
-                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Clipping boundary is not valid.");
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, boundaryProblem = "Clipping boundary is not valid.");
                                 boundaryValid = false;
                             }
                             else if (!b.IsClosed)
                             {
-                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Clipping boundaries must be closed curves.");
+                                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, boundaryProblem = "Clipping boundaries must be closed curves.");
                                 boundaryClosed = false;
                             }
                         }
@@ -164,9 +177,9 @@ namespace Heron
                 for (int index = 0; index < files.Count; index++)
                 {
                     var path = pairPath.AppendElement(index);
-                    if (files[index] == null) continue;
-
-                    string dataSourceString = files[index].ToString();
+                    string dataSourceString = (files[index] as GH_String)?.Value;
+                    info.StartFile(path, dataSourceString);
+                    if (string.IsNullOrWhiteSpace(dataSourceString)) continue;
 
 
                     ///TODO: Look into translating data to HeronSRS first with Ogr2Ogr
@@ -180,10 +193,14 @@ namespace Heron
 
 
                     ///Load the datasource
-                    DataSource dataSource = CreateDataSourceSRS(dataSourceString);
-                    List<OSGeo.OGR.Layer> layerSet = GetLayersSRS(dataSource);
-
-
+                    DataSource dataSource = CreateDataSourceSRS(dataSourceString, info);
+                    ///The message is already on the component.  The other files can still be read
+                    if (dataSource == null) continue;
+                    info.Say("Coordinates: " + Message + ", from Set SRS");
+                    if (boundaryProblem != null) info.Say(boundaryProblem);
+                    if (!clipIt) info.Say((boundaryList.Count > 0 ? "There is a boundary, but Clipped is False" : "Clipped is False") + ", so everything in the file is imported.");
+                    else if (boundaryList.Count == 0) info.Say("Only the extents and fields are shown, because Clipped is True and there is no boundary.");
+                    if (dataSource.GetLayerCount() == 0) info.Say("There are no layers in this file.");
 
                     ///Loop through each layer. Layers usually occur in Geodatabase GDB format. SHP usually has only one layer.
                     for (int iLayer = 0; iLayer < dataSource.GetLayerCount(); iLayer++)
@@ -192,20 +209,20 @@ namespace Heron
                         
                         var layerPath = path.AppendElement(iLayer);
 
+                        info.StartLayer(layerPath);
                         if (ogrLayer == null)
                         {
-                            Console.WriteLine($"Couldn't fetch advertised layer {iLayer}");
-                            return;
+                            info.Warn("Layer " + iLayer + " of this file couldn't be read.", GH_RuntimeMessageLevel.Error);
+                            continue;
                         }
 
                         long count = ogrLayer.GetFeatureCount(1);
-                        int featureCount = System.Convert.ToInt32(count);
-
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} {ogrLayer.GetName()} has {featureCount} features");
+                        info.Count(0, count);
 
                         ///Get the spatial reference of the input vector file and set to WGS84 if not known
                         OSGeo.OSR.SpatialReference sourceSRS = new SpatialReference(Osr.SRS_WKT_WGS84_LAT_LONG);
-                        string spatialReference = GetSpatialReferenceSRS(ogrLayer, iLayer, dataSource, sourceSRS);
+                        string spatialReference = GetSpatialReferenceSRS(ogrLayer, iLayer, dataSource, sourceSRS, out string aboutSrs);
+                        info.Say($"Layer #{iLayer} {ogrLayer.GetName()}: {count:N0} " + (count == 1 ? "feature" : "features") + ", " + aboutSrs);
                         sourceSRS.SetFromUserInput(spatialReference);
                         ///Kept for the "Set Heron SRS to this data's SRS" menu item: the first layer's
                         if (iLayer == 0) sourceSRS.ExportToWkt(out _dataSrs, null);
@@ -230,7 +247,7 @@ namespace Heron
 
                             ///Set new EAP
                             Rhino.RhinoDoc.ActiveDoc.EarthAnchorPoint = eap;
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "The earth anchor point was not previously set and has now been set to the origin of the data's spatial reference system.");
+                            info.Warn("The earth anchor point was not previously set and has now been set to the origin of the data's spatial reference system.");
 
                         }
 
@@ -261,20 +278,8 @@ namespace Heron
                         //featureExtents.Append(new GH_Curve(envelopePolyline), new GH_Path(iLayer));
 
 
-                        if (boundaryList.Count == 0 && clipIt == false)
-                        {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Clipping boundary has not been set. File extents will be used instead.");
-                            boundaryList.Add(recUser.ToNurbsCurve());
-                        }
-
-                        else if (boundaryList.Count > 0 && clipIt == false)
-                        {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Boundary is set, but 'Clip with boundary' has been unchecked in the menu.  File extents will be used instead.");
-                        }
-
                         ///Get the field names
                         OSGeo.OGR.FeatureDefn def = ogrLayer.GetLayerDefn();
-                        List<string> fieldnames = new List<string>();
                         for (int iAttr = 0; iAttr < def.GetFieldCount(); iAttr++)
                         {
                             OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iAttr);
@@ -282,93 +287,93 @@ namespace Heron
                         }
 
                         ///Check if boundary is inside extents
-                        if (boundaryList.Count > 0 && boundaryList != null)
+                        bool isOutside = false;
+                        if (boundaryList.Count > 0 && clipIt)
                         {
                             foreach (var b in boundaryList)
                             {
                                 if (boundaryNotNull && boundaryValid && boundaryClosed)
                                 {
-                                    if (Curve.PlanarClosedCurveRelationship(recUser.ToNurbsCurve(), b, Plane.WorldXY, Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance) == RegionContainment.Disjoint)
+                                    if (VectorShapes.IsOutside(b, recUser, Rhino.RhinoDoc.ActiveDoc.ModelAbsoluteTolerance))
                                     {
                                         AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "One or more clipping boundaries may be outside the bounds of the vector datasource.");
+                                        isOutside = true;
                                     }
                                 }
                             }
                         }
 
-                        ///Check if boundary is contained in extent
-                        if (!recUser.IsValid || ((recUser.Height == 0) && (recUser.Width == 0) && clipIt == true))
+                        ///A layer without any shapes, such as a table, has no extents to compare with the boundary.  Its values still come in.
+                        ///A layer with a single point has extents without a size too, but that point can be clipped like any other
+                        if (!recUser.IsValid || (recUser.Height == 0 && recUser.Width == 0 && clipIt && !VectorShapes.HasShapes(ogrLayer)))
                         {
-                            ///Get field data if even if no geometry is present in the layer
                             AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "One or more vector datasource bounds are not valid.");
+                            info.Say($"Layer #{iLayer} has no extents to compare with the boundary, so only its values came in.");
                             OSGeo.OGR.Feature feat;
                             int m = 0;
 
                             while ((feat = ogrLayer.GetNextFeature()) != null)
                             {
-                                ///Loop through field values
-                                for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                {
-                                    OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                    fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), layerPath.AppendElement(m));
-                                    fdef.Dispose();
-                                }
+                                var values = VectorShapes.ReadValues(feat);
+                                if (values.Count > 0) fieldValues.AppendRange(values, layerPath.AppendElement(m));
                                 m++;
                                 feat.Dispose();
                             }
+                            info.Count(m, count);
                         }
 
-                        else if (boundaryList.Count == 0 && clipIt == true) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Define a boundary or uncheck 'Clip with boundary' in the menu.");
+                        ///Nothing to clip with: the features are only counted, so that even a very large file shows its extents quickly
+                        else if (boundaryList.Count == 0 && clipIt) notRead = Math.Max(0, notRead) + count;
 
                         else
                         {
 
-                            ///Create clipping polygon from mesh
-                            OSGeo.OGR.Geometry clippingPolygon = Heron.Convert.MeshToMultiPolygon(boundaryMesh, heronSRSToUserSRSTransform);
-                            clippingPolygon.AssignSpatialReference(heronSRS);
-                            clippingPolygon.TransformTo(sourceSRS);
+                            if (isOutside) info.Say($"Layer #{iLayer} may be outside the boundary.");
 
-                            ///Clip Shapefile
+                            ///From here on GDAL only gives the features that touch the boundary
                             ///http://pcjericks.github.io/py-gdalogr-cookbook/vector_layers.html
-                            OSGeo.OGR.Layer clipped_layer = ogrLayer;
-
                             if (clipIt)
                             {
-                                clipped_layer.SetSpatialFilter(clippingPolygon);
+                                OSGeo.OGR.Geometry clippingPolygon = Heron.Convert.MeshToMultiPolygon(boundaryMesh, heronSRSToUserSRSTransform);
+                                clippingPolygon.AssignSpatialReference(heronSRS);
+                                clippingPolygon.TransformTo(sourceSRS);
+                                ogrLayer.SetSpatialFilter(clippingPolygon);
                             }
 
                             ///Loop through geometry
                             OSGeo.OGR.Feature feat;
-                            def = clipped_layer.GetLayerDefn();
 
                             using var toHeronSRS = new SharedTransform(heronSRS);
 
                             int m = 0;
                             int noGeometry = 0;
-                            while ((feat = clipped_layer.GetNextFeature()) != null)
+                            bool anyHeights = false;
+                            while ((feat = ogrLayer.GetNextFeature()) != null)
                             {
+                                var featurePath = layerPath.AppendElement(m);
+                                m++;
+
+                                ///Get Feature Values, once for each feature
+                                var values = VectorShapes.ReadValues(feat);
+                                if (values.Count > 0) fieldValues.AppendRange(values, featurePath);
+
                                 ///A feature can have attributes but no geometry (issue #52).  Keep its attributes,
                                 ///leave its branch in Feature Geometry empty so the branches still line up, and count it
-                                if (feat.GetGeometryRef() == null)
+                                var ownShape = feat.GetGeometryRef();
+                                if (ownShape == null || ownShape.IsEmpty())
                                 {
-                                    var emptyPath = layerPath.AppendElement(m);
-                                    featureGoo.EnsurePath(emptyPath);
-                                    for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                    {
-                                        if (feat.IsFieldSet(iField)) fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), emptyPath);
-                                        else fieldValues.Append(new GH_String("null"), emptyPath);
-                                    }
+                                    featureGoo.EnsurePath(featurePath);
                                     noGeometry++;
-                                    m++;
                                     feat.Dispose();
                                     continue;
                                 }
 
-                                OSGeo.OGR.Geometry geomUser = feat.GetGeometryRef().Clone();
-                                OSGeo.OGR.Geometry sub_geomUser;
+                                ///A copy to work with.  Arcs, as in some geodatabases, become short straight lines
+                                OSGeo.OGR.Geometry geomUser = ownShape.GetLinearGeometry(0, null);
 
                                 if (geomUser.GetSpatialReference() == null) { geomUser.AssignSpatialReference(sourceSRS); }
 
+                                anyHeights |= geomUser.Is3D() != 0;
                                 ///Heights first, while the points are still in the file's coordinate system
                                 heights.Convert(geomUser);
 
@@ -376,149 +381,16 @@ namespace Heron
                                 ///used again for every feature: setting it up is the slow part (see SharedTransform.cs)
                                 toHeronSRS.Convert(geomUser);
 
-
-                                if (feat.GetGeometryRef() != null)
-                                {
-                                    if (!pointsOnly)
-                                    {
-                                        ///Convert GDAL geometries to IGH_GeometricGoo
-                                        geomDict[layerPath.AppendElement(m)] = geomUser.Clone();
-
-                                        /// Get Feature Values
-                                        ///Clear this feature's values before adding them, so a feature with several points or parts lists them once.
-                                        ///This used to check a path without the boundary branch, so nothing was cleared and values repeated (fixed with #52)
-                                        if (fieldValues.PathExists(layerPath.AppendElement(m)))
-                                        {
-                                            fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
-                                        }
-                                        for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                        {
-                                            OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                            if (feat.IsFieldSet(iField))
-                                            {
-                                                fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), layerPath.AppendElement(m));
-                                            }
-                                            else
-                                            {
-                                                fieldValues.Append(new GH_String("null"), layerPath.AppendElement(m));
-                                            }
-                                        }
-                                        ///End get Feature Values
-                                    }
-
-                                    else ///Output only points
-                                    {
-                                        ///Start get points if open polylines and points
-                                        for (int gpc = 0; gpc < geomUser.GetPointCount(); gpc++)
-                                        {
-
-                                            ///Loop through geometry points
-                                            double[] ogrPtUser = new double[3];
-                                            geomUser.GetPoint(gpc, ogrPtUser);
-                                            Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                            pt3DUser.Transform(userSRSToHeronSRSTransform);
-
-                                            featureGoo.Append(new GH_Point(pt3DUser), layerPath.AppendElement(m));
-
-                                            ///End loop through geometry points
-
-
-                                            /// Get Feature Values
-                                            if (fieldValues.PathExists(layerPath.AppendElement(m)))
-                                            {
-                                                fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
-                                            }
-                                            for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                            {
-                                                OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                                if (feat.IsFieldSet(iField))
-                                                {
-                                                    fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), layerPath.AppendElement(m));
-                                                }
-                                                else
-                                                {
-                                                    fieldValues.Append(new GH_String("null"), layerPath.AppendElement(m));
-                                                }
-                                            }
-                                            ///End Get Feature Values
-                                        }
-                                        ///End getting points if open polylines or points
-
-
-                                        ///Start getting points if closed polylines and multipolygons
-                                        for (int gi = 0; gi < geomUser.GetGeometryCount(); gi++)
-                                        {
-
-                                            sub_geomUser = geomUser.GetGeometryRef(gi);
-                                            OSGeo.OGR.Geometry subsub_geomUser;
-
-                                            if (sub_geomUser.GetGeometryCount() > 0)
-                                            {
-                                                for (int n = 0; n < sub_geomUser.GetGeometryCount(); n++)
-                                                {
-                                                    subsub_geomUser = sub_geomUser.GetGeometryRef(n);
-
-                                                    ///Loop through geometry points
-                                                    for (int ptnum = 0; ptnum < subsub_geomUser.GetPointCount(); ptnum++)
-                                                    {
-                                                        double[] ogrPtUser = new double[3];
-                                                        subsub_geomUser.GetPoint(ptnum, ogrPtUser);
-                                                        Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                                        pt3DUser.Transform(userSRSToHeronSRSTransform);
-                                                        featureGoo.Append(new GH_Point(pt3DUser), layerPath.AppendElement(m).AppendElement(gi).AppendElement(n));
-                                                    }
-                                                    ///End loop through geometry points
-
-                                                    subsub_geomUser.Dispose();
-                                                }
-                                            }
-
-                                            else
-                                            {
-                                                ///Loop through geometry points
-                                                for (int ptnum = 0; ptnum < sub_geomUser.GetPointCount(); ptnum++)
-                                                {
-                                                    double[] ogrPtUser = new double[3];
-                                                    sub_geomUser.GetPoint(ptnum, ogrPtUser);
-                                                    Point3d pt3DUser = new Point3d(ogrPtUser[0], ogrPtUser[1], ogrPtUser[2]);
-                                                    pt3DUser.Transform(userSRSToHeronSRSTransform);
-                                                    featureGoo.Append(new GH_Point(pt3DUser), layerPath.AppendElement(m).AppendElement(gi));
-                                                }
-                                                ///End loop through geometry points
-                                            }
-
-                                            sub_geomUser.Dispose();
-
-                                            /// Get Feature Values
-                                            if (fieldValues.PathExists(layerPath.AppendElement(m)))
-                                            {
-                                                fieldValues.get_Branch(layerPath.AppendElement(m)).Clear();
-                                            }
-                                            for (int iField = 0; iField < feat.GetFieldCount(); iField++)
-                                            {
-                                                OSGeo.OGR.FieldDefn fdef = def.GetFieldDefn(iField);
-                                                if (feat.IsFieldSet(iField))
-                                                {
-                                                    fieldValues.Append(new GH_String(feat.GetFieldAsString(iField)), layerPath.AppendElement(m));
-                                                }
-                                                else
-                                                {
-                                                    fieldValues.Append(new GH_String("null"), layerPath.AppendElement(m));
-                                                }
-                                            } ///End Get Feature Values
-
-                                        } ///End getting points if closed polylines and multipolygons
-                                    }
-                                }
-                                m++;
-                                geomUser.Dispose();
+                                toConvert.Add((featurePath, geomUser));
                                 feat.Dispose();
                             } ///End while loop through features
 
+                            info.Count(m, count);
+                            ///A file with heights that names no vertical datum: say that they weren't changed
+                            if (anyHeights && heights.Source == 0) info.Say($"Layer #{iLayer}: the heights are as in the file, because it doesn't name a vertical datum.");
                             if (noGeometry > 0)
                             {
-                                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} has {noGeometry} feature" + (noGeometry == 1 ? "" : "s") +
-                                    " with no geometry. Their attributes are in Values, and their branches in Feature Geometry are empty.");
+                                info.SayNoGeometry($"Layer #{iLayer} has ", noGeometry, "Values");
                             }
 
                         } ///End clipped layer else statement
@@ -526,8 +398,8 @@ namespace Heron
                         ///Say what the heights are once, after the features, so it can say if some couldn't be converted
                         if (heights.Source != 0)
                         {
-                            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, $"Layer #{iLayer} " + heights.Describe(out string heightWarning));
-                            if (heightWarning != null) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, heightWarning);
+                            info.Say($"Layer #{iLayer} " + Lower(heights.Describe(out string heightWarning)));
+                            if (heightWarning != null) info.Warn(heightWarning);
                         }
                         heights.Dispose();
                         ogrLayer.Dispose();
@@ -540,48 +412,45 @@ namespace Heron
 
             } ///End loop through boundary tree
 
-            ///Multi thread conversion of ogr geometry to gh geometry
-            Parallel.ForEach(geomDict, new ParallelOptions
-            ///At least 1: a computer with only 2 processors would otherwise get 0, which .NET doesn't accept
-            { MaxDegreeOfParallelism = Math.Max(1, totalMaxConcurrancy - 1) },
-            geomItem =>
-            {
-                gooDict[geomItem.Key] = Heron.Convert.OgrGeomToGHGoo(geomItem.Value, userSRSToHeronSRSTransform);
-            }
-            );
+            ///Conversion of ogr geometry to gh geometry, on several threads at once
+            var shapes = new VectorShapes(outputType, userSRSToHeronSRSTransform, DocumentTolerance());
+            shapes.ConvertAll(toConvert, featureGoo);
+            VectorShapes.AddWarnings(this, shapes);
 
-            foreach (var kvp in gooDict)
+            if (notRead >= 0)
             {
-                featureGoo.AppendRange(kvp.Value, kvp.Key);
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Only the extents and fields are shown, because Clipped is True and there is no boundary.  There " +
+                    (notRead == 1 ? "is 1 feature" : "are " + notRead.ToString("N0") + " features") + ".  Add a boundary, or set Clipped to False to import " + (notRead == 1 ? "it." : "them all."));
             }
 
-
-            DA.SetDataTree(0, featureExtents);
-            DA.SetDataTree(1, fieldNames);
-            DA.SetDataTree(2, fieldValues);
-            DA.SetDataTree(3, featureGoo);
+            DA.SetDataTree(0, info.ToTree(shapes));
+            DA.SetDataTree(1, featureExtents);
+            DA.SetDataTree(2, fieldNames);
+            DA.SetDataTree(3, fieldValues);
+            DA.SetDataTree(4, featureGoo);
+            Params.Output.OfType<FeatureGeometryParam>().First().RememberFeatures(featureGoo, fieldNames, fieldValues, "name");
         }
 
-        private string GetSpatialReferenceSRS(OSGeo.OGR.Layer layer, int iLayer, DataSource dataSource, SpatialReference sourceSRS)
+        ///For a sentence that continues after the number of the layer
+        private static string Lower(string text) => char.ToLowerInvariant(text[0]) + text.Substring(1);
+
+        ///about says which coordinate system is used, for the Info output
+        private string GetSpatialReferenceSRS(OSGeo.OGR.Layer layer, int iLayer, DataSource dataSource, SpatialReference sourceSRS, out string about)
         {
             string spatialReference;
             if (layer.GetSpatialRef() == null)
             {
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Spatial Reference System (SRS) is missing.  SRS set automatically set to WGS84.");
                 OSGeo.OGR.Driver driver = dataSource.GetDriver();
                 if (driver.GetName() == "MVT") { sourceSRS.SetFromUserInput("EPSG:3857"); }
                 else { sourceSRS.SetFromUserInput("WGS84"); } ///this seems to work where SetWellKnownGeogCS doesn't
-
-                string pretty;
-                sourceSRS.ExportToPrettyWkt(out pretty, 0);
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, pretty);
+                about = "in " + SrsText.Label(sourceSRS) + ", because the file doesn't name a coordinate system";
                 return spatialReference = "Spatial Reference System (SRS) is missing.  SRS set automatically set to WGS84.";
             }
             else
             {
                 if (layer.GetSpatialRef().Validate() != 0)
                 {
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Spatial Reference System (SRS) is unknown or unsupported.  SRS set automatically set to WGS84.");
+                    about = "in WGS84, because the coordinate system of the file is unknown or unsupported";
                     sourceSRS.SetWellKnownGeogCS("WGS84");
                     return spatialReference = "Spatial Reference System (SRS) is unknown or unsupported.  SRS set automatically set to WGS84.";
                 }
@@ -589,43 +458,27 @@ namespace Heron
                 {
                     sourceSRS = layer.GetSpatialRef();
                     sourceSRS.ExportToWkt(out spatialReference, null);
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The source Spatial Reference System (SRS) from layer " + layer.GetName() + " is " + SrsText.Label(sourceSRS) + ".");
+                    about = "in " + SrsText.Label(sourceSRS);
                 }
 
             }
             return spatialReference;
         }
 
-        private List<OSGeo.OGR.Layer> GetLayersSRS(DataSource dataSource)
-        {
-            List<OSGeo.OGR.Layer> layerSet = new List<OSGeo.OGR.Layer>();
-
-
-            for (int layerIndex = 0; layerIndex < dataSource.GetLayerCount(); layerIndex++)
-            {
-                OSGeo.OGR.Layer layer = dataSource.GetLayerByIndex(layerIndex);
-
-                if (layer == null)
-                {
-                    ///Say so and leave it out.  SolveInstance stops at this layer
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Layer " + layerIndex + " of this file couldn't be read.");
-                }
-                else
-                {
-                    layerSet.Add(layer);
-                }
-            }
-            return layerSet;
-        }
-        private DataSource CreateDataSourceSRS(string shpFilePath)
+        private DataSource CreateDataSourceSRS(string shpFilePath, VectorInfo info)
         {
             //Heron.GdalConfiguration.ConfigureOgr();
             //OSGeo.OGR.Ogr.RegisterAll();
-            OSGeo.OGR.DataSource dataSource = OSGeo.OGR.Ogr.Open(shpFilePath, 0);
+            OSGeo.OGR.DataSource dataSource = null;
+            ///GDAL says why it can't read a file.  That goes to Info, and the other files still come in
+            string gdalSays = null;
+            try { dataSource = OSGeo.OGR.Ogr.Open(shpFilePath, 0); }
+            catch (ApplicationException e) { gdalSays = e.Message; }
 
             if (dataSource == null)
             {
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "The vector datasource was unreadable by this component. It may not a valid file type for this component or otherwise null/empty.");
+                info.SayUnreadable(shpFilePath, gdalSays);
             }
 
             return dataSource;
@@ -636,50 +489,8 @@ namespace Heron
         /// Menu Items
         /// </summary>
 
-        private bool clipIt = true;
-        private bool pointsOnly = false;
-        public bool ClipIt
-        {
-            get { return clipIt; }
-            set
-            {
-                clipIt = value;
-                if ((clipIt))
-                {
-                    //Message = "Clipped";
-                }
-                else
-                {
-                    //Message = "Not Clipped";
-                }
-            }
-        }
-
-        public bool PointsOnly
-        {
-            get { return pointsOnly; }
-            set { pointsOnly = value; }
-        }
-
-        public override bool Write(GH_IO.Serialization.GH_IWriter writer)
-        {
-            writer.SetBoolean("ClipIt", ClipIt);
-            writer.SetBoolean("PointsOnly", PointsOnly);
-            return base.Write(writer);
-        }
-        public override bool Read(GH_IO.Serialization.GH_IReader reader)
-        {
-            ClipIt = reader.GetBoolean("ClipIt");
-            PointsOnly = reader.GetBoolean("PointsOnly");
-            return base.Read(reader);
-        }
-
         protected override void AppendAdditionalComponentMenuItems(System.Windows.Forms.ToolStripDropDown menu)
         {
-            ToolStripMenuItem clipItItem = Menu_AppendItem(menu, "Clip with boundary", Menu_ClippedClicked, true, ClipIt);
-            clipItItem.ToolTipText = "When checked, the vector data is clipped to the boundary input.";
-            ToolStripMenuItem pointsOnlyItem = Menu_AppendItem(menu, "Output points only", Menu_PointsOnlyClicked, true, PointsOnly);
-            pointsOnlyItem.ToolTipText = "By default, vector geometery is converted to Rhino equivalents.  Uncheck to output only the points associated with the vector geometry.";
             ToolStripMenuItem srsItem = Menu_AppendItem(menu, "Set Heron SRS to this data's SRS", (s, e) => SetSRS.SetFromData(this, _dataSrs, 0, false), !string.IsNullOrEmpty(_dataSrs));
             srsItem.ToolTipText = "Sets the Heron SRS, and its vertical datum if the data names one, to those of this component's data, so the other Heron components match it.  " +
                 "Any Set SRS component on the canvas is updated too.";
@@ -687,18 +498,6 @@ namespace Heron
 
         ///The coordinate system of the first layer last read, as WKT
         private string _dataSrs;
-        private void Menu_ClippedClicked(object sender, EventArgs e)
-        {
-            RecordUndoEvent("ClipIt");
-            ClipIt = !ClipIt;
-            ExpireSolution(true);
-        }
-        private void Menu_PointsOnlyClicked(object sender, EventArgs e)
-        {
-            RecordUndoEvent("PointsOnly");
-            PointsOnly = !PointsOnly;
-            ExpireSolution(true);
-        }
 
         protected override System.Drawing.Bitmap Icon
         {
@@ -710,7 +509,7 @@ namespace Heron
 
         public override Guid ComponentGuid
         {
-            get { return new Guid("{E8C435E1-058D-421C-AE5B-9F35F03FDAE7}"); }
+            get { return new Guid("{C0A77AF0-0B00-489B-9ED8-8F41DE4C8DC4}"); }
         }
     }
 }

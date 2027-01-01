@@ -69,18 +69,28 @@ namespace Heron
             }
         }
 
-        /// <summary>Sends a filled-in form (POST) and returns the text of the answer.  For questions that are too long for an address.</summary>
-        /// <param name="form">The fields the way they are in an address: "name=value&amp;name=value".</param>
-        public static string PostForm(string url, string form)
+        /// <summary>Text of a web page or service, for background downloads: "cancel" also stops a request that is waiting for its answer.</summary>
+        public static string GetString(string url, CancellationToken cancel)
         {
-            var content = new StringContent(form, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
-            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, CancellationToken.None, content))
+            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, cancel)) return ReadText(response, cancel);
+        }
+
+        private static string ReadText(HttpResponseMessage response, CancellationToken cancel)
+        {
             using (var text = new MemoryStream())
             {
-                Copy(response, text, CancellationToken.None);
+                Copy(response, text, cancel);
                 text.Position = 0;
                 using (var reader = new StreamReader(text)) return reader.ReadToEnd();
             }
+        }
+
+        /// <summary>Sends a filled-in form (POST) and returns the text of the answer.  For questions that are too long for an address.</summary>
+        /// <param name="form">The fields the way they are in an address: "name=value&amp;name=value".</param>
+        public static string PostForm(string url, string form, CancellationToken cancel = default)
+        {
+            var content = new StringContent(form, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
+            using (var response = Send(url, HttpCompletionOption.ResponseHeadersRead, cancel, content)) return ReadText(response, cancel);
         }
 
         // A download that has started may take as long as it needs, but stops when nothing at all has arrived for this long.

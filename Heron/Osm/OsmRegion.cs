@@ -20,6 +20,8 @@ namespace Heron.Osm
     {
         public List<Point3d> Outline;
         public List<List<Point3d>> Holes = new List<List<Point3d>>();
+        /// <summary>True if GDAL found nothing wrong with the outline and its holes, so that nothing had to be repaired.</summary>
+        public bool WasValid;
         public double Area => Math.Abs(OsmFlat.SignedArea(Outline)) - Holes.Sum(h => Math.Abs(OsmFlat.SignedArea(h)));
     }
 
@@ -130,7 +132,7 @@ namespace Heron.Osm
             var origin = outline[0];
             using (var shape = ToGdal(new[] { outline }.Concat(holes), origin))
             {
-                if (shape.IsValid()) return new[] { new OsmPiece { Outline = CounterClockwise(outline), Holes = holes.Select(CounterClockwise).ToList() } };
+                if (shape.IsValid()) return new[] { new OsmPiece { Outline = CounterClockwise(outline), Holes = holes.Select(CounterClockwise).ToList(), WasValid = true } };
             }
             // Repair the outline and each hole by itself, then take the holes out
             var result = ToGdal(new[] { outline }, origin).MakeValid(new string[0]);
@@ -264,11 +266,43 @@ namespace Heron.Osm
         public static Brep ToBrep(OsmPiece piece, double tolerance)
         {
             var origin = piece.Outline[0];
+            var breps = Brep.CreatePlanarBreps(Edges(piece, origin, tolerance), tolerance);
+            if (breps == null || breps.Length != 1 || breps[0].Loops.Count != piece.Holes.Count + 1) return null;
+            return Placed(breps[0], origin);
+        }
+
+        /// <summary>
+        /// The same Brep, made in a faster way, for outlines that GDAL found nothing wrong with.  CreatePlanarBreps first searches for crossings between the curves.
+        /// CreateTrimmedPlane doesn't: it takes a flat plane and cuts it along the curves as they are.  Null if the result isn't right; then use ToBrep.
+        /// Import OSM doesn't use this.
+        /// </summary>
+        public static Brep ToBrepFast(OsmPiece piece, double tolerance)
+        {
+            if (!piece.WasValid) return null;
+            var origin = piece.Outline[0];
+            var curves = Edges(piece, origin, tolerance);
+            var brep = Brep.CreateTrimmedPlane(Plane.WorldXY, curves);
+            if (brep == null || brep.Faces.Count != 1 || brep.Loops.Count != curves.Count || !brep.IsValid) return null;
+            // The area inside the corners of its loops has to be the area inside the curves.  Brep.GetArea would say the same, but takes longer than everything else together
+            double Inside(IReadOnlyList<Point3d> corners) => Math.Abs(OsmFlat.SignedArea(corners));
+            double wanted = 0, area = 0;
+            for (int i = 0; i < curves.Count; i++) wanted += (i == 0 ? 1 : -1) * Inside(((PolylineCurve)curves[i]).ToArray());   // the first one is the outline
+            foreach (var loop in brep.Loops) area += (loop.LoopType == BrepLoopType.Outer ? 1 : -1) * Inside(loop.Trims.Select(t => t.StartVertex.Location).ToList());
+            if (Math.Abs(area - wanted) > wanted * 1e-6 + 1e-9) return null;
+            return Placed(brep, origin);
+        }
+
+        /// <summary>The outline and the holes as curves, close to 0,0,0.</summary>
+        private static List<Curve> Edges(OsmPiece piece, Point3d origin, double tolerance)
+        {
             var curves = new List<Curve> { Local(piece.Outline, origin).ToPolylineCurve() };
             foreach (var hole in piece.Holes) curves.Add(Local(ApartFromEdge(hole, piece.Outline, tolerance), origin).ToPolylineCurve());
-            var breps = Brep.CreatePlanarBreps(curves, tolerance);
-            if (breps == null || breps.Length != 1 || breps[0].Loops.Count != piece.Holes.Count + 1) return null;
-            var brep = breps[0];
+            return curves;
+        }
+
+        /// <summary>Makes a flat Brep face up, and moves it from 0,0,0 to its place.</summary>
+        private static Brep Placed(Brep brep, Point3d origin)
+        {
             if (brep.Faces[0].NormalAt(brep.Faces[0].Domain(0).Mid, brep.Faces[0].Domain(1).Mid).Z < 0) brep.Flip();
             brep.Translate((Vector3d)origin);
             return brep;

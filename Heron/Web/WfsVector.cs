@@ -4,7 +4,8 @@
 //   1. GDAL opens the layer source, "WFS:https://...?TYPENAME=roads" (https://gdal.org/drivers/vector/wfs.html).
 //   2. It is told which rectangle is wanted, in the layer's own coordinate system, so the service only sends what is in there.
 //      Large answers come in pages of a thousand features.
-//   3. Each feature is converted to the Heron SRS and then to Rhino geometry, with the same code as Import Vector.
+//   3. Each feature is converted to the Heron SRS.  Get WFS Vector turns the shapes into Rhino geometry itself (VectorShapes.cs), so that changing its
+//      Output Type doesn't download them again.  For the version before 2026-12-31 (in the Deprecated folder), that is still done here.
 //
 // Nothing here uses Grasshopper's components, and the document is only read for its tolerance, so it can all run in the background.
 
@@ -32,6 +33,7 @@ namespace Heron
         public string HeronSrs;
         public int VerticalDatum;
         public Transform ToModel;        // from Heron SRS coordinates to the model
+        public bool KeepShapes;          // true: give the shapes as they are in WfsFeature.Shape.  false: as Rhino geometry, for the retired component
     }
 
     /// <summary>One feature: its field values, and its geometry (empty if it has none).</summary>
@@ -39,6 +41,7 @@ namespace Heron
     {
         public List<GH_String> Values = new List<GH_String>();
         public List<IGH_GeometricGoo> Geometry = new List<IGH_GeometricGoo>();
+        public Geometry Shape;           // in the Heron SRS, or null if it has none.  Only with KeepShapes
     }
 
     public sealed class WfsResult
@@ -187,7 +190,9 @@ namespace Heron
                         if (result.Features.Count == req.MaximumFeatures) { more = true; break; }
 
                         var item = new WfsFeature();
-                        for (int i = 0; i < result.FieldNames.Count; i++)
+                        // A field without a value is a null.  The retired component keeps the word "null", so that saved definitions don't change
+                        if (req.KeepShapes) item.Values = VectorShapes.ReadValues(feature);
+                        else for (int i = 0; i < result.FieldNames.Count; i++)
                             item.Values.Add(new GH_String(feature.IsFieldSetAndNotNull(i) ? feature.GetFieldAsString(i) : "null"));
 
                         // A feature can have values but no geometry. It still gets its place, so that values and geometry line up.
@@ -195,13 +200,12 @@ namespace Heron
                         if (own == null || own.IsEmpty()) noGeometry++;
                         else
                         {
-                            using (var geometry = own.GetLinearGeometry(0, null)) // arcs become short straight lines
-                            {
-                                if (geometry.GetSpatialReference() == null) geometry.AssignSpatialReference(layerSrs);
-                                heights.Convert(geometry);
-                                toHeron.Convert(geometry);
-                                item.Geometry = Convert.OgrGeomToGHGoo(geometry, req.ToModel);
-                            }
+                            var geometry = own.GetLinearGeometry(0, null); // arcs become short straight lines
+                            if (geometry.GetSpatialReference() == null) geometry.AssignSpatialReference(layerSrs);
+                            heights.Convert(geometry);
+                            toHeron.Convert(geometry);
+                            if (req.KeepShapes) item.Shape = geometry;
+                            else using (geometry) item.Geometry = Convert.OgrGeomToGHGoo(geometry, req.ToModel);
                         }
                         result.Features.Add(item);
                         if (result.Features.Count % 250 == 0) progress(N(result.Features.Count) + " of " + N(Math.Min(all, req.MaximumFeatures)) + "...");

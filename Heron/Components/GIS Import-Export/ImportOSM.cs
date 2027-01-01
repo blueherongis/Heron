@@ -239,36 +239,6 @@ namespace Heron
                     "Nothing was imported: nothing in the file is one of the primary features to keep and has tags that match the filters."));
         }
 
-        /// <summary>
-        /// Converts longitudes and latitudes to a coordinate system, and then moves them with a transform.  A point that can't be converted
-        /// becomes Point3d.Unset, which the import treats as missing.
-        /// </summary>
-        internal static Point3d[] ToPoints(double[] lon, double[] lat, string srs, Transform move)
-        {
-            var points = new Point3d[lon.Length];
-            if (points.Length == 0) return points;
-            using (var from = new OSGeo.OSR.SpatialReference(""))
-            using (var to = new OSGeo.OSR.SpatialReference(""))
-            {
-                from.SetFromUserInput("WGS84");
-                to.SetFromUserInput(srs);
-                using (var transformation = new OSGeo.OSR.CoordinateTransformation(from, to))
-                {
-                    // All at once is much faster than one by one.  GDAL writes the results over the numbers it is given
-                    double[] x = (double[])lon.Clone(), y = (double[])lat.Clone(), z = new double[lon.Length];
-                    try { transformation.TransformPoints(x.Length, x, y, z); }
-                    catch (ApplicationException) { /* points it can't convert have infinite numbers, which are checked below */ }
-                    for (int i = 0; i < points.Length; i++)
-                    {
-                        points[i] = new Point3d(x[i], y[i], z[i]);
-                        if (double.IsInfinity(x[i]) || double.IsNaN(x[i]) || double.IsInfinity(y[i]) || double.IsNaN(y[i])) points[i] = Point3d.Unset;
-                        else points[i].Transform(move);
-                    }
-                }
-            }
-            return points;
-        }
-
         protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_import_osm;
     }
 
@@ -293,7 +263,7 @@ namespace Heron
                 if (ModelLocation.IsMissing(this)) return false;
                 toModel = Heron.Convert.GetUserSRSToHeronSRSTransform(heron);
             }
-            settings.Place = (lon, lat) => ToPoints(lon, lat, srs, toModel);
+            settings.Place = (lon, lat) => LiteLocation.ToPoints(lon, lat, srs, toModel);
             settings.MetersToModel = RhinoMath.UnitScale(UnitSystem.Meters, RhinoDoc.ActiveDoc.ModelUnitSystem);
             settings.Tolerance = DocumentTolerance();
             settings.AngleTolerance = DocumentAngleTolerance();
@@ -318,9 +288,9 @@ namespace Heron
 
         protected override void AddLocationInputs(GH_InputParamManager pManager)
         {
-            int anchor = pManager.AddPointParameter("Earth Anchor Point", "eap", "Optional point with the longitude as X and the latitude as Y, in degrees, such as {-122.4058, 37.8024}.  This place goes to 0,0, " +
+            int anchor = pManager.AddPointParameter(LiteLocation.AnchorName, "eap", "Optional point with the longitude as X and the latitude as Y, in degrees, such as {-122.4058, 37.8024}.  This place goes to 0,0, " +
                 "and its UTM zone is used.  Draw the boundary around 0,0 then.  Without it, the results are at their UTM coordinates, often millions of meters from 0,0.", GH_ParamAccess.item);
-            int srs = pManager.AddTextParameter("SRS", "SRS", "Optional coordinate system to use instead of UTM: a code such as EPSG:26910, or the WKT output of Set SRS.  " +
+            int srs = pManager.AddTextParameter(LiteLocation.SrsName, "SRS", "Optional coordinate system to use instead of UTM: a code such as EPSG:26910, or the WKT output of Set SRS.  " +
                 "The results are always in meters, also if the coordinate system is in feet.", GH_ParamAccess.item);
             pManager[anchor].Optional = true;
             pManager[srs].Optional = true;
@@ -330,64 +300,13 @@ namespace Heron
         {
             // Without an anchor point, the first file with points in it decides the zone.  All files use the same one, so they fit together
             var middles = files.Select(MiddleOf).Where(p => p.IsValid).ToList();
-            Point3d anchor = Point3d.Unset;
-            if (DA.GetData("Earth Anchor Point", ref anchor))
-            {
-                if (!anchor.IsValid || Math.Abs(anchor.X) > 180 || Math.Abs(anchor.Y) > 90)
-                {
-                    AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Earth Anchor Point needs the longitude as X, from -180 to 180, and the latitude as Y, from -90 to 90." +
-                        (Math.Abs(anchor.X) <= 90 && Math.Abs(anchor.Y) <= 180 ? "  Are the two switched?" : ""));
-                    return false;
-                }
-            }
-            else if (middles.Count == 0) return true;   // nothing to place, and the user was told why
+            if (!LiteLocation.ReadAnchor(this, DA, out var anchor)) return false;
+            if (!anchor.IsValid && middles.Count == 0) return true;   // nothing to place, and the user was told why
 
-            var center = anchor.IsValid ? anchor : middles[0];
-            int zone = Utm.Zone(center.X, center.Y);
-            string srs = "EPSG:" + Utm.Epsg(zone, center.Y), name = "UTM zone " + zone + (center.Y < 0 ? "S" : "N") + " (" + srs + ")";
-            double toMeters = 1;
-            Message = "UTM " + zone + (center.Y < 0 ? "S" : "N");
-
-            string text = null;
-            bool own = DA.GetData("SRS", ref text) && !string.IsNullOrWhiteSpace(text);
-            if (own)
-            {
-                // Set SRS text can end with a vertical datum, such as +NAVD88.  Everything here is on the ground, so only the first half counts
-                HeronSRS.Split(text, out string horizontal, out _);
-                using (var given = new OSGeo.OSR.SpatialReference(""))
-                {
-                    bool isRead = false;
-                    try { isRead = given.SetFromUserInput(horizontal) == 0; } catch (ApplicationException) { /* told below */ }
-                    if (!isRead) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "SRS is not a coordinate system that can be read.  Use a code such as EPSG:26910, or the WKT output of Set SRS."); return false; }
-                    if (given.IsProjected() == 1)
-                    {
-                        srs = horizontal;
-                        toMeters = given.GetLinearUnits();
-                        Message = SrsText.Label(given);
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, settings.About = "Coordinates are in meters, in " + Message + " from the SRS input." +
-                            (Math.Abs(toMeters - 1) > 1e-9 ? "  That system uses " + given.GetLinearUnitsName() + ", so its coordinates were multiplied by " + toMeters.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture) + ".  The boundary has to be in meters too." : ""));
-                    }
-                    else
-                    {
-                        own = false;
-                        AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "The SRS " + SrsText.Label(given) + " is not used, because it is in degrees and buildings need meters.  " + name + " was used instead.");
-                    }
-                }
-            }
-            if (!own) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, settings.About = "Coordinates are in meters, in " + name + ", the zone of the " + (anchor.IsValid ? "Earth Anchor Point." : files.Count > 1 ? "first file." : "file."));
-
-            var move = Transform.Scale(Point3d.Origin, toMeters);
-            if (anchor.IsValid)
-            {
-                var origin = ToPoints(new[] { anchor.X }, new[] { anchor.Y }, srs, Transform.Identity)[0];
-                if (!origin.IsValid) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Earth Anchor Point is outside the area that " + Message + " can be used for."); return false; }
-                move *= Transform.Translation(-origin.X, -origin.Y, 0);
-            }
-            settings.Place = (lon, lat) => ToPoints(lon, lat, srs, move);
-
-            // UTM stretches lengths by about 1% at 10 degrees from the middle of its zone, and more beyond that
-            if (!own && middles.Any(p => Math.Abs(Utm.FromMiddle(p.X, zone)) > 10))
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Some of the data is far away from " + name + ", so its size and shape are off there." + (anchor.IsValid ? "  Check the Earth Anchor Point: the longitude is X and the latitude is Y." : ""));
+            var location = LiteLocation.Read(this, DA, anchor, middles, files.Count > 1, "buildings need meters", true);
+            if (location == null) return false;
+            settings.About = location.About;
+            settings.Place = (lon, lat) => LiteLocation.ToPoints(lon, lat, location.Srs, location.Move);
             return true;
         }
 
