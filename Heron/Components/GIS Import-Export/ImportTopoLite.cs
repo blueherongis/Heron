@@ -321,7 +321,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.img;
+                return Properties.Resources.icon_import_topo_lite;
             }
         }
 

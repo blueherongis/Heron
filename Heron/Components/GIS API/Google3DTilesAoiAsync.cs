@@ -304,7 +304,7 @@ namespace Heron
             get { return GH_Exposure.secondary; }
         }
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_google_3d_tiles_aoi_async;
         public override Guid ComponentGuid => new Guid("28e62b2c-5d9a-4161-943a-2e8ea9386e54");
 
         protected override void RegisterInputParams(GH_InputParamManager p)

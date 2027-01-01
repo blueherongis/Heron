@@ -11,6 +11,8 @@ namespace Heron
     {
         public override Guid ComponentGuid => new Guid("CCA0BA27-EE85-4B38-BA67-C2909C4D4A7A"); // the released component's ID
         public override GH_Exposure Exposure => GH_Exposure.hidden;
+        // Keeps its old icon. Without this line it would take the new one from the component it's based on.
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
 
         protected override void RegisterOutputParams(GH_OutputParamManager p)
         {

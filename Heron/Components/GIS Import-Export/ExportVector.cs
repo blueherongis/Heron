@@ -958,7 +958,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.shp;
+                return Properties.Resources.icon_export_vector;
             }
         }
 

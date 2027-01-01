@@ -23,6 +23,9 @@ namespace Heron
                  "GIS REST")
         { }
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_get_wms_raster;
+
         public override Guid ComponentGuid => new Guid("3923fd9e-80c0-41cb-b670-82614d41cbbf");
 
         protected override void RegisterInputParams(GH_InputParamManager p)

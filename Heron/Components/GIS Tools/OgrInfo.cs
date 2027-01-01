@@ -196,7 +196,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.vector;
+                return Properties.Resources.icon_ogr_info;
             }
         }
 

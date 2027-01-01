@@ -26,7 +26,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("24cbf046-4eff-4c33-beec-3240241b2aa6");
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.vector;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_get_wfs_vector;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {

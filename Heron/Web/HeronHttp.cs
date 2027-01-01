@@ -192,46 +192,113 @@ namespace Heron
             }
         }
 
+        /// <summary>What a download can need besides its address.  All of it may be left out.</summary>
+        public sealed class Extras
+        {
+            /// <summary>Fields to send as a filled-in form (POST), written the way they are in an address: "name=value&amp;name=value".</summary>
+            public string Form;
+            /// <summary>Explains an error from its number, the answer and the time the server asks to wait.  May return null for the usual message.</summary>
+            public Func<int, string, TimeSpan?, string> Explain;
+            /// <summary>Address of a page that says how long to wait after "too many requests", for a server that doesn't say so in its answer.</summary>
+            public string StatusPage;
+            /// <summary>Reads the time to wait from that page.</summary>
+            public Func<string, TimeSpan?> ReadStatusPage;
+            /// <summary>
+            /// If set, a server that is busy and says how long to wait, at most a minute, is asked one more time after that.  Never more than
+            /// once.  This is called with the number of seconds when the wait starts, not on the UI thread.
+            /// </summary>
+            public Action<int> Waiting;
+        }
+
+        /// <summary>
+        /// The answer to a download request, or the error a server gave.  See <see cref="Extras.Waiting"/> for the second try.
+        /// </summary>
+        private static async Task<HttpResponseMessage> Ask(Uri url, Extras extras, CancellationToken cancel)
+        {
+            for (bool again = extras?.Waiting != null; ; again = false)
+            {
+                var response = await _httpNoLimit.SendAsync(Request(url, extras?.Form), HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false);
+                if (response.IsSuccessStatusCode) return response;
+                using (response)
+                {
+                    int status = (int)response.StatusCode;
+                    string body = await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false);
+
+                    // How long the server asks to wait: a number of seconds or a time
+                    var after = response.Headers.RetryAfter;
+                    TimeSpan? wait = after?.Delta ?? (after?.Date - DateTimeOffset.UtcNow);
+                    if (wait == null && status == 429 && extras?.StatusPage != null)
+                    {
+                        try
+                        {
+                            using (var limit = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                            {
+                                limit.CancelAfter(TimeSpan.FromSeconds(10));
+                                using (var page = await _httpNoLimit.SendAsync(Request(new Uri(extras.StatusPage), null), limit.Token).ConfigureAwait(false))
+                                    if (page.IsSuccessStatusCode) wait = extras.ReadStatusPage(await page.Content.ReadAsStringAsync(limit.Token).ConfigureAwait(false));
+                            }
+                        }
+                        catch (Exception e) when (!cancel.IsCancellationRequested && (e is HttpRequestException || e is OperationCanceledException || e is IOException)) { } // then without it
+                    }
+
+                    bool busy = status == 429 || status == 503 || status == 504;
+                    if (again && busy && wait != null && wait.Value <= TimeSpan.FromMinutes(1))
+                    {
+                        int seconds = Math.Max(1, (int)Math.Ceiling(wait.Value.TotalSeconds));
+                        extras.Waiting(seconds);
+                        await Task.Delay(TimeSpan.FromSeconds(seconds), cancel).ConfigureAwait(false);
+                        continue;
+                    }
+
+                    string text = extras?.Explain?.Invoke(status, body, wait);
+                    if (text != null) throw new WebServiceException(text, status);
+                    throw WebErrors.FromStatus(status, body, WebErrors.KeysIn(url.AbsoluteUri));
+                }
+            }
+        }
+
+        private static HttpRequestMessage Request(Uri url, string form)
+        {
+            var request = new HttpRequestMessage(form == null ? HttpMethod.Get : HttpMethod.Post, url);
+            request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
+            if (form != null) request.Content = new StringContent(form, System.Text.Encoding.UTF8, "application/x-www-form-urlencoded");
+            return request;
+        }
+
         /// <summary>
         /// Saves a web file to disk without making the caller wait, and without a time limit.
         /// The file only appears, or replaces an older one, once all of it has arrived and it passed the check.
         /// </summary>
         /// <param name="check">Returns what is wrong with the file, or null.</param>
         /// <param name="progress">Called a few times a second, not on the UI thread, with the bytes so far and the total if the server gave it.</param>
-        public static async Task DownloadFileAsync(Uri url, string filename, Action<long, long?> progress, CancellationToken cancel, Func<string, string> check = null)
+        public static async Task DownloadFileAsync(Uri url, string filename, Action<long, long?> progress, CancellationToken cancel, Func<string, string> check = null, Extras extras = null)
         {
             string partFile = filename + "." + Guid.NewGuid().ToString("N") + ".part";
             try
             {
-                using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                using (var response = await Ask(url, extras, cancel).ConfigureAwait(false))
                 {
-                    request.Headers.TryAddWithoutValidation("User-Agent", UserAgent);
-                    using (var response = await _httpNoLimit.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancel).ConfigureAwait(false))
+                    long? total = response.Content.Headers.ContentLength;
+                    using (var stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false))
+                    using (var file = File.Create(partFile))
+                    using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(cancel))
                     {
-                        if (!response.IsSuccessStatusCode)
-                            throw WebErrors.FromStatus((int)response.StatusCode, await response.Content.ReadAsStringAsync(cancel).ConfigureAwait(false), WebErrors.KeysIn(url.AbsoluteUri));
-                        long? total = response.Content.Headers.ContentLength;
-                        using (var stream = await response.Content.ReadAsStreamAsync(cancel).ConfigureAwait(false))
-                        using (var file = File.Create(partFile))
-                        using (var quiet = CancellationTokenSource.CreateLinkedTokenSource(cancel))
+                        var buffer = new byte[81920];
+                        long received = 0;
+                        var sinceReport = System.Diagnostics.Stopwatch.StartNew();
+                        while (true)
                         {
-                            var buffer = new byte[81920];
-                            long received = 0;
-                            var sinceReport = System.Diagnostics.Stopwatch.StartNew();
-                            while (true)
-                            {
-                                // There is no limit on the whole download, only on how long nothing at all arrives
-                                quiet.CancelAfter(TimeSpan.FromSeconds(QuietSeconds));
-                                int read = await stream.ReadAsync(buffer, 0, buffer.Length, quiet.Token).ConfigureAwait(false);
-                                if (read == 0) break;
-                                file.Write(buffer, 0, read);
-                                received += read;
-                                if (sinceReport.ElapsedMilliseconds < 250) continue;
-                                progress(received, total);
-                                sinceReport.Restart();
-                            }
+                            // There is no limit on the whole download, only on how long nothing at all arrives
+                            quiet.CancelAfter(TimeSpan.FromSeconds(QuietSeconds));
+                            int read = await stream.ReadAsync(buffer, 0, buffer.Length, quiet.Token).ConfigureAwait(false);
+                            if (read == 0) break;
+                            file.Write(buffer, 0, read);
+                            received += read;
+                            if (sinceReport.ElapsedMilliseconds < 250) continue;
                             progress(received, total);
+                            sinceReport.Restart();
                         }
+                        progress(received, total);
                     }
                 }
                 cancel.ThrowIfCancellationRequested();

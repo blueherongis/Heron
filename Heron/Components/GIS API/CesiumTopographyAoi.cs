@@ -40,7 +40,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("9002864d-1d52-48ba-bd1b-1e3997cc506f");
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.img;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_cesium_topography_aoi;
 
         // Input positions, moved by the POI version, which has more inputs.
         protected virtual int InBoundary => 0;

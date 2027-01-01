@@ -26,7 +26,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("9D4E2A61-7B3C-4F85-A0E9-6C1B58F2D374");
         public override GH_Exposure Exposure => GH_Exposure.quinary;
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.img;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_aws_topography;
 
         protected override TopoService Service => _service;
 

@@ -209,7 +209,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.eap;
+                return Properties.Resources.icon_set_earthanchorpoint;
             }
         }
 

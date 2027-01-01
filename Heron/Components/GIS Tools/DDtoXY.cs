@@ -85,7 +85,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.ddtoxy;
+                return Properties.Resources.icon_decimal_degrees_to_xy;
             }
         }
 

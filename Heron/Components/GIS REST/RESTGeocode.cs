@@ -146,7 +146,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.geocode;
+                return Properties.Resources.icon_esri_rest_service_geocode;
             }
         }
 

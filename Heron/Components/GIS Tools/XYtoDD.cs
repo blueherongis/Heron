@@ -63,7 +63,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.xytodd;
+                return Properties.Resources.icon_xy_to_decimal_degrees;
             }
         }
 

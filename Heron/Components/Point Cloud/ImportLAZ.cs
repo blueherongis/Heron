@@ -18,6 +18,9 @@ namespace Heron
 
         protected override bool PlaceWithEap => true;
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_import_laz;
+
         public override Guid ComponentGuid => new Guid("21E85880-A07F-4EA9-A6D2-CF974E45D8CC");
     }
 }

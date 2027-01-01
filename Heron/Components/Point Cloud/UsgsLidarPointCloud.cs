@@ -34,7 +34,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("9711c734-c01e-42a1-8f85-40363aa4b715");
         public override GH_Exposure Exposure => GH_Exposure.primary;
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_import_3dep_point_cloud;
 
         protected override void AppendAdditionalComponentMenuItems(System.Windows.Forms.ToolStripDropDown menu)
         {

@@ -29,7 +29,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("5b0c4a8e-3f7d-4d2e-9c61-8a4e2f0b7d13");
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_cesium_point_cloud;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {

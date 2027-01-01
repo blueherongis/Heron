@@ -348,7 +348,7 @@ namespace Heron
         /// </summary>
         private static string MeshKey(Mesh m) => m.Vertices.Count + "v" + m.Faces.Count + "f" + m.DataCRC(0).ToString("x");
 
-        protected override System.Drawing.Bitmap Icon => null;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_decimate_topography;
 
         public override Guid ComponentGuid => new Guid("C4E8A2D1-6F3B-4B97-8E15-3A9D7C0B52E6");
     }

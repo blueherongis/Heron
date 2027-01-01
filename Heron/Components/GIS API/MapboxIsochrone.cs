@@ -513,7 +513,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.vector;
+                return Properties.Resources.icon_mapbox_isochrone;
             }
         }
 

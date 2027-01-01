@@ -64,7 +64,7 @@ namespace Heron
                 "draped on its own.  False moves or drapes every object on its own.", GH_ParamAccess.item, true);
             pManager.AddBooleanParameter("Sub-Branches", "subBranches", "Turn this on for buildings from Import OSM.  True keeps a branch and " +
                 "its sub-branches together as one group.  Import OSM puts the parts of a building, such as the upper floors of a tower, on " +
-                "sub-branches like {1;7;0} and {1;7;1}, and without this every part drops to the ground.  False (the default) treats every " +
+                "sub-branches like {0;0;6;7;0} and {0;0;6;7;1}, and without this every part drops to the ground.  False (the default) treats every " +
                 "branch as its own group.  It has no effect when Group is False.", GH_ParamAccess.item, false);
             pManager.AddBooleanParameter("Detailed", "detailed", "True (the default) makes draped shapes follow the terrain everywhere.  Curves get a point " +
                 "at every edge of the topography mesh they cross.  Flat regions, such as parks, and open meshes, such as roads, are cut from " +
@@ -212,11 +212,10 @@ namespace Heron
             if (!subBranches) return branches.Select(b => b.ToList());
 
             ///A path is a list of numbers, and a sub-branch has the numbers of its branch plus one or more of its own.  To find the
-            ///branch a path belongs to, we need to know how many numbers to keep.  Import OSM puts ways under {1;...}, relations
-            ///under {2;...} and loose building parts under {3;...}, so look at each first number separately: the shortest path that
-            ///starts with it shows how long a building's own path is.  For example, {1;5}, {1;6}, {1;7;0} and {1;7;1} are three
-            ///groups: {1;5}, {1;6} and {1;7}.  This also works if branch {1;7} itself was filtered out on the way here, as long as one
-            ///other branch of that length, such as {1;5}, is left.
+            ///branch a path belongs to, we need to know how many numbers to keep.  Look at each first number separately: the shortest
+            ///path that starts with it shows how long a building's own path is.  For example, {0;0;6;5}, {0;0;6;7;0} and {0;0;6;7;1} are
+            ///two groups: {0;0;6;5} and {0;0;6;7}.  This also works if branch {0;0;6;7} itself was filtered out on the way here, as long
+            ///as one other branch of that length, such as {0;0;6;5}, is left.
             Dictionary<int, int> shortest = new Dictionary<int, int>(), longest = new Dictionary<int, int>();
             foreach (GH_Path path in paths)
             {
@@ -225,12 +224,16 @@ namespace Heron
                 if (!longest.TryGetValue(path[0], out int max) || path.Length > max) longest[path[0]] = path.Length;
             }
 
-            ///If only {1;7;0}, {1;7;1} and {1;9;0} are left, the shortest path is a part and not a building, and every part would
-            ///drop to the ground.  Import OSM always gives a building two numbers and a part three, and only numbers buildings with
-            ///parts under 1 and 2, so use the first two numbers there.  Don't do this for other paths: {0;1;5} and {0;1;6} may well
-            ///be two buildings, and grouping them would be wrong.
-            HashSet<int> partsOnly = new HashSet<int>(shortest.Keys.Where(k => (k == 1 || k == 2) && shortest[k] == 3 && longest[k] == 3));
-            foreach (int first in partsOnly) shortest[first] = 2;
+            ///If only the parts of buildings are left, the shortest path is a part and not a building, and every part would drop to the
+            ///ground.  PartsOnly recognizes the numbers of Import OSM.  Then the last number is the part, and the rest is the building.
+            HashSet<int> partsOnly = new HashSet<int>(), unsure = new HashSet<int>();
+            foreach (int first in shortest.Keys.Where(k => shortest[k] == longest[k]))
+            {
+                bool? parts = PartsOnly(first, shortest[first], paths, branches, shortest.Values.Contains(shortest[first] - 1));
+                if (parts == true) partsOnly.Add(first);
+                else if (parts == null) unsure.Add(first);
+            }
+            foreach (int first in partsOnly) shortest[first]--;
 
             ///Use the path's text as the key, because a dictionary sees two GH_Paths with the same numbers as different
             Dictionary<string, List<Item>> groups = new Dictionary<string, List<Item>>();
@@ -242,13 +245,60 @@ namespace Heron
                 group.AddRange(branches[b]);
             }
 
-            ///Tell the user when we had to assume something, or found nothing to keep together
+            ///Tell the user when we had to assume something, could not decide, or found nothing to keep together
+            ///The remark names a branch from the tree itself: the first part, and the building it belongs to
+            string First(HashSet<int> firsts, int leaveOut)
+            {
+                GH_Path path = paths.First(p => p.Length > 0 && firsts.Contains(p[0]));
+                return "{" + string.Join(";", path.Indices.Take(path.Length - leaveOut)) + "}";
+            }
             if (partsOnly.Count > 0)
-                remark = "Sub-Branches: the buildings' own branches, such as {1;7}, are missing.  Sub-branches were grouped by their first " +
-                    "two numbers, as Import OSM numbers them, so {1;7;0} and {1;7;1} moved together.";
-            else if (paths.Count > 1 && groups.Count == paths.Count)
-                remark = "Sub-Branches is on, but no branch here has sub-branches, so each branch was moved on its own.";
+                remark = "Sub-Branches: the buildings' own branches, such as " + First(partsOnly, 1) + ", are missing.  The branches were taken for parts from Import OSM, " +
+                    "so " + First(partsOnly, 0) + " moved together with all other sub-branches of " + First(partsOnly, 1) + ".";
+            else if (unsure.Count > 0)
+                remark = "Sub-Branches: each branch was moved on its own, because the branches could be whole buildings or the parts of one building.  " +
+                    "If they are parts, also connect the building's own branch, " + First(unsure, 1) + ".";
+            ///Without any sub-branches there is nothing to say: Import OSM only makes them for buildings with parts, and many places have none
             return groups.Values;
+        }
+
+        /// <summary>
+        /// Looks at the branches with one first number, which are all equally long, and decides if they are the parts of buildings from Import
+        /// OSM.  Gives null if they could be parts, but could be whole buildings just as well.
+        /// </summary>
+        /// <param name="length">How many numbers the paths have.</param>
+        /// <param name="shorterElsewhere">True if other branches in the tree have paths that are one number shorter.</param>
+        private static bool? PartsOnly(int first, int length, IList<GH_Path> paths, List<Item[]> branches, bool shorterElsewhere)
+        {
+            ///Import OSM up to Heron 0.6.1 gave a building two numbers, {1;7} or {2;7}, and a part three.  Don't do this for other paths of
+            ///three numbers: {0;1;5} and {0;1;6} may well be two buildings, and grouping them would be wrong.
+            if (length == 3) return first == 1 || first == 2;
+
+            ///Now a building has {input path;file;primary feature;feature} and a part one number more.  The input path has at least one number, so a
+            ///part has at least five.
+            if (length < 5) return false;
+
+            ///Two kinds of trees can have the same length:
+            ///  parts:             {...;file;6;building;part}
+            ///  whole buildings:   {...;...;file;6;building}, with an input path that is one number longer
+            ///Buildings are always primary feature 6.  So in a tree of parts, the third number from the end is 6 everywhere.  In a tree of whole
+            ///buildings, the second number from the end is 6 for every solid object.  If both are true, they could be the parts of
+            ///building 6, or whole buildings from file 6, and we can't tell.
+            const int building = Heron.Osm.OsmPrimaryFeatures.Building;
+            bool wholeIsPossible = true, anySolid = false;
+            for (int b = 0; b < paths.Count; b++)
+            {
+                GH_Path path = paths[b];
+                if (path.Length == 0 || path[0] != first) continue;
+                if (path[length - 3] != building) return false;
+                if (!branches[b].Any(i => i.Footprint != null && !i.IsFlat && !i.IsBlock)) continue;
+                anySolid = true;
+                if (path[length - 2] != building) wholeIsPossible = false;
+            }
+            if (!anySolid) return false;
+            ///A shorter path elsewhere settles it: input paths normally all have the same length, so that one is a building
+            if (!wholeIsPossible || shorterElsewhere) return true;
+            return null;
         }
 
         /// <summary>
@@ -378,7 +428,7 @@ namespace Heron
                     "trimmed at its edge." + (split == 0 ? "" : "  " + split + " of them became several curves, so items after them on the same branch have moved down."));
         }
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_multi_move_to_topo;
 
         public override Guid ComponentGuid => new Guid("51fbafe6-7e75-42c7-8d59-b578f9fbd6d5");
     }

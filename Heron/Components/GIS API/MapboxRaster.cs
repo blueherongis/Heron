@@ -24,6 +24,9 @@ namespace Heron
                  "rectangle.  Downloads run in the background.  Requires a Mapbox token.")
         { }
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_mapbox_raster;
+
         public override Guid ComponentGuid => new Guid("6B2E9D47-0C3A-4F18-8E5B-A71D24C9F360");
         public override GH_Exposure Exposure => GH_Exposure.quarternary;
         protected override string CacheService => "MapboxRaster";

@@ -26,6 +26,9 @@ namespace Heron
                  "address with {z}, {x} and {y}.  Outputs the image file, its frame and a textured rectangle.  Downloads run in the background.")
         { }
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_slippy_raster;
+
         public override Guid ComponentGuid => new Guid("0a81b837-53bf-41e6-b51b-6d3d96f20436");
         protected override string CacheService => "SlippyRaster";
         protected override bool UsesCredential => false;

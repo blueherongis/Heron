@@ -160,6 +160,8 @@
 	<ItemGroup Condition="'$(PlatformFolder)' != ''">
 		<None Update="LAStools\$(PlatformFolder)\*" Link="LAStools\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
 		<None Update="LAStools\COPYING.txt;LAStools\LICENSE.txt;LAStools\README.md" CopyToOutputDirectory="PreserveNewest" />
+		<!-- The license of the straight skeleton code has to come along with Heron -->
+		<None Update="StraightSkeletons\Briganti\LICENSE.txt" Link="Licenses\StraightSkeleton.txt" CopyToOutputDirectory="PreserveNewest" />
 	</ItemGroup>
 
 	<!-- Components to specify build action different from default Compile Include-->
@@ -225,6 +227,12 @@
 	</ItemGroup>
 	<ItemGroup>
 		<None Include="Resources\shp.png" />
+	</ItemGroup>
+	<ItemGroup>
+		<None Include="Resources\skeleton.png" />
+	</ItemGroup>
+	<ItemGroup>
+		<None Include="Resources\colorpreview.png" />
 	</ItemGroup>
 	<ItemGroup>
 		<None Include="Resources\vector.png" />

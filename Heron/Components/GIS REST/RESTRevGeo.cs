@@ -205,7 +205,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.revgeocode;
+                return Properties.Resources.icon_esri_rest_service_reverse_geocode;
             }
         }
 

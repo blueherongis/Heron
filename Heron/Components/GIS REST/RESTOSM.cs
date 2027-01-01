@@ -1,17 +1,21 @@
 ﻿using Grasshopper.GUI;
 using Grasshopper.Kernel;
-using Grasshopper.Kernel.Data;
+using Grasshopper.Kernel.Special;
 using Grasshopper.Kernel.Types;
 using Newtonsoft.Json.Linq;
 using Rhino.Geometry;
+using Heron.Osm;
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
 using System.Windows.Forms;
 
 namespace Heron
 {
-    public class RESTOSM : HeronComponent
+    public class RESTOSM : HeronComponent, IUsesHeronSrs
     {
         /// <summary>
         /// Initializes a new instance of the MyComponent1 class.
@@ -32,11 +36,12 @@ namespace Heron
         {
             pManager.AddCurveParameter("Boundary", "boundary", "Boundary curve(s) for data", GH_ParamAccess.item);
             pManager.AddTextParameter("Folder Path", "folderPath", "Parent folder for the files.  They go in its RESTOSM subfolder.  Default: HeronCache in the system temp folder.", GH_ParamAccess.item, HeronCache.Root);
+            UseService(null); ///the first in the list
             pManager.AddTextParameter("Prefix", "prefix", "Prefix for OSM vector file name", GH_ParamAccess.item, OSMSource);
-            pManager.AddTextParameter("Search Term", "searchTerm", "A basic search term to filter the response from the web service. For more advanced queries, use the overpassQL input.", GH_ParamAccess.item);
+            pManager.AddTextParameter("Search Term", "searchTerm", "A field (tag) to search for, such as highway, or a field and a value, such as leisure=park.  The term building also brings the detailed parts of buildings.  For anything more, use the input Overpass Query Language API.", GH_ParamAccess.item);
             pManager.AddTextParameter("Overpass Query Language API", "overpassQL", "Query string for the Overpass API.  " +
-                "You can use '{bbox}' as a placeholder for '(bottom, left, top, right)' in the Overpass API query if a boundary polyline is provided.  " +
-                "See https://wiki.openstreetmap.org/wiki/Overpass_API/Language_Guide", GH_ParamAccess.item);
+                "Write ({{bbox}}) where the boundary goes, as on the overpass turbo website.  Queries copied from there work too.  " +
+                "The right-click menu has examples.  See https://wiki.openstreetmap.org/wiki/Overpass_API/Language_Guide", GH_ParamAccess.item);
             pManager.AddBooleanParameter("Run", "get", "Go ahead and download OSM vector files from the service", GH_ParamAccess.item, false);
 
             pManager[0].Optional = true;
@@ -44,7 +49,6 @@ namespace Heron
             pManager[3].Optional = true;
             pManager[4].Optional = true;
 
-            Message = OSMSource;
         }
 
         /// <summary>
@@ -52,7 +56,7 @@ namespace Heron
         /// </summary>
         protected override void RegisterOutputParams(GH_Component.GH_OutputParamManager pManager)
         {
-            pManager.AddTextParameter("OSM File", "osmFile", "File location of downloaded OSM vector file. To be used as input for the ImportOSM component.", GH_ParamAccess.item);
+            pManager.AddTextParameter("OSM File", "osmFile", "Path of the downloaded OpenStreetMap file.  Connect it to the OSM Data Location input of Import OSM.", GH_ParamAccess.item);
             pManager.AddTextParameter("OSM Query", "osmQuery", "Full text of REST query.", GH_ParamAccess.item);
         }
 
@@ -80,10 +84,6 @@ namespace Heron
 
             string searchTerm = string.Empty;
             DA.GetData<string>(3, ref searchTerm);
-            if (!String.IsNullOrEmpty(searchTerm))
-            {
-                searchTerm = System.Net.WebUtility.UrlEncode("[" + searchTerm + "]");
-            }
 
             string overpassQL = string.Empty;
             DA.GetData<string>(4, ref overpassQL);
@@ -91,19 +91,8 @@ namespace Heron
             bool run = false;
             DA.GetData<bool>("Run", ref run);
 
-            string URL = osmURL;
-
-            GH_Structure<GH_String> osmList = new GH_Structure<GH_String>();
-            GH_Structure<GH_String> osmQuery = new GH_Structure<GH_String>();
-
-            string oQ = string.Empty;
-
-            string left = string.Empty;
-            string bottom = string.Empty;
-            string right = string.Empty;
-            string top = string.Empty;
-
-            ///Construct query with bounding box
+            ///The area to search, in degrees
+            GeoBox? box = null;
             if (boundary != null)
             {
                 /// Check boundary to make sure it's valid
@@ -112,91 +101,137 @@ namespace Heron
                     AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Boundary is not valid.");
                     return;
                 }
-
-                //offset boundary to ensure data from opentopography fully contains query boundary
-                //double offsetD = 200 * Rhino.RhinoMath.UnitScale(UnitSystem.Meters, Rhino.RhinoDoc.ActiveDoc.ModelUnitSystem);
-                //Curve offsetB = boundary.Offset(Plane.WorldXY, offsetD, 1, CurveOffsetCornerStyle.Sharp)[0];
-                //offsetB = boundary;
-
-
-                ///GDAL setup
-                if (!Heron.GdalConfiguration.Configure(this)) return;
-
-                ///Set transform from input spatial reference to Heron spatial reference
-                OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
-                heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
-                OSGeo.OSR.SpatialReference osmSRS = new OSGeo.OSR.SpatialReference("");
-                osmSRS.SetFromUserInput("WGS84");
-                AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
-
-                if (ModelLocation.IsMissing(this)) return;
-                ///Apply EAP to HeronSRS
-                Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
-
-                ///Set transforms between source and HeronSRS
-                OSGeo.OSR.CoordinateTransformation revTransform = new OSGeo.OSR.CoordinateTransformation(heronSRS, osmSRS);
-
-                ///Get OSM frame for given boundary
-                Point3d max = new Point3d();
-                Point3d maxM = boundary.GetBoundingBox(true).Max;
-                maxM.Transform(heronToUserSRSTransform);
-                max = Heron.Convert.OSRTransformPoint3dToPoint3d(maxM, revTransform);
-
-                Point3d min = new Point3d();
-                Point3d minM = boundary.GetBoundingBox(true).Min;
-                minM.Transform(heronToUserSRSTransform);
-                min = Heron.Convert.OSRTransformPoint3dToPoint3d(minM, revTransform);
-
-                left = min.X.ToString();
-                bottom = min.Y.ToString();
-                right = max.X.ToString();
-                top = max.Y.ToString();
-
-                ///Override search with Query Language
-                if (!String.IsNullOrEmpty(overpassQL))
-                {
-                    string bbox = "(" + bottom + "," + left + "," + top + "," + right + ")";
-                    overpassQL = overpassQL.Replace("{bbox}", bbox);
-                    oQ = osmURL.Split('=')[0] + "=" + overpassQL;
-                    osmQuery.Append(new GH_String(oQ));
-                    DA.SetDataTree(1, osmQuery);
-                }
-
-                else
-                {
-                    oQ = Convert.GetOSMURL(timeout, searchTerm, left, bottom, right, top, osmURL);
-                    osmQuery.Append(new GH_String(oQ));
-                    DA.SetDataTree(1, osmQuery);
-                }
+                box = SearchBox(boundary);
+                if (box == null) return;
             }
 
-            ///Construct query with Overpass QL 
-            ///https://wiki.openstreetmap.org/wiki/Overpass_API/Language_Guide
-            else if (!String.IsNullOrEmpty(overpassQL) && boundary == null)
+            ///What to send
+            if (String.IsNullOrWhiteSpace(overpassQL))
             {
-                oQ = osmURL.Split('=')[0] + "=" + overpassQL;
-                osmQuery.Append(new GH_String(oQ));
-                DA.SetDataTree(1, osmQuery);
+                if (box == null)
+                {
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "Connect a Boundary, or a query that says where to look.");
+                    return;
+                }
+                overpassQL = SearchQuery(searchTerm);
+                if (IsBuilding(searchTerm))
+                    AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "The search for building also asks for the detailed parts of buildings, building:part.");
             }
-
+            OverpassQuery ready = OverpassQuery.Prepare(overpassQL, box);
+            foreach (string remark in ready.Remarks) AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, remark);
+            foreach (string warning in ready.Warnings) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, warning);
+            if (ready.Problem != null)
+            {
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, ready.Problem);
+                return;
+            }
+            ///The query goes out as a filled-in form, because a web address can't have characters such as & or + in it as they are.
+            ///The output has it as an address all the same, to look at or to open in a browser.
+            string form = "data=" + Uri.EscapeDataString(ready.Text);
+            string query = osmURL + "?data=" + ForAddress(ready.Text);
+            DA.SetData(1, query);
 
             string osmFile = Path.Combine(folderPath, prefix + ".osm");
+            if (!files.Add(osmFile))
+                AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, "More than one search writes to " + Path.GetFileName(osmFile) + ", so only one of them is kept.  Give each its own prefix.");
 
             if (run && !downloads.Done)
             {
                 Message = "Connecting with server...";
-                downloads.Start(oQ, osmFile, WebErrors.AnyDataProblem);
+                notes.TryRemove(osmFile, out _);
+                downloads.Start(osmURL, osmFile, file =>
+                {
+                    string problem = OverpassAnswer.Problem(file, out string note);
+                    if (problem == null && note != null) notes[osmFile] = note;
+                    return problem;
+                },
+                new HeronHttp.Extras
+                {
+                    Form = form,
+                    Explain = OverpassAnswer.Refused,
+                    StatusPage = osmURL.EndsWith("/interpreter") ? osmURL.Substring(0, osmURL.Length - "interpreter".Length) + "status" : null,
+                    ReadStatusPage = OverpassAnswer.WaitFromStatus,
+                    Waiting = seconds => downloads.Show(() =>
+                    {
+                        Message = "Server is busy, one more try in " + seconds + " s";
+                        Grasshopper.Instances.RedrawCanvas();
+                    })
+                });
                 AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "User-Agent: " + HeronHttp.UserAgent);
             }
 
             ///Populate outputs
             if (downloads.Done && downloads.IsSaved(osmFile))
             {
-                osmList.Append(new GH_String(osmFile));
+                DA.SetData(0, osmFile);
+                if (notes.TryGetValue(osmFile, out string found)) AddRuntimeMessage(GH_RuntimeMessageLevel.Warning, found);
             }
-            DA.SetDataTree(0, osmList);
         }
 
+        /// <summary>
+        /// The box in degrees that holds the whole boundary, or null if Heron can't place it (with a message).  Straight lines in the model are a
+        /// little bent in degrees, so this looks at points all along the edges and not only at two corners, which missed a strip at the sides.
+        /// </summary>
+        private GeoBox? SearchBox(Curve boundary)
+        {
+            ///GDAL setup
+            if (!Heron.GdalConfiguration.Configure(this)) return null;
+
+            ///Set transform from input spatial reference to Heron spatial reference
+            OSGeo.OSR.SpatialReference heronSRS = new OSGeo.OSR.SpatialReference("");
+            heronSRS.SetFromUserInput(HeronSRS.Instance.SRS);
+            OSGeo.OSR.SpatialReference osmSRS = new OSGeo.OSR.SpatialReference("");
+            osmSRS.SetFromUserInput("WGS84");
+            AddRuntimeMessage(GH_RuntimeMessageLevel.Remark, "Heron's Spatial Spatial Reference System (SRS): " + HeronSRS.Instance.SRS);
+
+            if (ModelLocation.IsMissing(this)) return null;
+            ///Apply EAP to HeronSRS
+            Transform heronToUserSRSTransform = Heron.Convert.GetHeronSRSToUserSRSTransform(heronSRS);
+
+            ///Set transforms between source and HeronSRS
+            OSGeo.OSR.CoordinateTransformation revTransform = new OSGeo.OSR.CoordinateTransformation(heronSRS, osmSRS);
+
+            BoundingBox model = boundary.GetBoundingBox(true);
+            BoundingBox degrees = BoundingBox.Empty;
+            const int Steps = 16;
+            for (int i = 0; i <= Steps; i++)
+            {
+                double x = model.Min.X + (model.Max.X - model.Min.X) * i / Steps, y = model.Min.Y + (model.Max.Y - model.Min.Y) * i / Steps;
+                foreach (Point3d place in new[] { new Point3d(x, model.Min.Y, model.Min.Z), new Point3d(x, model.Max.Y, model.Min.Z), new Point3d(model.Min.X, y, model.Min.Z), new Point3d(model.Max.X, y, model.Min.Z) })
+                {
+                    Point3d point = place;
+                    point.Transform(heronToUserSRSTransform);
+                    degrees.Union(Heron.Convert.OSRTransformPoint3dToPoint3d(point, revTransform));
+                }
+            }
+            return new GeoBox(degrees.Min.Y, degrees.Min.X, degrees.Max.Y, degrees.Max.X);
+        }
+
+        /// <summary>True for the key building alone, also in quotes.  A search with a value, such as building=church, stays exactly as it was typed.</summary>
+        private static bool IsBuilding(string searchTerm) => searchTerm != null && searchTerm.Trim().Trim('"', '\'').Trim() == "building";
+
+        /// <summary>
+        /// The query for a search without one of your own: every point, line and group in the boundary, or only those with the search term,
+        /// together with the points they are made of.
+        /// </summary>
+        private string SearchQuery(string searchTerm)
+        {
+            ///OpenStreetMap keeps the parts of a building, such as the upper floors of a tower, under a key of their own.  Whoever asks for buildings
+            ///wants them too.  The last search is for the groups that say which parts belong together.  This is the same as the example query for buildings.
+            if (IsBuilding(searchTerm))
+                return "[out:xml][timeout:" + timeout + "];(nwr[\"building\"]({{bbox}});nwr[\"building:part\"]({{bbox}}););(._;rel(bw)[\"type\"=\"building\"];);(._;>;);out;";
+            string filter = String.IsNullOrWhiteSpace(searchTerm) ? "" : "[" + searchTerm.Trim() + "]";
+            return "[out:xml][timeout:" + timeout + "][bbox:{{bbox}}];(node" + filter + ";way" + filter + ";relation" + filter + ";);(._;>;);out;";
+        }
+
+        /// <summary>The query as part of a web address that still is easy to read: only what would break the address is written as a code.</summary>
+        private static string ForAddress(string text) =>
+            text.Replace("%", "%25").Replace("&", "%26").Replace("+", "%2B").Replace("#", "%23").Replace("\r", "").Replace("\n", "%0A");
+
+        ///Notes about files that arrived whole but have nothing to draw.  Written while a download is checked, so not on the UI thread
+        private readonly ConcurrentDictionary<string, string> notes = new ConcurrentDictionary<string, string>();
+        ///The files of this solution, to notice two searches that write to the same one
+        private readonly HashSet<string> files = new HashSet<string>();
 
         private readonly BackgroundDownloads downloads;
         private string lastSize = String.Empty;
@@ -205,6 +240,7 @@ namespace Heron
         {
             base.BeforeSolveInstance();
             downloads.BeforeSolution();
+            files.Clear();
         }
 
         protected override void AfterSolveInstance()
@@ -241,16 +277,9 @@ namespace Heron
 
         protected override void AppendAdditionalComponentMenuItems(ToolStripDropDown menu)
         {
-            if (osmSourceList == "")
-            {
-                osmSourceList = Convert.GetEnpoints();
-            }
-
-            JObject osmJson = JObject.Parse(osmSourceList);
-
             ToolStripMenuItem root = new ToolStripMenuItem("Pick OSM vector service");
 
-            foreach (var service in osmJson["OSM Vector"])
+            foreach (var service in Services)
             {
                 string sName = service["service"].ToString();
 
@@ -272,8 +301,44 @@ namespace Heron
 
             menu.Items.Add(tOut);
 
+            ToolStripMenuItem examples = new ToolStripMenuItem("Example queries");
+            foreach (var (name, query) in OverpassExamples.All)
+            {
+                ToolStripMenuItem example = new ToolStripMenuItem(name);
+                example.ToolTipText = "Places a panel with this query and explains each line.  It is connected if the overpassQL input is still free.";
+                example.Click += (s, e) => PlaceExample(name, query);
+                examples.DropDownItems.Add(example);
+            }
+            menu.Items.Add(examples);
+
             base.AppendAdditionalComponentMenuItems(menu);
 
+        }
+
+        /// <summary>Puts a panel with a query to the left of the component, and connects it if nothing is connected yet.</summary>
+        private void PlaceExample(string name, string query)
+        {
+            GH_Document document = OnPingDocument();
+            if (document == null) return;
+            IGH_Param input = Params.Input[4];
+
+            var panel = new GH_Panel { NickName = name, UserText = query };
+            panel.CreateAttributes();
+            panel.Properties.Multiline = true; // the whole text is one query, not one for each line
+            float width = 420, height = 40 + 14 * query.Split('\n').Length;
+            panel.Attributes.Bounds = new RectangleF(0, 0, width, height);
+            panel.Attributes.Pivot = new PointF(Attributes.Bounds.Left - width - 60, input.Attributes.Bounds.Top - height / 2);
+
+            document.AddObject(panel, false);
+            var undo = document.UndoUtil.CreateAddObjectEvent("Example query", panel);
+            if (input.SourceCount == 0)
+            {
+                ///One undo for both the panel and its wire
+                foreach (var step in document.UndoUtil.CreateWireEvent("Example query", input).Actions) undo.AddAction(step);
+                input.AddSource(panel);
+            }
+            document.UndoServer.PushUndoRecord(undo);
+            ExpireSolution(true);
         }
 
         ///Menu interaction for a text field from Grasshopper.Kernel.Parameters.Param_Interval in Grasshopper.dll
@@ -332,12 +397,8 @@ namespace Heron
             if (IsServiceSelected(code))
                 return;
 
-            RecordUndoEvent("OSMSource");
-            RecordUndoEvent("OSMURL");
-
-            osmSource = code;
-            osmURL = JObject.Parse(osmSourceList)["OSM Vector"].SelectToken("[?(@.service == '" + osmSource + "')].url").ToString();
-            Message = osmSource;
+            RecordUndoEvent("OSM service");
+            UseService(code);
 
             ExpireSolution(true);
         }
@@ -348,37 +409,41 @@ namespace Heron
         ///////////////////////////
         //Sticky Parameters
 
-        private string osmSourceList = Convert.GetEnpoints();
-        private string osmSource = JObject.Parse(Convert.GetEnpoints())["OSM Vector"][0]["service"].ToString();
-        private string osmURL = JObject.Parse(Convert.GetEnpoints())["OSM Vector"][0]["url"].ToString();
+        ///The Overpass servers Heron offers, from HeronServiceEndpoints.json on GitHub, or from the copy inside Heron if that has none.
+        ///The first one is the default.
+        private static JArray Services
+        {
+            get
+            {
+                if (JObject.Parse(Convert.GetEnpoints())["OSM Overpass"] is JArray online && online.Count > 0) return online;
+                using (var copy = new StreamReader(new MemoryStream(Properties.Resources.HeronServiceEndpoints)))
+                    return (JArray)JObject.Parse(copy.ReadToEnd())["OSM Overpass"];
+            }
+        }
+
+        private string osmSource;
+        private string osmURL;
         private int timeout = 60; ///timeout in seconds
 
-        public string SlippySourceList
+        /// <summary>Uses a service from the list, or the first one if there is none with this name.  So the label always names the server that is really used.</summary>
+        private void UseService(string name)
         {
-            get { return osmSourceList; }
-            set
-            {
-                osmSourceList = value;
-            }
+            JArray services = Services;
+            JToken service = services.FirstOrDefault(s => (string)s["service"] == name) ?? services[0];
+            osmSource = service["service"].ToString();
+            osmURL = service["url"].ToString();
+            Message = osmSource;
         }
 
         public string OSMSource
         {
             get { return osmSource; }
-            set
-            {
-                osmSource = value;
-                Message = osmSource;
-            }
         }
 
         public string OSMURL
         {
             get { return osmURL; }
-            set
-            {
-                osmURL = value;
-            }
+            set { osmURL = value; }
         }
 
         public int Timeout
@@ -399,8 +464,10 @@ namespace Heron
 
         public override bool Read(GH_IO.Serialization.GH_IReader reader)
         {
-            OSMSource = reader.GetString("OSMService");
-            Timeout = reader.GetInt32("Timeout");
+            string saved = null;
+            if (reader.TryGetString("OSMService", ref saved)) UseService(saved);
+            int seconds = timeout;
+            if (reader.TryGetInt32("Timeout", ref seconds)) Timeout = seconds;
             return base.Read(reader);
         }
 
@@ -416,7 +483,7 @@ namespace Heron
             {
                 //You can add image files to your project resources and access them like this:
                 // return Resources.IconForThisComponent;
-                return Properties.Resources.vector;
+                return Properties.Resources.icon_get_rest_osm;
             }
         }
 
@@ -425,7 +492,7 @@ namespace Heron
         /// </summary>
         public override Guid ComponentGuid
         {
-            get { return new Guid("22BC9A87-C63C-4BCA-AE62-906BB98522C1"); }
+            get { return new Guid("D4A7F1C3-5E28-4B96-8F0D-63B1C92E7A45"); }
         }
     }
 }

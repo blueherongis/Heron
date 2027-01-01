@@ -181,7 +181,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.layer;
+                return Properties.Resources.icon_get_rest_service_layers;
             }
         }
 

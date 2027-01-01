@@ -18,6 +18,9 @@ namespace Heron
                  "Outputs the image file, its frame and a textured rectangle.  Downloads run in the background.  Requires a Cesium ion token.")
         { }
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_cesium_raster;
+
         // Same GUID as when this was "Cesium Imagery", so definitions made with it still open.
         public override Guid ComponentGuid => new Guid("de402977-dd97-4d7b-8441-6629f27b894f");
         public override GH_Exposure Exposure => GH_Exposure.tertiary;

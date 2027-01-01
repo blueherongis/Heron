@@ -29,6 +29,7 @@ namespace Heron.Topography
         private Kind _kind;
         private NurbsSurface _surface;
         private Mesh _mesh;
+        private Mesh _colored;           // the mesh to take vertex colors from, or null if it has none
 
         private Point3d[] _places;       // Fast: the points to move
         private bool _cornersOnly;       // Fast: move only the corners of a curve
@@ -103,8 +104,14 @@ namespace Heron.Topography
 
         private static DrapedShape OfMesh(Mesh mesh, bool detailed)
         {
-            if (detailed) return OfArea(FootprintFinder.AreaOfMesh(mesh));
-            DrapedShape shape = AtPlaces(new DrapedShape { _kind = Kind.Mesh, _mesh = mesh }, mesh.Vertices.ToPoint3dArray());
+            Mesh colored = mesh.Vertices.Count > 0 && mesh.VertexColors.Count == mesh.Vertices.Count ? mesh : null;
+            if (detailed)
+            {
+                DrapedShape cut = OfArea(FootprintFinder.AreaOfMesh(mesh));
+                cut._colored = colored;
+                return cut;
+            }
+            DrapedShape shape = AtPlaces(new DrapedShape { _kind = Kind.Mesh, _mesh = mesh, _colored = colored }, mesh.Vertices.ToPoint3dArray());
             ///Have the terrain ready under the whole mesh, in case it has to be cut
             Point3d[] around = mesh.GetBoundingBox(false).GetCorners();
             shape.Footprint.Regions.Add(new List<Line> { new Line(around[0], around[2]) });
@@ -174,6 +181,7 @@ namespace Heron.Topography
                 mesh.Vertices.AddVertices(_points);
                 mesh.Faces.AddFaces(_faces);
                 mesh.Normals.ComputeNormals();
+                CopyColors(mesh);
                 return new GH_Mesh(mesh);
             }
             if (_found != null && !_found.Any(f => f)) return null;
@@ -198,6 +206,28 @@ namespace Heron.Topography
                     moved.Normals.ComputeNormals();
                     return new GH_Mesh(moved);
             }
+        }
+
+        /// <summary>
+        /// Gives a mesh that was cut out of the terrain the vertex colors of the mesh it replaces.  Its corners are new ones, so with more than one color,
+        /// each corner gets the color of the old mesh at the same place seen from above.
+        /// </summary>
+        private void CopyColors(Mesh mesh)
+        {
+            if (_colored == null) return;
+            System.Drawing.Color first = _colored.VertexColors[0];
+            if (_colored.VertexColors.All(c => c.ToArgb() == first.ToArgb()))
+            {
+                mesh.VertexColors.CreateMonotoneMesh(first);
+                return;
+            }
+            Mesh flat = _colored.DuplicateMesh();
+            flat.Transform(Transform.PlanarProjection(Plane.WorldXY));
+            mesh.VertexColors.SetColors(mesh.Vertices.ToPoint3dArray().Select(p =>
+            {
+                MeshPoint at = flat.ClosestMeshPoint(new Point3d(p.X, p.Y, 0), 0.0);
+                return at == null ? first : flat.ColorAt(at);
+            }).ToArray());
         }
 
         /// <summary>

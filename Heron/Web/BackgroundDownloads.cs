@@ -49,9 +49,10 @@ namespace Heron
             Done = false;
         }
 
-        /// <param name="check">Returns what is wrong with the file, or null.  A file with a problem isn't kept.</param>
+        /// <param name="check">Returns what is wrong with the file, or null.  A file with a problem isn't kept.  Not called on the UI thread.</param>
+        /// <param name="extras">For a service that needs more than its address.</param>
         /// <summary>Starts a download.  The first one in a solution replaces any that are still running from an earlier solution.</summary>
-        public void Start(string url, string filename, Func<string, string> check = null)
+        public void Start(string url, string filename, Func<string, string> check = null, HeronHttp.Extras extras = null)
         {
             var uri = new Uri(url);
 
@@ -73,7 +74,7 @@ namespace Heron
                 string error = null;
                 try
                 {
-                    await HeronHttp.DownloadFileAsync(uri, filename, (received, total) => OnUiThread(cancel, () => _showProgress(received, total)), cancel, check);
+                    await HeronHttp.DownloadFileAsync(uri, filename, (received, total) => OnUiThread(cancel, () => _showProgress(received, total)), cancel, check, extras);
                 }
                 catch (Exception e)
                 {
@@ -82,6 +83,9 @@ namespace Heron
                 OnUiThread(cancel, () => Finished(filename, error));
             });
         }
+
+        /// <summary>Does something on the UI thread, for messages that come while a download runs.</summary>
+        public void Show(Action action) => OnUiThread(_cancel.Token, action);
 
         private void Finished(string filename, string error)
         {
