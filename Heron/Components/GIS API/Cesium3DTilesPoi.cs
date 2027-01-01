@@ -33,7 +33,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("dacf6b9e-148a-4041-99dc-7ea2f580510b");
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_cesium_3d_tiles_poi;
 
         // Inputs: 0 POIs, 1 Boundary, 2 LOD, 3 Max SSE, 4 K, 5 Asset ID, 6 Cache Folder, 7 Token, 8 Run
         protected override bool PoiMode => true;

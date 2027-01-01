@@ -473,7 +473,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.raster;
+                return Properties.Resources.icon_get_rest_raster;
             }
         }
 

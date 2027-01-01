@@ -110,7 +110,7 @@ namespace Heron
 
         public override GH_Exposure Exposure => GH_Exposure.tertiary;
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_las2las;
 
         public override Guid ComponentGuid => new Guid("F4F514A3-48C0-4527-9FCC-0C5108ED48B4");
     }

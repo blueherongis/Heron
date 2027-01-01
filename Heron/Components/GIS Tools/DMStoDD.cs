@@ -83,7 +83,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.ddtoxy;
+                return Properties.Resources.icon_dmstodd;
             }
         }
 

@@ -460,7 +460,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.img;
+                return Properties.Resources.icon_get_rest_topography;
             }
         }
 

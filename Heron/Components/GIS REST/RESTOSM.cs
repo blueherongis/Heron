@@ -483,7 +483,7 @@ namespace Heron
             {
                 //You can add image files to your project resources and access them like this:
                 // return Resources.IconForThisComponent;
-                return Properties.Resources.vector;
+                return Properties.Resources.icon_get_rest_osm;
             }
         }
 

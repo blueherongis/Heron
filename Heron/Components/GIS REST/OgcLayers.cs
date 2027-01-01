@@ -41,7 +41,7 @@ namespace Heron
         }
 
         public override Guid ComponentGuid => new Guid("cf855b58-bdfa-437b-be57-1b484a3b3213");
-        protected override Bitmap Icon => Properties.Resources.layer;
+        protected override Bitmap Icon => Properties.Resources.icon_get_ogc_service_layers;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {

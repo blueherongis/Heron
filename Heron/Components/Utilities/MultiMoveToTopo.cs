@@ -428,7 +428,7 @@ namespace Heron
                     "trimmed at its edge." + (split == 0 ? "" : "  " + split + " of them became several curves, so items after them on the same branch have moved down."));
         }
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_multi_move_to_topo;
 
         public override Guid ComponentGuid => new Guid("51fbafe6-7e75-42c7-8d59-b578f9fbd6d5");
     }

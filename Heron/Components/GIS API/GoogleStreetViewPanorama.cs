@@ -278,7 +278,7 @@ namespace Heron
 
         public override GH_Exposure Exposure => GH_Exposure.secondary;
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.raster;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_google_street_view_panorama;
 
         public override Guid ComponentGuid => new Guid("63FAF8E6-A728-4914-A30C-4144C8AF73CF");
     }

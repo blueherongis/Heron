@@ -23,6 +23,9 @@ namespace Heron
                  "Requires a Cesium ion token.")
         { }
 
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_cesium_topography_poi;
+
         public override Guid ComponentGuid => new Guid("b2417163-e217-4ca1-a069-12200d678904");
 
         // Inputs: 0 POIs, 1 Boundary, 2 LOD, 3 Max SSE, 4 K, 5 Asset ID, 6 Skirts, 7 Image, 8 Image Frame, 9 Cache Folder, 10 Token, 11 Run

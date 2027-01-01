@@ -381,7 +381,7 @@ namespace Heron.Components.GIS_Import_Export
             {
                 //You can add image files to your project resources and access them like this:
                 // return Resources.IconForThisComponent;
-                return Properties.Resources.shp;
+                return Properties.Resources.icon_export_laz;
             }
         }
 

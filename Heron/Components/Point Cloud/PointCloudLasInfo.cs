@@ -132,7 +132,7 @@ namespace Heron
 
         public override GH_Exposure Exposure => GH_Exposure.secondary;
 
-        protected override Bitmap Icon => Properties.Resources.vector;
+        protected override Bitmap Icon => Properties.Resources.icon_point_cloud_las_info;
 
         public override Guid ComponentGuid => new Guid("D1E57850-AC85-4992-BEBD-4AC6F23CB487");
     }

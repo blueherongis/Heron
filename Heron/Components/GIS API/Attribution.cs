@@ -30,7 +30,7 @@ namespace Heron
 
         public override Guid ComponentGuid => new Guid("4f0b5c3e-8a61-4d2f-9c7e-2b6d1e9a7f45");
         public override GH_Exposure Exposure => GH_Exposure.senary; // its own group, after the Cesium components
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.layer;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_attribution;
 
         protected override void RegisterInputParams(GH_InputParamManager p)
         {

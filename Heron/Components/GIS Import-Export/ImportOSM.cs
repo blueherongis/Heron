@@ -269,7 +269,7 @@ namespace Heron
             return points;
         }
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.shp;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_import_osm;
     }
 
     /// <summary>Import OSM: places the data with Set SRS and the EarthAnchorPoint, in the units of the Rhino file.</summary>
@@ -398,6 +398,9 @@ namespace Heron
             var b = file.Bounds ?? new[] { file.Lon.Min(), file.Lat.Min(), file.Lon.Max(), file.Lat.Max() };
             return new Point3d((b[0] + b[2]) / 2, (b[1] + b[3]) / 2, 0);
         }
+
+        // The icon on the Heron tab and on the canvas
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_import_osm_lite;
 
         public override Guid ComponentGuid => new Guid("C94D2E17-83AF-4F6B-B1D5-7A20E6F8439C");
     }

@@ -103,7 +103,7 @@ namespace Heron
         {
             get
             {
-                return Properties.Resources.raster;
+                return Properties.Resources.icon_gdal_info;
             }
         }
 

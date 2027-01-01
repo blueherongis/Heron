@@ -197,7 +197,7 @@ namespace Heron
             return made != null && made.Length == 1 ? made[0] : null;
         }
 
-        protected override System.Drawing.Bitmap Icon => Properties.Resources.skeleton;
+        protected override System.Drawing.Bitmap Icon => Properties.Resources.icon_straight_skeleton;
 
         public override Guid ComponentGuid => new Guid("3B0E8D52-7C41-4E6A-9F1B-D25A86C4E713");
     }
