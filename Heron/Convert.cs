@@ -198,14 +198,18 @@ namespace Heron
             Transform scale = Transform.Scale(new Point3d(0.0, 0.0, 0.0), (1 / (Rhino.RhinoMath.UnitScale(Rhino.RhinoDoc.ActiveDoc.ModelUnitSystem, Rhino.UnitSystem.Meters) / unitsToMeters)));
 
 
-            ///if SRS is geographic (ie WGS84) use Rhino's internal projection
-            ///this is still buggy as it doesn't work with other geographic systems like NAD27
-            if ((userSRS.IsProjected() == 0) && (userSRS.IsLocal() == 0))
+            ///if SRS is geographic (ie WGS84 or NAD27) use Rhino's internal projection, which takes degrees to the model and also turns
+            ///things if the north of the EAP was turned
+            if (!IsGrid(userSRS))
             {
-                userEapPlane.Transform(WGSToXYZTransform());
-                scale = WGSToXYZTransform();
+                ///The same place can have slightly different degrees in another system: about 90 m in San Francisco between NAD27 and WGS84.
+                ///Move by that difference first, so that the EAP lands on the EAP.  The difference is in degrees, like the coordinates it is
+                ///added to.  It used to be worked out in the model and then added to degrees, so that even a rounding leftover of a
+                ///millionth of a millimeter moved everything by about 10 cm.  With WGS84 the difference is zero.
+                Point3d eapDegrees = new Point3d(EarthAnchorPoint.EarthBasepointLongitude, EarthAnchorPoint.EarthBasepointLatitude, EarthAnchorPoint.EarthBasepointElevation);
+                return WGSToXYZTransform() * Transform.Translation(eapDegrees - userAnchorPointPT);
             }
-            
+
             Transform shift = Transform.ChangeBasis(eapPlane, userEapPlane);
 
             Transform shiftScale = Transform.Multiply(scale, shift);
