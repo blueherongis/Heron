@@ -23,7 +23,8 @@ namespace Heron
         public UsgsLidarPointCloud()
           : base("Import 3DEP Point Cloud", "Import3DEP",
                  "Download USGS 3D Elevation Program (3DEP) lidar within a boundary, as a point cloud with its classification, intensity " +
-                 "and (where the survey has it) color, placed with HeronSRS and the EarthAnchorPoint.  The newest survey over the boundary is used " +
+                 "and (where the survey has it) color, placed with HeronSRS and the EarthAnchorPoint.  " +
+                 "Use it for a detailed scan of the terrain, buildings and trees of a site.  The newest survey over the boundary is used " +
                  "unless you pick one.  Points appear as they load, coarse first.  Free, with no key; covers the United States.  " +
                  "USGS serves the points labelled as WGS84, but they are really in NAD83, the US datum, which is 1-2 m from WGS84.  " +
                  "To line them up with Google 3D Tiles, set Set SRS to a NAD83 system (such as EPSG:26910 in San Francisco).",

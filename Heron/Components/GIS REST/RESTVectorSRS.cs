@@ -31,7 +31,8 @@ namespace Heron
         private string _srsLabel = "";
 
         //Class Constructor
-        public RESTVectorSRS() : base("Get REST Vector", "RESTVector", "Get vector data from ArcGIS REST Services.  The download runs in the background: Field Names, Field Values and Feature Geometry stay empty until it is done, without a warning.  " +
+        public RESTVectorSRS() : base("Get REST Vector", "RESTVector", "Get vector data from ArcGIS REST Services.  " +
+            "Use it for building footprints, roads, parcels and other map data from an ArcGIS server.  The download runs in the background: Field Names, Field Values and Feature Geometry stay empty until it is done, without a warning.  " +
             "Info says when the features are in.", "GIS REST")
         {
             _downloads = new BackgroundJobs<RestResult>(this);

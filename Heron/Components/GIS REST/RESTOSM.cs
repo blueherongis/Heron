@@ -23,6 +23,7 @@ namespace Heron
         public RESTOSM()
           : base("Get REST OSM", "OSMRest",
               "Get an OSM vector file within a boundary from web services such as the Overpass API.  " +
+              "Use it for the buildings, roads, parks and water of a site model, then Import OSM to bring them in.  " +
                 "Use a search term to filter results and increase speed. ",
                "GIS REST")
         {

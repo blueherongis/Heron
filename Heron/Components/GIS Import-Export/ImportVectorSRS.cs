@@ -20,6 +20,7 @@ namespace Heron
     {
         //Class Constructor
         public ImportVectorSRS() : base("Import Vector", "IV", "Import vector GIS data clipped to a boundary, including SHP, GeoJSON, OSM, KML, MVT and GDB folders.  " +
+            "Use it for building footprints, roads, parcels and other map data from a city or GIS department.  " +
             "Use the SetSRS component to set the spatial reference system used by this component.  " +
             "If the Rhino file has no Earth Anchor Point, it is set to the center of the data, so that the data comes in around 0,0.  " +
             "If the file names its vertical datum, 3D heights are converted to the vertical datum set in Set SRS (EGM2008 by default).", "GIS Import | Export")

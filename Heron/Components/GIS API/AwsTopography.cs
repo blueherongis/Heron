@@ -18,7 +18,8 @@ namespace Heron
     {
         public AwsTopography()
           : base("AWS Topography", "AWSTopo", "Get mesh topography from the free Terrain Tiles on AWS (open data, no key needed) for each " +
-                 "boundary, downloaded in the background.  The data is USGS 3DEP in the US (10 m or better), SRTM in most of the world (about " +
+                 "boundary, downloaded in the background.  " +
+                 "Use it for the terrain of a site model.  The data is USGS 3DEP in the US (10 m or better), SRTM in most of the world (about " +
                  "30 m), and national data in some countries; Info lists the data each mesh was made from.  Heights are given in the vertical " +
                  "datum set in Set SRS, converted from each tile's own: NAVD88 for USGS 3DEP, the ellipsoid for ArcticDEM in the far north, " +
                  "EGM96 elsewhere.")
