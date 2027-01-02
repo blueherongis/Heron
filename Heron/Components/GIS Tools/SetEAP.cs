@@ -11,7 +11,8 @@ namespace Heron
     public class SetEAP : HeronComponent
     {
         // Class Constructor
-        public SetEAP() : base("Set EarthAnchorPoint", "SetEAP", "Set the Rhino EarthAnchorPoint using either an address or Lat/Lon coordinates", "GIS Tools")
+        public SetEAP() : base("Set EarthAnchorPoint", "SetEAP", "Set the Rhino EarthAnchorPoint using either an address or Lat/Lon coordinates.  " +
+            "The first step for a site model: it sets the location that Rhino's origin stands for.", "GIS Tools")
         {
 
         }

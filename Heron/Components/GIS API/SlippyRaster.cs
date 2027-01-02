@@ -22,7 +22,8 @@ namespace Heron
         public SlippyRaster()
           : base("Slippy Raster", "SlippyRaster",
                  "Download web map tiles for each boundary from a tile service, such as Esri World Imagery, USGS Topo or OpenStreetMap, " +
-                 "as one image warped to the Heron SRS and cut to the boundary.  Pick a service from the component menu, or give any tile " +
+                 "as one image warped to the Heron SRS and cut to the boundary.  " +
+                 "Use it for a satellite or aerial image, or a street map, of a site.  Pick a service from the component menu, or give any tile " +
                  "address with {z}, {x} and {y}.  Outputs the image file, its frame and a textured rectangle.  Downloads run in the background.")
         { }
 

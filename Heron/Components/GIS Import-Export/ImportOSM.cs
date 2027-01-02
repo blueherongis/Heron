@@ -282,7 +282,8 @@ namespace Heron
     {
         public ImportOSM()
           : base("Import OSM", "ImportOSM",
-              "Import an OpenStreetMap file (.osm): points, lines, regions and buildings.  Use Set EAP and Set SRS to place it in the model.")
+              "Import an OpenStreetMap file (.osm): points, lines, regions and buildings.  " +
+              "Use it for the buildings, roads, parks, water and trees of a site model.  Use Set EAP and Set SRS to place it in the model.")
         {
         }
 
