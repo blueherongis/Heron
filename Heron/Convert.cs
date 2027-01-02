@@ -50,9 +50,28 @@ namespace Heron
             return point;
         }
 
+        /// <summary>
+        /// From the model to longitude (X), latitude (Y) and height in meters (Z), in WGS84.  Rhino only gives how many degrees a meter along
+        /// X and Y is, which also holds the north of the EAP if it was turned.  The units, the base point and the elevation are added here:
+        /// Rhino 9.2 ignores the units of the file, and both Rhino 8 and 9 put the elevation in the wrong place of the transform, so that
+        /// everything landed thousands of kilometers away with an elevation other than 0.
+        /// </summary>
         public static Transform XYZToWGSTransform()
         {
-            return EarthAnchorPoint.GetModelToEarthTransform(ActiveDoc.ModelUnitSystem);
+            EarthAnchorPoint eap = EarthAnchorPoint;
+            Transform degreesPerMeter = eap.GetModelToEarthTransform(Rhino.UnitSystem.Meters);
+            double toMeters = Rhino.RhinoMath.UnitScale(ActiveDoc.ModelUnitSystem, Rhino.UnitSystem.Meters);
+
+            Transform turnAndScale = Transform.Identity;
+            turnAndScale.M00 = degreesPerMeter.M00 * toMeters;
+            turnAndScale.M01 = degreesPerMeter.M01 * toMeters;
+            turnAndScale.M10 = degreesPerMeter.M10 * toMeters;
+            turnAndScale.M11 = degreesPerMeter.M11 * toMeters;
+            turnAndScale.M22 = toMeters;
+
+            ///The base point goes to 0,0 first, and ends up at the longitude, latitude and elevation of the EAP
+            Vector3d place = new Vector3d(eap.EarthBasepointLongitude, eap.EarthBasepointLatitude, eap.EarthBasepointElevation);
+            return Transform.Translation(place) * turnAndScale * Transform.Translation(Point3d.Origin - eap.ModelBasePoint);
         }
 
         public static Point3d WGSToXYZ(Point3d wgs)
@@ -170,8 +189,6 @@ namespace Heron
             Heron.GdalConfiguration.Configure();
 
             ///transform rhino EAP from rhinoSRS to userSRS
-            Plane eapPlane = EarthAnchorPoint.GetEarthAnchorPlane(out Vector3d eapNorth);
-
             OSGeo.OSR.SpatialReference rhinoSRS = new OSGeo.OSR.SpatialReference("");
             rhinoSRS.SetWellKnownGeogCS("WGS84");
 
@@ -191,10 +208,7 @@ namespace Heron
 
 
             Point3d userAnchorPointPT = Heron.Convert.OgrPointToPoint3d(userAnchorPointDD, t);
-            ///Set Heron EAP plane to have same north as Rhino EAP in case the user had switched it from World Y
-            Plane userEapPlane = new Plane(userAnchorPointPT, eapPlane.XAxis, eapPlane.YAxis);
-
-            ///shift (move and rotate) from userSRS EAP to 0,0 based on SRS north direction
+            ///From the units of userSRS to the units of the model
             Transform scale = Transform.Scale(new Point3d(0.0, 0.0, 0.0), (1 / (Rhino.RhinoMath.UnitScale(Rhino.RhinoDoc.ActiveDoc.ModelUnitSystem, Rhino.UnitSystem.Meters) / unitsToMeters)));
 
 
@@ -210,11 +224,11 @@ namespace Heron
                 return WGSToXYZTransform() * Transform.Translation(eapDegrees - userAnchorPointPT);
             }
 
-            Transform shift = Transform.ChangeBasis(eapPlane, userEapPlane);
-
-            Transform shiftScale = Transform.Multiply(scale, shift);
-
-            return shiftScale;
+            ///On a map grid, grid north is always along World Y.  The EAP goes to 0,0, then everything is scaled to the units of the model, and
+            ///only then moved to the base point of the EAP, which already is in those units.  The base point used to be scaled too.
+            ///The elevation of the EAP is always in meters, and heights are in the units of the map, such as feet, until they are scaled.
+            userAnchorPointPT.Z = EarthAnchorPoint.EarthBasepointElevation / unitsToMeters;
+            return Transform.Translation(EarthAnchorPoint.ModelBasePoint - Point3d.Origin) * scale * Transform.Translation(Point3d.Origin - userAnchorPointPT);
         }
 
         public static Transform GetHeronSRSToUserSRSTransform(OSGeo.OSR.SpatialReference userSRS)
