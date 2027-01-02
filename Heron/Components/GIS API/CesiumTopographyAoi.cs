@@ -171,7 +171,7 @@ namespace Heron
             var eap = doc.EarthAnchorPoint;
             string key = string.Join("|", assetId, level, skirts, folder, token.GetHashCode(),
                 F(req.West), F(req.South), F(req.East), F(req.North), F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude),
-                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.Text,
+                F(eap.EarthBasepointElevation), eap.ModelBasePoint, eap.ModelNorth, doc.ModelUnitSystem, HeronSRS.Instance.Text,
                 req.Pois == null ? "" : string.Join(";", req.Pois.Select(p => F(p.Lon) + "," + F(p.Lat) + "," + F(p.H))), F(req.MaxSse), F(req.K),
                 string.Join(";", trim.ToPolyline().Select(p => F(p.X) + "," + F(p.Y)))); // the boundary's shape, for trimming
 

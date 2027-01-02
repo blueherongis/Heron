@@ -8,6 +8,9 @@
 // Rhino's own way (Convert.XYZToWGS and WGSToXYZ) always follows true north instead. That is right when Set SRS is latitude and
 // longitude, such as WGS84, and is still used here then. With a map grid it would be off by more and more away from the
 // EarthAnchorPoint: about 35 m for each km at the edge of a UTM zone.
+//
+// The north of the EarthAnchorPoint can also be turned away from World Y. Then grid north, or true north with latitude and
+// longitude, is along that direction instead.
 
 using System;
 using Rhino.Geometry;
@@ -24,6 +27,9 @@ namespace Heron
         /// <summary>True if Set SRS is a map grid, such as UTM, State Plane or Web Mercator.</summary>
         public bool IsGrid { get; }
 
+        /// <summary>True if the north of the EarthAnchorPoint is turned away from World Y.</summary>
+        public bool IsTurned { get; }
+
         /// <summary>From Heron SRS coordinates to the model, and back.</summary>
         public Transform HeronToModel { get; }
         public Transform ModelToHeron { get; }
@@ -37,6 +43,7 @@ namespace Heron
             _heron = new OSGeo.OSR.SpatialReference("");
             _heron.SetFromUserInput(HeronSRS.Instance.SRS);
             IsGrid = Convert.IsGrid(_heron);
+            IsTurned = Convert.NorthTurn() != 0;
             HeronToModel = Convert.GetUserSRSToHeronSRSTransform(_heron);
             ModelToHeron = Convert.GetHeronSRSToUserSRSTransform(_heron);
             if (IsGrid)
@@ -99,7 +106,8 @@ namespace Heron
         /// <summary>The numbers of the map tiles that touch a box in the model.</summary>
         public (Interval XRange, Interval YRange) TileRange(BoundingBox box, int zoom)
         {
-            if (!IsGrid) return Convert.GetTileRange(box, zoom);
+            // Two corners are enough only if the model's axes go along longitude and latitude
+            if (!IsGrid && !IsTurned) return Convert.GetTileRange(box, zoom);
             var a = box.Min; var b = box.Max;
             var area = AreaToWgs(new Polyline(new[] { a, new Point3d(b.X, a.Y, 0), b, new Point3d(a.X, b.Y, 0), a }));
             // Map tiles stop at about 85 degrees north and south

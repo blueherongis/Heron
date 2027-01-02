@@ -162,12 +162,13 @@ namespace Heron
                 ///Query opentopography.org
                 if (topoURL.Contains("arcgis") && askInHeronSrs)
                 {
-                    min.Transform(userSRSToModelTransform);
-                    max.Transform(userSRSToModelTransform);
-                    west = min.X;
-                    south = min.Y;
-                    east = max.X;
-                    north = max.Y;
+                    ///The box around all the corners, because with a turned north any of them can be the one farthest out
+                    BoundingBox box = new BoundingBox(min, max);
+                    box.Transform(userSRSToModelTransform);
+                    west = box.Min.X;
+                    south = box.Min.Y;
+                    east = box.Max.X;
+                    north = box.Max.Y;
                 }
                 else
                 {

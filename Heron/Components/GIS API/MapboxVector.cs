@@ -319,7 +319,9 @@ namespace Heron
 
             ///These transforms move and scale in order to go from userSRS to XYZ and vice versa
             ///With a map grid such as UTM in Set SRS, each feature goes into that first, so that it lines up with everything else
-            using var mapboxToHeron = placement.IsGrid ? new OSGeo.OSR.CoordinateTransformation(sourceSRS, placement.Srs) : null;
+            ///The same if the north of the EAP is turned, as the simple way below only moves and scales each tile
+            bool throughHeronSrs = placement.IsGrid || placement.IsTurned;
+            using var mapboxToHeron = throughHeronSrs ? new OSGeo.OSR.CoordinateTransformation(sourceSRS, placement.Srs) : null;
 
             //OSGeo.GDAL.Driver gdalOGR = OSGeo.GDAL.Gdal.GetDriverByName("VRT");
             //var ds = OSGeo.GDAL.Gdal.OpenEx(vrtFile, 4, ["VRT","MVT"], null, null);
@@ -421,7 +423,7 @@ namespace Heron
 
                             gtype.Append(new GH_String(geom.GetGeometryName()), new GH_Path(layerIndex, t, m));
                             Transform tr = scaleMove; // new Transform(1);
-                            if (placement.IsGrid && geom != null)
+                            if (throughHeronSrs && geom != null)
                             {
                                 TileToHeron(geom, zoom, tileNumbers[t].X, tileNumbers[t].Y, mapboxToHeron);
                                 tr = placement.HeronToModel;

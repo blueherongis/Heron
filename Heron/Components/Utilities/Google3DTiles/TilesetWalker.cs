@@ -82,7 +82,6 @@ namespace Heron.Utilities.Google3DTiles
         private readonly double _aoiEcefRadius;
         private readonly int _maxLod;
         private readonly double _relaxAoiMeters;
-        private readonly Point3d _aoiEcefMinExpanded, _aoiEcefMaxExpanded;
         private readonly double _aoiEcefRadiusExpanded;
         private readonly Box _aoiEcefBox;
         // Boundary as longitude/latitude in degrees (with the relax margin), for "region" bounding volumes
@@ -177,22 +176,10 @@ namespace Heron.Utilities.Google3DTiles
             _aoiEcefMax = _aoiEcef[2]; // Upper right
             _aoiEcefRadius = _aoiEcefCenter.DistanceTo(_aoiEcefMax);
 
-            // Expanded bounds if relaxing
-            if (_relaxAoiMeters > 0)
-            {
-                _aoiEcefMinExpanded = new Point3d(_aoiEcefMin.X - _relaxAoiMeters, _aoiEcefMin.Y - _relaxAoiMeters, _aoiEcefMin.Z - _relaxAoiMeters);
-                _aoiEcefMaxExpanded = new Point3d(_aoiEcefMax.X + _relaxAoiMeters, _aoiEcefMax.Y + _relaxAoiMeters, _aoiEcefMax.Z + _relaxAoiMeters);
-                _aoiEcefRadiusExpanded = _aoiEcefRadius + _relaxAoiMeters;
-            }
-            else
-            {
-                _aoiEcefMinExpanded = _aoiEcefMin;
-                _aoiEcefMaxExpanded = _aoiEcefMax;
-                _aoiEcefRadiusExpanded = _aoiEcefRadius;
-            }
+            _aoiEcefRadiusExpanded = _aoiEcefRadius + _relaxAoiMeters;
 
             // Translate the AOI to an ECEF oriented box for disjoint test
-            _aoiEcefBox = GetAoiEcefBox(_aoiEcefCenter, _aoiEcefMinExpanded, _aoiEcefMaxExpanded);
+            _aoiEcefBox = GetAoiEcefBox();
 
             try
             {
@@ -715,17 +702,18 @@ namespace Heron.Utilities.Google3DTiles
             return bbox;
         }
 
-        /// <summary>The boundary as a box in ECEF, made very tall so that terrain and buildings at any height count as inside.</summary>
-        private Box GetAoiEcefBox(Point3d aoiEcefCenter, Point3d aoiEcefMin, Point3d aoiEcefMax)
+        /// <summary>
+        /// The boundary as a box in ECEF, made very tall so that terrain and buildings at any height count as inside.
+        /// Its sides follow the boundary's own sides, so it also fits when the north of the EarthAnchorPoint is turned. A box along
+        /// north and east through two opposite corners, as this used to be, is then too narrow, and tiles were left out.
+        /// </summary>
+        private Box GetAoiEcefBox()
         {
-            var latLonHeightCenter = GeoUtils.EcefToWgs84Gdal(aoiEcefCenter);
-
-            // Create plane for box
-            var ecefPlaneXAxis = GeoUtils.Wgs84ToEcefGdal(latLonHeightCenter.lonDeg, latLonHeightCenter.latDeg + 1, latLonHeightCenter.h);
-            var ecefPlaneYAxis = GeoUtils.Wgs84ToEcefGdal(latLonHeightCenter.lonDeg + 1, latLonHeightCenter.latDeg, latLonHeightCenter.h);
-            var ecefPlane = new Plane(aoiEcefCenter, ecefPlaneXAxis, ecefPlaneYAxis);
-            
-            var ecefBox = new Box(ecefPlane, new List<Point3d>() { _aoiEcefMinExpanded, _aoiEcefMaxExpanded } );
+            // The boundary's corners, in order around it: the first side goes along the model's X, the last along its Y
+            var corners = new List<Point3d> { _aoiEcef[0], _aoiEcef[1], _aoiEcef[2], _aoiEcef[3] };
+            var ecefPlane = new Plane(_aoiEcefCenter, corners[1] - corners[0], corners[3] - corners[0]);
+            var ecefBox = new Box(ecefPlane, corners);
+            ecefBox.Inflate(_relaxAoiMeters, _relaxAoiMeters, 0);
 
             // Make the box 10,000 meters taller, up and down (Mt. Everest is 8,849 meters).
             // ECEF is always in meters, so this does not depend on the model units.

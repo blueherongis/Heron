@@ -772,6 +772,9 @@ namespace Heron
                 var w = placement.ToWgs(pl[i]); // X = longitude, Y = latitude
                 sb.Append(Math.Round(w.X, 6)).Append(',').Append(Math.Round(w.Y, 6)).Append(';');
             }
+            // Lists of tiles saved with a turned north before this was added can have tiles missing (see TilesetWalker.GetAoiEcefBox).
+            // This makes their code different, so they are made again. The tiles already downloaded are still used.
+            if (placement.IsTurned) sb.Append("turned;");
             using (var md5 = MD5.Create()) { var bytes = Encoding.UTF8.GetBytes(sb.ToString()); var hash = md5.ComputeHash(bytes); return string.Concat(hash.Select(b => b.ToString("x2"))); }
         }
 

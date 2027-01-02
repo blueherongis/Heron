@@ -94,6 +94,21 @@ namespace Heron
         /// <summary>True for a flat map grid, such as UTM or State Plane; false for latitude and longitude, such as WGS84.</summary>
         public static bool IsGrid(OSGeo.OSR.SpatialReference srs) => srs.IsProjected() != 0 || srs.IsLocal() != 0;
 
+        /// <summary>
+        /// How far the north of the EAP is turned from World Y, in radians, counterclockwise.  0 if it isn't turned.  This is the turn
+        /// that XYZToWGSTransform gives to latitude and longitude, so that map grids can be turned by the same amount.
+        /// </summary>
+        public static double NorthTurn()
+        {
+            ///The direction in the model that goes north and not at all east or west: the longitude doesn't change along it
+            Transform toDegrees = XYZToWGSTransform();
+            double x = -toDegrees.M01, y = toDegrees.M00;
+            if (toDegrees.M10 * x + toDegrees.M11 * y < 0) { x = -x; y = -y; }
+            double turn = Math.Atan2(-x, y);
+            ///Less than a hundredth of a millimeter at 10 km is only rounding
+            return Math.Abs(turn) < 1e-9 ? 0 : turn;
+        }
+
         ///Only for deprecated components, which keep placing things as they always did.  Use GetUserSRSToHeronSRSTransform instead.
         ///With a map grid such as UTM, this one takes a point half a degree to the east as "east", which is neither grid north nor
         ///quite true north, so what it places is turned a little from everything else (see HeronPlacement.cs).
@@ -224,11 +239,14 @@ namespace Heron
                 return WGSToXYZTransform() * Transform.Translation(eapDegrees - userAnchorPointPT);
             }
 
-            ///On a map grid, grid north is always along World Y.  The EAP goes to 0,0, then everything is scaled to the units of the model, and
-            ///only then moved to the base point of the EAP, which already is in those units.  The base point used to be scaled too.
+            ///On a map grid, grid north follows the north of the EAP, which is World Y unless it was turned.  The EAP goes to 0,0, then everything
+            ///is scaled to the units of the model and turned, and only then moved to the base point of the EAP, which already is in those units.
+            ///The base point used to be scaled too, and a turned north used to be ignored.
             ///The elevation of the EAP is always in meters, and heights are in the units of the map, such as feet, until they are scaled.
             userAnchorPointPT.Z = EarthAnchorPoint.EarthBasepointElevation / unitsToMeters;
-            return Transform.Translation(EarthAnchorPoint.ModelBasePoint - Point3d.Origin) * scale * Transform.Translation(Point3d.Origin - userAnchorPointPT);
+            double northTurn = NorthTurn();
+            Transform turn = northTurn == 0 ? Transform.Identity : Transform.Rotation(northTurn, Vector3d.ZAxis, Point3d.Origin);
+            return Transform.Translation(EarthAnchorPoint.ModelBasePoint - Point3d.Origin) * turn * scale * Transform.Translation(Point3d.Origin - userAnchorPointPT);
         }
 
         public static Transform GetHeronSRSToUserSRSTransform(OSGeo.OSR.SpatialReference userSRS)

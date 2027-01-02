@@ -162,8 +162,10 @@ namespace Heron
             if (aoi == null) { AddRuntimeMessage(GH_RuntimeMessageLevel.Error, "Invalid boundary."); return; }
             // Where an image goes without an Image Frame: the frame Mapbox Raster, Slippy Raster and the other raster
             // components make for the same boundary (see ImageFrame.cs), so their images line up.
-            // The terrain is cut to this rectangle too, so an image covers it exactly.
+            // With a turned north this frame is turned and larger than the boundary.
             var boundaryFrame = ImageFrame.ForBoundary(aoi, out _);
+            // The terrain itself is cut to the boundary's own rectangle. An image in the frame always covers all of it.
+            var cutTo = ImageFrame.BoundaryRectangle(aoi);
             var wgs = GeoUtils.AoiToWgs(boundaryFrame);
             var req = new TopoRequest
             {
@@ -171,13 +173,15 @@ namespace Heron
                 West = wgs.minLon, South = wgs.minLat, East = wgs.maxLon, North = wgs.maxLat,
                 HeronSrs = HeronSRS.Instance.SRS, VerticalDatum = HeronSRS.Instance.VerticalDatum,
                 ToModel = GeoUtils._heronSrsToModelTransform, HeightUnits = GeoUtils._heightUnits,
-                Trim = boundaryFrame
+                Trim = cutTo
             };
 
             // Everything that changes the result: inputs, and where the model sits on the Earth.
             var eap = doc.EarthAnchorPoint;
             string key = string.Join("|", service.Name, zoom, folder, token.GetHashCode(), F(req.West), F(req.South), F(req.East), F(req.North),
-                F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude), F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.Text);
+                F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude), F(eap.EarthBasepointElevation), eap.ModelBasePoint, eap.ModelNorth, doc.ModelUnitSystem, HeronSRS.Instance.Text,
+                // With a turned north, two boundaries can have the same frame, so the boundary counts too
+                F(cutTo[0].X), F(cutTo[0].Y), F(cutTo[2].X), F(cutTo[2].Y));
 
             bool done = _jobs.Get(key, (ct, progress) => Build(req, progress, ct),
                 ex => { var r = new TopoResult { Error = ex.Message }; r.Info.Add("Error: " + ex.Message); return r; },
