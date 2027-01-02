@@ -16,14 +16,21 @@ namespace Heron
     {
         /// <summary>
         /// The frame for a boundary: its bounding rectangle in the Heron SRS, back in model coordinates, plus that
-        /// rectangle's corners in Heron SRS units (min x, min y, max x, max y). Needs GeoUtils.SetSpatialReferences first.
+        /// rectangle's corners in Heron SRS units (min x, min y, max x, max y). If the north of the EarthAnchorPoint is turned,
+        /// the frame is turned with it, and large enough to hold the whole boundary. Needs GeoUtils.SetSpatialReferences first.
         /// </summary>
         public static Polyline ForBoundary(Polyline aoi, out double[] extent)
         {
+            // All four corners of the boundary's box, because with a turned north any of them can be the one farthest out
             var bb = new BoundingBox(aoi);
-            var lo = new Point3d(bb.Min.X, bb.Min.Y, 0); lo.Transform(GeoUtils._modelToHeronSrsTransform);
-            var hi = new Point3d(bb.Max.X, bb.Max.Y, 0); hi.Transform(GeoUtils._modelToHeronSrsTransform);
-            extent = new[] { Math.Min(lo.X, hi.X), Math.Min(lo.Y, hi.Y), Math.Max(lo.X, hi.X), Math.Max(lo.Y, hi.Y) };
+            extent = new[] { double.MaxValue, double.MaxValue, double.MinValue, double.MinValue };
+            foreach (double x in new[] { bb.Min.X, bb.Max.X })
+                foreach (double y in new[] { bb.Min.Y, bb.Max.Y })
+                {
+                    var p = new Point3d(x, y, 0); p.Transform(GeoUtils._modelToHeronSrsTransform);
+                    extent[0] = Math.Min(extent[0], p.X); extent[1] = Math.Min(extent[1], p.Y);
+                    extent[2] = Math.Max(extent[2], p.X); extent[3] = Math.Max(extent[3], p.Y);
+                }
             var frame = new Polyline(new[]
             {
                 new Point3d(extent[0], extent[1], 0), new Point3d(extent[2], extent[1], 0),
@@ -32,6 +39,20 @@ namespace Heron
             frame.Transform(GeoUtils._heronSrsToModelTransform);
             return frame;
         }
+
+        /// <summary>
+        /// The rectangle around a boundary along the model's own X and Y, to cut terrain to. With a turned north the frame above
+        /// is turned and larger than the boundary, so cutting to the frame would leave terrain outside the boundary.
+        /// Without a turned north the two are the same.
+        /// </summary>
+        public static Polyline BoundaryRectangle(Polyline aoi)
+        {
+            var bb = new BoundingBox(aoi);
+            return new Rectangle3d(Plane.WorldXY, new Point3d(bb.Min.X, bb.Min.Y, 0), new Point3d(bb.Max.X, bb.Max.Y, 0)).ToPolyline();
+        }
+
+        /// <summary>The height of a frame divided by its width, along its own sides, so a turned frame works too.</summary>
+        public static double HeightOverWidth(Polyline f) => f[0].DistanceTo(f[3]) / Math.Max(1e-9, f[0].DistanceTo(f[1]));
 
         /// <summary>A frame from a curve (an Image Frame output): its first four corners. Null if it has fewer.</summary>
         public static Polyline FromCurve(Curve c)

@@ -170,9 +170,9 @@ namespace Heron
 
             ///Get bounding box for entire raster data
             //Rectangle3d datasourceBBox = new Rectangle3d(Plane.WorldXY, Heron.Convert.WGSToXYZ(dsMin), Heron.Convert.WGSToXYZ(dsMax));
-            dsMin.Transform(heronToUserSRSTransform);
-            dsMax.Transform(heronToUserSRSTransform);
+            ///Made in the Heron SRS and then moved to the model, so that it turns with the north of the EAP
             Rectangle3d datasourceBBox = new Rectangle3d(Plane.WorldXY, dsMin, dsMax);
+            datasourceBBox.Transform(heronToUserSRSTransform);
 
             ///https://gis.stackexchange.com/questions/312440/gdal-translate-bilinear-interpolation
             ///set output to georeferenced tiff as a catch-all
@@ -195,11 +195,14 @@ namespace Heron
             if (boundary != null)
             {
 
-                Point3d clipperMin = boundary.GetBoundingBox(true).Corner(true, false, true);
-                Point3d clipperMax = boundary.GetBoundingBox(true).Corner(false, true, true);
-                clipperMin.Transform(userSRSToHeronTransform);
-                clipperMax.Transform(userSRSToHeronTransform);
-
+                ///The box around the boundary in the Heron SRS.  With a turned north it is larger than the boundary, and the image is turned
+                BoundingBox clipper = boundary.GetBoundingBox(true);
+                clipper.Transform(userSRSToHeronTransform);
+                Point3d clipperMin = clipper.Corner(true, false, true);
+                Point3d clipperMax = clipper.Corner(false, true, true);
+                Rectangle3d clippedRect = new Rectangle3d(Plane.WorldXY, new Point3d(clipper.Min.X, clipper.Min.Y, 0), new Point3d(clipper.Max.X, clipper.Max.Y, 0));
+                clippedRect.Transform(heronToUserSRSTransform);
+                if (Heron.Convert.NorthTurn() == 0) clippedRect = BBoxToRect(boundary.GetBoundingBox(true));
 
                 double lonWest = clipperMin.X;
                 double lonEast = clipperMax.X;
@@ -245,8 +248,8 @@ namespace Heron
                     previewDataset.FlushCache();
                     previewDataset.Dispose();
 
-                    AddPreviewItem(previewPNG, BBoxToRect(boundary.GetBoundingBox(true)));
-                    rects.Add(BBoxToRect(boundary.GetBoundingBox(true)));
+                    AddPreviewItem(previewPNG, clippedRect);
+                    rects.Add(clippedRect);
                     bitmapPaths.Add(previewPNG);
                 }
 

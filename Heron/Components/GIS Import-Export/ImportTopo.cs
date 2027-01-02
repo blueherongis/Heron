@@ -2,6 +2,7 @@
 using Grasshopper.Kernel.Data;
 using Grasshopper.Kernel.Types;
 using OSGeo.GDAL;
+using Heron.Utilities.Google3DTiles;
 using OSGeo.OSR;
 using Rhino.Geometry;
 using System;
@@ -175,9 +176,9 @@ namespace Heron
             Point3d dsMin = new Point3d(extMinPT[0], extMinPT[1], extMinPT[2]);
             Point3d dsMax = new Point3d(extMaxPT[0], extMaxPT[1], extMaxPT[2]);
 
-            dsMin.Transform(heronToUserSRSTransform);
-            dsMax.Transform(heronToUserSRSTransform);
+            ///Made in the Heron SRS and then moved to the model, so that it turns with the north of the EAP
             Rectangle3d dsbox = new Rectangle3d(Plane.WorldXY, dsMin, dsMax);
+            dsbox.Transform(heronToUserSRSTransform);
 
             ///Get pixel size for vertex adjustment
             double pixelWidth = dsbox.Width / width;
@@ -228,9 +229,9 @@ namespace Heron
                 }
                 else 
                 { 
-                    clipperMaxPostAdd = new Point3d(clipperMaxPreAdd.X, clipperMaxPreAdd.Y, clipperMaxPreAdd.Z);
-                    clipperMaxPostAdd.Transform(userSRSToHeronTransform);
-                    clipperMax = clipperMaxPostAdd;
+                    ///The whole file, straight from its corners in the Heron SRS: in the model its rectangle can be turned
+                    clipperMin = new Point3d(Math.Min(dsMin.X, dsMax.X), Math.Max(dsMin.Y, dsMax.Y), 0);
+                    clipperMax = new Point3d(Math.Max(dsMin.X, dsMax.X), Math.Min(dsMin.Y, dsMax.Y), 0);
                 }
 
                 double lonWest = clipperMin.X;
@@ -246,9 +247,11 @@ namespace Heron
                     "-projwin", $"{lonWest}", $"{latNorth}", $"{lonEast}", $"{latSouth}"
                 };
 
-                ///With Clip on, the mesh is cut to the boundary's rectangle at the end, the same one an image for this boundary covers.
+                ///With Clip on, the mesh is cut to the boundary's rectangle at the end.  An image for this boundary covers all of it (with a
+                ///turned north the image is turned and larger than the boundary, but the terrain still stops at the boundary).
                 ///The file's pixels can be turned from the Heron SRS, so read the pixels all around the rectangle and one more on each side
-                Polyline cutTo = clip ? DrapedImage.Frame(null, clippingBoundary, out _) : null;
+                Polyline around = clip ? GeoUtils.GetAoiBoundingPolyline(clippingBoundary) : null;
+                Polyline cutTo = around == null ? null : ImageFrame.BoundaryRectangle(around);
                 if (cutTo != null)
                 {
                     int[] window = PixelsAround(cutTo, userSRSToHeronTransform, revTransform, fileToPixel, datasource.RasterXSize, datasource.RasterYSize);

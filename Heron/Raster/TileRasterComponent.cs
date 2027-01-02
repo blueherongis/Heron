@@ -116,7 +116,7 @@ namespace Heron
                 West = wgs.minLon, South = wgs.minLat, East = wgs.maxLon, North = wgs.maxLat,
                 TargetExtent = extent, TargetSrs = HeronSRS.Instance.SRS,
                 // The frame's proportions in the model (it can be a bit larger than the boundary where the SRS grid is turned from north).
-                HeightOverWidth = frame.BoundingBox.Diagonal.Y / Math.Max(1e-9, frame.BoundingBox.Diagonal.X),
+                HeightOverWidth = ImageFrame.HeightOverWidth(frame),
                 // With a prefix: prefix_0.jpg, prefix_1.jpg... like Slippy Raster. Without: a name made from the inputs, so a
                 // new boundary never reuses an older picture's name.
                 OutputName = string.IsNullOrWhiteSpace(prefix)

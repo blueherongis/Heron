@@ -121,7 +121,7 @@ namespace Heron
             // Everything that changes the result: inputs, and where the model sits on the Earth.
             var eap = doc.EarthAnchorPoint;
             string key = string.Join("|", assetId, level, seaLevel, folder, token.GetHashCode(), F(eap.EarthBasepointLatitude), F(eap.EarthBasepointLongitude),
-                F(eap.EarthBasepointElevation), doc.ModelUnitSystem, HeronSRS.Instance.Text, string.Join(";", outline.Select(p => F(p.X) + "," + F(p.Y))));
+                F(eap.EarthBasepointElevation), eap.ModelBasePoint, eap.ModelNorth, doc.ModelUnitSystem, HeronSRS.Instance.Text, string.Join(";", outline.Select(p => F(p.X) + "," + F(p.Y))));
 
             bool done = _jobs.Get(key,
                 (ct, progress) =>

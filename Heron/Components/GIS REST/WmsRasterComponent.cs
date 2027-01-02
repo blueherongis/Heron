@@ -96,15 +96,16 @@ namespace Heron
             var frame = ImageFrame.ForBoundary(aoi, out double[] extent);
             var size = frame.BoundingBox.Diagonal;
             if (!(size.X > 0) || !(size.Y > 0)) { Fail("The boundary has no area."); return; }
+            double shape = ImageFrame.HeightOverWidth(frame);
 
             // Everything that changes the image. A new key starts a new download and cancels the old one.
             string key = string.Join("|", source, resolution, style, time, folder, prefix, DA.Iteration, HeronSRS.Instance.SRS,
-                R(extent[0]), R(extent[1]), R(extent[2]), R(extent[3]), R(size.Y / size.X));
+                R(extent[0]), R(extent[1]), R(extent[2]), R(extent[3]), R(shape));
 
             var request = new WmsRequest
             {
                 Source = source, Style = style, Time = time, Resolution = resolution, Folder = folder,
-                TargetExtent = extent, TargetSrs = HeronSRS.Instance.SRS, HeightOverWidth = size.Y / size.X,
+                TargetExtent = extent, TargetSrs = HeronSRS.Instance.SRS, HeightOverWidth = shape,
                 // With a prefix: prefix_0.png, prefix_1.png... Without: a name made from the inputs, so a new boundary never
                 // reuses an older picture's name.
                 OutputName = string.IsNullOrWhiteSpace(prefix) ? "wms_" + ShortHash(key) + ".png" : Safe(prefix.Trim()) + "_" + DA.Iteration + ".png"

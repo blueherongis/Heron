@@ -4,7 +4,7 @@
 # It writes an SVG of every icon to tools/icons/svg and a 24 x 24 pixel PNG to Heron/Resources/Icons. Only the PNGs go
 # into Heron.gha. It needs Google Chrome, which turns the drawings into pixels. Set CHROME if it is somewhere else.
 import os, re, struct, subprocess, tempfile, zlib
-from icon_drawings import S, draw
+from icon_drawings import ICONS, draw
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SVG = os.path.join(HERE, "svg")
@@ -61,7 +61,7 @@ def save_png(rows, x, y, path):
                 + part(b"IDAT", zlib.compress(raw, 9)) + part(b"IEND", b""))
 
 
-icons = [(file_name(t[0]), draw(t)) for group in S.values() for t in group]
+icons = [(file_name(t[0]), draw(t)) for group in ICONS.values() for t in group]
 os.makedirs(SVG, exist_ok=True)
 os.makedirs(PNG, exist_ok=True)
 with tempfile.TemporaryDirectory() as temp:
